@@ -3,20 +3,29 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from flask import Blueprint, abort, current_app, g, redirect, render_template, request, session, url_for
+
+from .discord_oauth import ACCOUNT_SESSION_SECONDS, DiscordOAuthStore, token_payload
 
 DISCORD_API_URL = "https://discord.com/api/v10"
 DISCORD_AUTHORIZE_URL = "https://discord.com/oauth2/authorize"
 DISCORD_USER_AGENT = "Kometa-Logscan/1.0 (+https://github.com/Kometa-Team/Logscan)"
-ACCOUNT_SESSION_SECONDS = 30 * 24 * 60 * 60
-SUPPORT_ROLE_FALLBACK_SECONDS = 8 * 60 * 60
+
+
+class _NoDiscordRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+urlopen = build_opener(_NoDiscordRedirect()).open
 INTEGRITY_LABELS = {
     "clean": "Verified / clean",
     "modified": "Modified",
@@ -31,10 +40,26 @@ INTEGRITY_LABELS = {
 
 
 def discord_session_user() -> dict | None:
-    """Return the fresh, verified Discord identity for the current session."""
+    """Identity is not guild authorization. Legacy cookies require reauthorization."""
+    if session.get("discord_oauth"):
+        try:
+            grant = _oauth_store().get(session["discord_oauth"], current_app.config)
+            return grant["user"] if grant else None
+        except (sqlite3.Error, OSError, ValueError, KeyError):
+            return None
     if time.time() - session.get("support_authorized_at", 0) > ACCOUNT_SESSION_SECONDS:
         return None
     return session.get("discord_user") or session.get("support_user")
+
+
+def _oauth_store():
+    return current_app.extensions["discord_oauth"]
+
+
+def discord_public_user():
+    user = discord_session_user()
+    # Discord CDN avatar URLs contain immutable IDs. Do not expose them either.
+    return {"username": user.get("username", "Discord member"), "avatar": ""} if user else None
 
 
 class PeopleAuthorizationError(Exception):
@@ -44,41 +69,101 @@ class PeopleAuthorizationError(Exception):
 
 
 def people_session_member() -> dict:
-    """Fresh guild authority for People mutations; never use cached support hints.
-
-    OAuth establishes the signed identity. The existing bot independently checks
-    current membership/roles on each request. No token means no ownership grant.
-    Existing support-console session compatibility is intentionally separate.
-    """
+    """Fresh OAuth membership/roles, cached only within this HTTP request."""
     if hasattr(g, "people_member"):
         return g.people_member
-    user = discord_session_user()
+    if hasattr(g, "people_authorization_error"):
+        raise g.people_authorization_error
+    try:
+        g.people_member = _people_oauth_member()
+        return g.people_member
+    except PeopleAuthorizationError as error:
+        g.people_authorization_error = error
+        raise
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+        error = PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
+        g.people_authorization_error = error
+        raise error from None
+
+
+def _reauthorize():
+    raise PeopleAuthorizationError("Sign in with Discord again to verify your current Kometa membership.", 401)
+
+
+def _refresh_oauth(sid, grant):
+    lease = _oauth_store().acquire_refresh(sid, grant["access_token"])
+    if not lease:
+        raise PeopleAuthorizationError("Discord authorization is being refreshed. Please try again.", 503)
+    try:
+        tokens = token_payload(_discord_token(refresh_token=grant["refresh_token"]))
+        user = _discord_get("/users/@me", tokens["access_token"])
+        if not isinstance(user, dict) or user.get("id") != grant["user"]["id"]:
+            raise ValueError("Mismatched refreshed identity")
+        if not _oauth_store().finish_refresh(sid, lease, tokens):
+            _reauthorize()
+        return {**grant, **tokens}
+    except HTTPError as error:
+        if error.code in {400, 401, 403}:
+            _oauth_store().delete(sid)
+            _reauthorize()
+        raise
+    except (ValueError, KeyError, TypeError):
+        _oauth_store().delete(sid)
+        _reauthorize()
+    finally:
+        _oauth_store().finish_refresh(sid, lease)
+
+
+def _people_oauth_member():
+    sid = session.get("discord_oauth")
+    grant = _oauth_store().get(sid, current_app.config) if sid else None
+    user = grant["user"] if grant else discord_session_user() if not sid else None
     if not isinstance(user, dict) or not isinstance(user.get("id"), str) or not re.fullmatch(r"[0-9]{1,20}", user["id"]):
         raise PeopleAuthorizationError("Sign in with Discord before claiming People work.", 401)
     guild = current_app.config.get("DISCORD_GUILD_ID")
-    token = current_app.config.get("DISCORD_BOT_TOKEN")
-    if not guild or not token:
+    if not guild or not current_app.config.get("DISCORD_CLIENT_SECRET"):
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
+    if not grant or not grant.get("refresh_token"):
+        _reauthorize()
+    if grant["refreshing"]:
+        raise PeopleAuthorizationError("Discord authorization is being refreshed. Please try again.", 503)
     try:
-        member = _discord_request(f"/guilds/{guild}/members/{user['id']}", headers={"Authorization": f"Bot {token}"})
-        if not isinstance(member, dict) or not isinstance(member.get("user"), dict) or member["user"].get("id") != user["id"]:
-            raise ValueError("Mismatched guild member identity")
-        roles = member.get("roles")
-        if not isinstance(roles, list) or any(not isinstance(role, str) for role in roles) or type(member.get("pending", False)) is not bool:
-            raise ValueError("Invalid guild member response")
-        if member.get("pending"):
-            raise PeopleAuthorizationError("Complete Discord community membership before claiming work.", 403)
+        refreshed = grant["expires_at"] <= time.time() + 30
+        if refreshed:
+            grant = _refresh_oauth(sid, grant)
+        try:
+            member = _discord_get(f"/users/@me/guilds/{guild}/member", grant["access_token"])
+        except HTTPError as error:
+            if error.code != 401 or refreshed:
+                raise
+            grant = _refresh_oauth(sid, grant)
+            member = _discord_get(f"/users/@me/guilds/{guild}/member", grant["access_token"])
+        _validate_member(member, user)
+        current = _oauth_store().get(sid, current_app.config)
+        if not current or current.get("access_token") != grant["access_token"] or current["refreshing"]:
+            _reauthorize()
     except HTTPError as error:
+        if error.code in {401, 403}:
+            _oauth_store().delete(sid)
+            _reauthorize()
         if error.code == 404:
             raise PeopleAuthorizationError("Current Kometa Discord membership is required.", 403) from None
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503) from None
-    except (OSError, ValueError, KeyError, TypeError):
-        raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503) from None
-    name = member["user"].get("global_name") or member["user"].get("username") or user.get("username") or "Discord member"
+    name = (member.get("user") or {}).get("global_name") or (member.get("user") or {}).get("username") or user.get("username") or "Discord member"
     if not isinstance(name, str) or len(name) > 200:
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
-    g.people_member = {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(roles))}
-    return g.people_member
+    return {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(member["roles"]))}
+
+
+def _validate_member(member, user):
+    # The endpoint authenticates the current token holder; Discord may omit user.
+    if not isinstance(member, dict) or ("user" in member and (not isinstance(member["user"], dict) or member["user"].get("id") != user["id"])):
+        raise ValueError("Mismatched guild member identity")
+    roles = member.get("roles")
+    if not isinstance(roles, list) or any(not isinstance(role, str) for role in roles) or type(member.get("pending", False)) is not bool:
+        raise ValueError("Invalid guild member response")
+    if member.get("pending"):
+        raise PeopleAuthorizationError("Complete Discord community membership before claiming work.", 403)
 
 
 def support_session_role_hint() -> bool:
@@ -87,44 +172,18 @@ def support_session_role_hint() -> bool:
 
 
 def support_role_refresh_required() -> bool:
-    """Return whether a cached support member must repeat the OAuth role check."""
-    if not support_session_role_hint() or current_app.config.get("DISCORD_BOT_TOKEN", ""):
-        return False
-    verified_at = session.get("support_role_verified_at", session.get("support_authorized_at", 0))
-    return time.time() - verified_at > SUPPORT_ROLE_FALLBACK_SECONDS
+    """Legacy sessions have identity but no retained grant: repeat consent."""
+    if session.get("discord_reauthorize") or session.get("discord_user") or session.get("support_user"):
+        return True
+    return bool(session.get("discord_oauth") and getattr(g, "people_authorization_error", None) and g.people_authorization_error.status == 401)
 
 
 def support_session_authorized() -> bool:
     """Return whether the current Discord member still has a support role."""
-    user = discord_session_user()
-    if not user:
-        return False
-    legacy_support_session = bool(session.get("support_user") and "support_access" not in session)
-    if legacy_support_session:
-        return True
-
-    bot_token = current_app.config.get("DISCORD_BOT_TOKEN", "")
-    if not bot_token:
-        if not session.get("support_access"):
-            return False
-        verified_at = session.get("support_role_verified_at", session.get("support_authorized_at", 0))
-        return time.time() - verified_at <= SUPPORT_ROLE_FALLBACK_SECONDS
-
-    if hasattr(g, "discord_support_access"):
-        return g.discord_support_access
     try:
-        member = _discord_request(
-            f"/guilds/{current_app.config['DISCORD_GUILD_ID']}/members/{user['id']}",
-            headers={"Authorization": f"Bot {bot_token}"},
-        )
-        g.discord_support_access = bool(current_app.config["DISCORD_SUPPORT_ROLE_IDS"].intersection(member.get("roles", [])))
-    except (HTTPError, URLError, KeyError, ValueError):
-        current_app.logger.warning(
-            "Discord support role revalidation failed; denying privileged access",
-            exc_info=True,
-        )
-        g.discord_support_access = False
-    return g.discord_support_access
+        return people_session_member()["maintainer"]
+    except PeopleAuthorizationError:
+        return False
 
 
 SUPPORT_CONFIG_KEYS = (
@@ -138,6 +197,30 @@ SUPPORT_CONFIG_KEYS = (
 
 def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
     blueprint = Blueprint("support", __name__, url_prefix="/support")
+
+    @blueprint.record_once
+    def register_oauth(state):
+        state.app.extensions["discord_oauth"] = DiscordOAuthStore(store)
+
+    @blueprint.before_app_request
+    def migrate_legacy_identity():
+        # Preserve identity, CSRF and application state, but never turn a cached
+        # role assertion into current authority. No tokens existed in old cookies.
+        legacy = session.get("discord_user") or session.get("support_user")
+        if legacy:
+            session["support_access"] = bool(session.get("support_access") or session.get("support_user"))
+            user = legacy if time.time() - session.get("support_authorized_at", 0) <= ACCOUNT_SESSION_SECONDS else None
+            if user:
+                try:
+                    sid = _oauth_store().create(
+                        {"id": user.get("id"), "username": user.get("username", "Discord member")}, current_app.config, authorized_at=session.get("support_authorized_at", 0)
+                    )
+                except (sqlite3.Error, OSError):
+                    abort(503, description="Discord account storage is unavailable.")
+                session["discord_oauth"] = sid
+            session["discord_reauthorize"] = True
+            session.pop("discord_user", None)
+            session.pop("support_user", None)
 
     def oauth_configured() -> bool:
         return all(current_app.config.get(key) for key in SUPPORT_CONFIG_KEYS)
@@ -170,9 +253,13 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
             abort(503, description="Discord sign-in is not configured.")
         state = secrets.token_urlsafe(32)
         destination = request.args.get("next", "")
-        session.clear()
         session["oauth_state"] = state
-        session["oauth_next"] = destination if destination.startswith("/") and not destination.startswith("//") else url_for("support.logs", view="mine")
+        session["oauth_started"] = time.time()
+        session["oauth_next"] = (
+            destination
+            if destination.startswith("/") and not destination.startswith("//") and "\\" not in destination and not any(ord(c) < 32 for c in destination)
+            else url_for("support.logs", view="mine")
+        )
         params = {
             "client_id": current_app.config["DISCORD_CLIENT_ID"],
             "redirect_uri": current_app.config["DISCORD_REDIRECT_URI"],
@@ -188,62 +275,55 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
         if not oauth_configured():
             abort(503, description="Discord sign-in is not configured.")
         expected_state = session.pop("oauth_state", None)
-        if not expected_state or not secrets.compare_digest(request.args.get("state", ""), expected_state):
+        if not expected_state or not secrets.compare_digest(request.args.get("state", ""), expected_state) or not 0 <= time.time() - session.pop("oauth_started", 0) <= 600:
             current_app.logger.warning("Discord OAuth rejected: invalid or expired state")
             abort(400, description="Discord sign-in state was invalid or expired.")
         code = request.args.get("code")
         if not code:
-            current_app.logger.warning(
-                "Discord OAuth cancelled: %s",
-                request.args.get("error", "authorization code missing"),
-            )
+            current_app.logger.warning("Discord OAuth cancelled")
             return redirect(url_for("support.login", error="Discord sign-in was cancelled."))
         operation = "token exchange"
         try:
-            token = _discord_token(code)
+            tokens = token_payload(_discord_token(code))
+            token = tokens["access_token"]
             operation = "user identity"
             user = _discord_get("/users/@me", token)
+            if not isinstance(user, dict) or not isinstance(user.get("id"), str) or not re.fullmatch(r"[0-9]{1,20}", user["id"]):
+                raise ValueError("Invalid Discord identity")
+            name = user.get("global_name") or user.get("username") or "Discord member"
+            if not isinstance(name, str) or len(name) > 200:
+                raise ValueError("Invalid Discord display name")
             operation = "guild membership"
             member = _discord_get(f"/users/@me/guilds/{current_app.config['DISCORD_GUILD_ID']}/member", token)
+            _validate_member(member, user)
+            sid = _oauth_store().create({"id": user["id"], "username": name}, current_app.config, tokens, previous_sid=session.get("discord_oauth"))
         except HTTPError as exc:
             current_app.logger.error(
-                "Discord support authorization failed during %s: Discord HTTP %s: %s",
+                "Discord support authorization failed during %s: Discord HTTP %s",
                 operation,
                 exc.code,
-                _discord_http_error(exc),
             )
             return redirect(url_for("support.login", error="Discord could not verify your server membership."))
-        except URLError as exc:
-            current_app.logger.error(
-                "Discord support authorization failed: Discord network error: %s",
-                exc.reason,
-            )
+        except (URLError, OSError, sqlite3.Error):
+            current_app.logger.error("Discord support authorization failed: service unavailable")
             return redirect(url_for("support.login", error="Discord could not verify your server membership."))
-        except (KeyError, ValueError):
-            current_app.logger.exception("Discord support authorization failed: invalid Discord response")
+        except (KeyError, ValueError, TypeError, PeopleAuthorizationError):
+            current_app.logger.warning("Discord support authorization failed: invalid or incomplete authorization")
             return redirect(url_for("support.login", error="Discord could not verify your server membership."))
         support_access = bool(current_app.config["DISCORD_SUPPORT_ROLE_IDS"].intersection(member.get("roles", [])))
         destination = session.pop("oauth_next", url_for("support.logs", view="mine"))
-        session.clear()
+        session["discord_oauth"] = sid
+        session.pop("discord_reauthorize", None)
         session.permanent = True
         session["support_authorized_at"] = int(time.time())
         session["support_access"] = support_access
         session["support_role_verified_at"] = int(time.time())
-        current_app.logger.warning(
-            "Discord access granted: user_id=%s guild_id=%s support_access=%s",
-            user["id"],
-            current_app.config["DISCORD_GUILD_ID"],
-            support_access,
-        )
-        session["discord_user"] = {
-            "id": user["id"],
-            "username": user.get("global_name") or user.get("username") or "Discord user",
-            "avatar": _discord_avatar_url(user),
-        }
+        current_app.logger.warning("Discord access granted: support_access=%s", support_access)
         return redirect(destination)
 
     @blueprint.post("/logout")
     def logout():
+        _oauth_store().delete(session.get("discord_oauth"))
         session.clear()
         return redirect(url_for("index"))
 
@@ -362,7 +442,7 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
             integrity_labels=INTEGRITY_LABELS,
             sort_key=sort_key,
             direction=direction,
-            discord_user=user,
+            discord_user=discord_public_user(),
             support_access=support_access,
             is_support_console=is_support_console,
             view_mode=view_mode,
@@ -392,10 +472,9 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
 
         deleted = sum(store.delete_authorized(scan_id) if force_delete else store.delete_for_owner(scan_id, user["id"]) for scan_id, _record in records)
         current_app.logger.warning(
-            "Stored logs bulk deleted: requested=%d deleted=%d user_id=%s support_access=%s",
+            "Stored logs bulk deleted: requested=%d deleted=%d support_access=%s",
             len(scan_ids),
             deleted,
-            user.get("id", "unknown"),
             support_access,
         )
         return {"deleted": deleted}
@@ -413,26 +492,27 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
         if not (store.delete_authorized(scan_id) if force_delete else store.delete_for_owner(scan_id, user["id"])):
             abort(404)
         current_app.logger.warning(
-            "Stored log deleted: scan_id=%s user_id=%s",
+            "Stored log deleted: scan_id=%s",
             scan_id,
-            user.get("id", "unknown"),
         )
         return redirect(url_for("support.logs", view="all" if request.args.get("view") == "all" and support_session_authorized() else "mine"))
 
     return blueprint
 
 
-def _discord_token(code: str) -> str:
+def _discord_token(code: str | None = None, *, refresh_token: str | None = None) -> dict:
     data = urlencode(
         {
             "client_id": current_app.config["DISCORD_CLIENT_ID"],
             "client_secret": current_app.config["DISCORD_CLIENT_SECRET"],
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": current_app.config["DISCORD_REDIRECT_URI"],
+            **(
+                {"grant_type": "refresh_token", "refresh_token": refresh_token}
+                if refresh_token
+                else {"grant_type": "authorization_code", "code": code, "redirect_uri": current_app.config["DISCORD_REDIRECT_URI"]}
+            ),
         }
     ).encode()
-    return _discord_request("/oauth2/token", data=data, headers={"Content-Type": "application/x-www-form-urlencoded"})["access_token"]
+    return _discord_request("/oauth2/token", data=data, headers={"Content-Type": "application/x-www-form-urlencoded"})
 
 
 def _discord_get(path: str, token: str) -> dict:
@@ -440,23 +520,15 @@ def _discord_get(path: str, token: str) -> dict:
 
 
 def _discord_request(path: str, *, data: bytes | None = None, headers: dict | None = None) -> dict:
-    url = path if path.startswith("http") else f"{DISCORD_API_URL}{path}"
+    if not path.startswith("/") or path.startswith("//"):
+        raise ValueError("Discord API paths must be relative")
+    url = f"{DISCORD_API_URL}{path}"
     request_headers = {"User-Agent": DISCORD_USER_AGENT, **(headers or {})}
     with urlopen(Request(url, data=data, headers=request_headers), timeout=10) as response:
-        return json.load(response)
-
-
-def _discord_http_error(error: HTTPError) -> str:
-    try:
-        payload = json.loads(error.read(2048).decode("utf-8", errors="replace"))
-        return str(payload.get("error_description") or payload.get("message") or payload.get("error") or "unknown error")
-    except (json.JSONDecodeError, AttributeError):
-        return "unknown error"
-
-
-def _discord_avatar_url(user: dict) -> str:
-    avatar = user.get("avatar")
-    return f"https://cdn.discordapp.com/avatars/{user['id']}/{avatar}.png?size=64" if avatar else ""
+        payload = response.read(65537)
+        if len(payload) > 65536:
+            raise ValueError("Discord response too large")
+        return json.loads(payload)
 
 
 def _parsed_datetime(value, fallback: datetime | None = None) -> datetime:

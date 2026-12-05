@@ -11,6 +11,7 @@
     </summary>
     <div class="site-nav-menu">
       <nav aria-label="All utilities">
+        {% if discord_reauthorize|default(false) %}<a href="{{ url_for('support.authorize', next=request.full_path.rstrip('?')) }}">Verify Discord membership</a>{% endif %}
         <a class="site-nav-primary-item" href="/"{% if active_page == 'scanner' %} aria-current="page"{% endif %}>Log Scanner</a>
         <a class="site-nav-primary-item" href="/people"{% if active_page == 'people' %} aria-current="page"{% endif %}>People</a>
         <a class="site-nav-primary-item" href="/analytics"{% if active_page == 'analytics' %} aria-current="page"{% endif %}>Analytics</a>
