@@ -94,6 +94,7 @@ development. Real process environment variables take precedence.
 - `LOGSCAN_API_KEY` authenticates automated log uploads. Generate a long random value.
 - `DISCORD_CLIENT_ID` and `DISCORD_CLIENT_SECRET` identify a Discord application used for account sign-in.
 - People and support authorization use Discord OAuth; no bot installation or `DISCORD_BOT_TOKEN` is required. Unrelated bot uploads and webhooks retain their existing configuration.
+- `DISCORD_OAUTH_KEYRING_FILE` supplies the separate AES-256-GCM deployment keyring. See [OAuth credential security](OAUTH_CREDENTIALS.md) for generation, Compose secrets, backup and rotation. There is no generated startup key or plaintext fallback.
 - `DISCORD_REDIRECT_URI` must exactly match the application's OAuth redirect; production uses `https://logscan.kometa.team/support/callback`.
 - `DISCORD_GUILD_ID` is the Kometa Discord server ID.
 - `DISCORD_SUPPORT_ROLE_IDS` is a comma-separated allowlist of support or administrator role IDs. Holding any listed role grants access.
@@ -101,7 +102,7 @@ development. Real process environment variables take precedence.
 - `LOGSCAN_SECURE_COOKIES=true` restricts support sessions to HTTPS in production.
 - `TMDB_API_KEY` enables TMDb identity resolution, profile images, and trending people.
 - `DISCORD_PEOPLE_WEBHOOK_URL` optionally announces newly discovered missing people.
-- `SCAN_STORE` selects persistent storage. For local testing, `./data/scans` keeps data inside the checkout; containers use `/data/scans`.
+- `SCAN_STORE` selects persistent storage. For local testing, `./data/scans` keeps data inside the checkout; the repository container example sets `/data/scans`. Verify the actual deployment value.
 
 The unified People page is available at <http://127.0.0.1:5000/people> when
 using Flask, or the equivalent path on the selected Waitress port.
@@ -131,11 +132,15 @@ Discord application grant. Discord avatars are omitted because their CDN URLs
 contain user IDs. Server authorization and durable requester attribution still
 use the original immutable IDs internally.
 
-**Treat the scan volume and its backups as credentials.** Tokens are stored
-server-side, not encrypted at rest by this application. Restrict volume and backup
-access to the application/operator, use host disk encryption where required, and
-never publish or serve the SQLite file. No additional service or secret is needed.
-Keep `LOGSCAN_SECRET_KEY` stable and enable secure cookies over HTTPS.
+OAuth grants are encrypted at rest using AES-256-GCM through PyCA cryptography,
+with a separate 256-bit deployment key and a fresh 96-bit random nonce for each
+write. Associated data binds each encrypted grant to its record, purpose and
+expiry. Key IDs support rotation. Missing keys, wrong keys or tampering produce
+a storage error; Logscan preserves the grant and never falls back to plaintext.
+Restrict volume and backup access and keep encryption keys outside both. This
+protects credentials in a stolen database, not a compromised running server.
+Keep `LOGSCAN_SECRET_KEY` stable and enable secure cookies over HTTPS. Follow
+[OAuth credential security](OAUTH_CREDENTIALS.md) before upgrading or rotating keys.
 
 ### OAuth deployment, existing sessions and rollback
 
@@ -149,7 +154,7 @@ leaves the existing session intact. Claims and authenticated requests remain
 blocked until consent succeeds. Anonymous submission is unchanged.
 
 Use the existing Client ID/Secret, guild, roles and exact registered callback;
-no new environment variable or bot invite is necessary. After deployment, with
+configure the required separate encryption keyring. No bot invite is necessary. After deployment, with
 the bot token unset, verify member login and Claim work, Maintainer Check/Exclude/
 Flag controls, missing CSRF rejection, reauthorization from an old session, and
 anonymous requests. Confirm role removal and leaving the guild deny the next
@@ -163,7 +168,8 @@ attribution response for integration compatibility; public scan pages omit IDs.
 
 Rollback the application image and keep the additive database table and complete
 People data intact. Older code cannot consume opaque OAuth sessions, so users
-must sign in again. Earlier releases require the bot for People operations:
+must sign in again. Never roll back to a plaintext-writing PR #133 candidate.
+Keep the encryption keyring for recovery. Earlier releases require the bot for People operations:
 keep those operations unavailable during rollback unless the prior required
 configuration is deliberately restored. Do not restore an older database over
 new ownership history. To invalidate all retained OAuth sessions, stop all app

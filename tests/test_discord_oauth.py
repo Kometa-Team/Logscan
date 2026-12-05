@@ -81,9 +81,10 @@ def test_bot_free_membership_and_current_role_removal(oauth):
 
 def expire(store, sid):
     with store.store._transaction() as connection:
-        raw = json.loads(connection.execute("SELECT payload FROM discord_oauth WHERE reference = ?", (store.reference(sid),)).fetchone()[0])
+        envelope, expiry = connection.execute("SELECT payload, expires FROM discord_oauth WHERE reference = ?", (store.reference(sid),)).fetchone()
+        raw = store.require_cipher().decrypt(store.reference(sid), expiry, envelope)
         raw["expires_at"] = 0
-        connection.execute("UPDATE discord_oauth SET payload = ? WHERE reference = ?", (json.dumps(raw), store.reference(sid)))
+        connection.execute("UPDATE discord_oauth SET payload = ? WHERE reference = ?", (store.require_cipher().encrypt(store.reference(sid), expiry, raw), store.reference(sid)))
 
 
 def test_expiry_refresh_rotates_credentials_and_checks_identity(oauth, monkeypatch):

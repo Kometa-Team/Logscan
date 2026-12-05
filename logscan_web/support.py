@@ -14,6 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from flask import Blueprint, abort, current_app, g, redirect, render_template, request, session, url_for
 
 from .discord_oauth import ACCOUNT_SESSION_SECONDS, DiscordOAuthStore, token_payload
+from .oauth_crypto import CredentialStorageError
 
 DISCORD_API_URL = "https://discord.com/api/v10"
 DISCORD_AUTHORIZE_URL = "https://discord.com/oauth2/authorize"
@@ -198,6 +199,13 @@ SUPPORT_CONFIG_KEYS = (
 def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
     blueprint = Blueprint("support", __name__, url_prefix="/support")
 
+    @blueprint.app_errorhandler(CredentialStorageError)
+    def credential_storage_unavailable(error):
+        # Never log exceptions, envelopes, token responses, configuration or
+        # locals here. Restoring the correct deployment key must recover grants.
+        current_app.logger.error("Discord credential encryption unavailable; protected access denied")
+        return {"error": str(error)}, 503
+
     @blueprint.record_once
     def register_oauth(state):
         state.app.extensions["discord_oauth"] = DiscordOAuthStore(store)
@@ -223,7 +231,10 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
             session.pop("support_user", None)
 
     def oauth_configured() -> bool:
-        return all(current_app.config.get(key) for key in SUPPORT_CONFIG_KEYS)
+        configured = all(current_app.config.get(key) for key in SUPPORT_CONFIG_KEYS)
+        if configured:
+            _oauth_store().require_cipher()
+        return configured
 
     def discord_login_required(view):
         @wraps(view)

@@ -6,3 +6,8 @@ node_modules
 __pycache__
 *.py[cod]
 tests
+.env
+.env.*
+secrets/
+.secrets/
+*oauth-keyring*.json

@@ -476,7 +476,10 @@ def test_csrf_and_expired_discord_session(service):
     with client.session_transaction() as session:
         reference = client.application.extensions["discord_oauth"].reference(session["discord_oauth"])
     with sqlite3.connect(root / "dedup.sqlite3") as connection:
-        connection.execute("UPDATE discord_oauth SET expires = 0 WHERE reference = ?", (reference,))
+        envelope, expiry = connection.execute("SELECT payload, expires FROM discord_oauth WHERE reference = ?", (reference,)).fetchone()
+        cipher = client.application.extensions["discord_oauth"].require_cipher()
+        payload = cipher.decrypt(reference, expiry, envelope)
+        connection.execute("UPDATE discord_oauth SET expires = 0, payload = ? WHERE reference = ?", (cipher.encrypt(reference, 0.0, payload), reference))
     assert submit(client, headers).status_code == 401
     assert PeopleStore(root).list() == []
 
