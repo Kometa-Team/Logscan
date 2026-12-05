@@ -71,7 +71,7 @@ class DiscordOAuthStore:
         with self.store._transaction() as connection:
             connection.execute("INSERT INTO discord_oauth VALUES (?, ?, ?, NULL, NULL)", (self.reference(sid), expires, encrypted))
             if previous_sid:
-                connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (self.reference(previous_sid),))
+                self._end_session(connection, self.reference(previous_sid))
         return sid
 
     def _reference(self, sid, server_reference):
@@ -92,6 +92,8 @@ class DiscordOAuthStore:
         value = self.require_cipher().decrypt(reference, row[1], row[0])
         if row[1] <= time.time():
             return None
+        if server_reference is None and value.get("session_ended"):
+            return None
         if value.get("client") != config.get("DISCORD_CLIENT_ID") or value.get("guild") != config.get("DISCORD_GUILD_ID"):
             return None
         return {**value, "refreshing": bool(row[2] and row[2] > time.time())}
@@ -99,6 +101,31 @@ class DiscordOAuthStore:
     def delete(self, sid, *, server_reference=None):
         with self.store._transaction() as connection:
             connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (self._reference(sid, server_reference),))
+
+    def _end_session(self, connection, reference):
+        # Existing durable dispatches retain their encrypted grant independently
+        # of the browser. The ended SID can NEVER authenticate a web session.
+        has_queue = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='people_job_authorizations'").fetchone()
+        queued = (
+            has_queue
+            and connection.execute(
+                "SELECT 1 FROM people_job_authorizations a JOIN people_jobs j ON j.id=a.job WHERE a.grant_reference=? AND j.status IN ('queued','leased') LIMIT 1", (reference,)
+            ).fetchone()
+        )
+        if not queued:
+            connection.execute("DELETE FROM discord_oauth WHERE reference=?", (reference,))
+            return
+        row = connection.execute("SELECT payload,expires FROM discord_oauth WHERE reference=?", (reference,)).fetchone()
+        if row:
+            value = self.require_cipher().decrypt(reference, row[1], row[0])
+            value["session_ended"] = True
+            connection.execute(
+                "UPDATE discord_oauth SET payload=?,lease=NULL,lease_until=NULL WHERE reference=?", (self.require_cipher().encrypt(reference, row[1], value), reference)
+            )
+
+    def end_session(self, sid):
+        with self.store._transaction() as connection:
+            self._end_session(connection, self.reference(sid))
 
     def acquire_refresh(self, sid, expected_token, *, server_reference=None):
         reference = self._reference(sid, server_reference)

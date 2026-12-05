@@ -94,11 +94,29 @@ ID, unique token, attempt number, expiry, immutable manifest and its hash. The
 server independently re-verifies the submitting human's guild membership through
 their encrypted OAuth grant before leasing. Only a server-side hashed grant
 reference is bound to the job; neither that reference nor OAuth credentials reach
-workers. Logout, expired sessions, revoked consent, missing keys and Discord errors
-fail closed. Re-submitting the same exact input after reauthorization can refresh
+workers. Ordinary browser logout ends the web session immediately, including a
+copied old cookie, but retains a queued dispatch's encrypted grant server-side.
+It does not mean "cancel the work I already dispatched." Reauthorization also
+does not erase that durable dispatch. Access-token refresh remains fenced and
+never resurrects the ended browser session. The grant's existing absolute 30-day
+lifetime still applies; a five-day queue delay does not itself invalidate it.
+Expired grants, revoked consent, missing keys and Discord errors fail closed.
+Re-submitting the same exact input after reauthorization can refresh
 the binding without changing the immutable job. No Discord bot is required.
 A departed owner's queued
 job can be cancelled by a verified Maintainer, without changing its owner.
+
+Temporary Discord failures hold work in `queued`, consume no attempt and return a
+retryable service error. Membership removal or dispatching Maintainer role removal
+denies a new lease; restoring service alone never overrides a denial. Cancel a job
+to revoke its processing authority and fence a running attempt. Revoking Discord
+consent also blocks subsequent leases. A lease already issued may finish within
+its bounded deadline: browser logout, a later role change or a temporary outage
+does not silently reinterpret a valid processing attempt as human approval.
+Cancellation and worker revocation fence it immediately. Every new submission,
+cancellation and recovery requires fresh web authorization and CSRF. Approval and
+publication remain separate operations. Do not retain these grants in plaintext
+or give them to a worker; the existing encrypted keyring and backup rules apply.
 
 Only **one globally active heavyweight job** is admitted, regardless of worker
 count. Leases last 300 seconds, renew for at most 1800 seconds per attempt, and are

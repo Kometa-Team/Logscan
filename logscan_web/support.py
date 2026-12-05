@@ -529,7 +529,7 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
 
     @blueprint.post("/logout")
     def logout():
-        _oauth_store().delete(session.get("discord_oauth"))
+        _oauth_store().end_session(session.get("discord_oauth"))
         session.clear()
         return redirect(url_for("index"))
 
