@@ -30,6 +30,7 @@ class PeopleImageStyle:
     extensions: tuple[str, ...] = (".jpg", ".png")
     # Root filenames remain accepted for older Kometa log URLs.
     image_paths: tuple[str, ...] = (r"[^/]+/Images/[^/]+", r"[^/]+")
+    required: bool = False
 
     @property
     def readme_url(self) -> str:
@@ -42,12 +43,17 @@ class PeopleImageStyle:
 
 
 PEOPLE_IMAGE_STYLES = (
-    PeopleImageStyle("primary", "Kometa Repo Image", "People-Images"),
+    PeopleImageStyle("primary", "Kometa Repo Image", "People-Images-1500", branch="main", extensions=(".jpg",), required=True),
     PeopleImageStyle("bw", "Black & White", "People-Images-bw"),
     PeopleImageStyle("diiivoy", "DIIIVOY", "People-Images-diiivoy"),
     PeopleImageStyle("diiivoycolor", "DIIIVOY Color", "People-Images-diiivoycolor"),
     PeopleImageStyle("rainier", "Rainier", "People-Images-rainier"),
     PeopleImageStyle("signature", "Signature", "People-Images-signature"),
+    PeopleImageStyle("transparent", "Transparent", "People-Images-transparent-1500", branch="main", extensions=(".png",), required=True),
+)
+# Older log URLs remain recognizable; their bytes do not satisfy the new pair.
+LEGACY_SOURCE_STYLES = (
+    PeopleImageStyle("primary", "Kometa Repo Image", "People-Images"),
     PeopleImageStyle("transparent", "Transparent", "People-Images-transparent", extensions=(".png", ".jpg")),
 )
 
@@ -93,7 +99,7 @@ def person_from_image_url(value: str) -> tuple[PeopleImageStyle, str] | None:
         parts = url.path.lstrip("/").split("/")
         if len(parts) < 4 or parts[0].casefold() != "kometa-team":
             return None
-        style = next((item for item in PEOPLE_IMAGE_STYLES if item.repository.casefold() == parts[1].casefold()), None)
+        style = next((item for item in (*PEOPLE_IMAGE_STYLES, *LEGACY_SOURCE_STYLES) if item.repository.casefold() == parts[1].casefold()), None)
         if style is None:
             return None
         rest = parts[2:]
@@ -124,10 +130,15 @@ def parse_people_inventory(style: PeopleImageStyle, tree: dict) -> dict[str, str
             return None
         if entry["type"] != "blob":
             continue
+        if entry.get("mode", "100644") != "100644":
+            return None
         url = f"https://raw.githubusercontent.com/Kometa-Team/{style.repository}/{style.branch}/{quote(entry['path'], safe='/')}"
         person = person_from_image_url(url)
         if person is not None:
-            images[person_name_key(person[1])] = url
+            key = person_name_key(person[1])
+            if key in images and images[key] != url:
+                return None
+            images[key] = url
     return PeopleImageInventory(images, tree["sha"])
 
 
@@ -242,6 +253,13 @@ def assess_people_images(candidate: dict, inventories: dict[str, dict[str, str]]
     availability = {}
     for style in PEOPLE_IMAGE_STYLES:
         inventory = (inventories or {}).get(style.label)
+        if isinstance(inventory, PeopleImageInventory):
+            try:
+                age = (datetime.now(UTC) - datetime.fromisoformat(inventory.checked_at)).total_seconds()
+                if not 0 <= age < 3600:
+                    inventory = None
+            except (ValueError, TypeError):
+                inventory = None
         if names & style.excluded_names:
             status = "not_applicable"
         elif inventory is None:
@@ -250,7 +268,12 @@ def assess_people_images(candidate: dict, inventories: dict[str, dict[str, str]]
             status = "present" if any(name in inventory for name in names) else "missing"
             if status == "missing" and isinstance(inventory, PeopleImageInventory) and not inventory.complete:
                 status = "unknown"
-        availability[style.key] = {"label": style.label, "repository": style.repository, "status": status}
+            if status == "present":
+                url = next(inventory[name] for name in sorted(names) if name in inventory)
+                parsed = person_from_image_url(url)
+                if parsed is None or parsed[0] != style:
+                    status = "unknown"
+        availability[style.key] = {"label": style.label, "repository": style.repository, "status": status, "required": style.required}
         if status == "present":
             url = next(inventory[name] for name in sorted(names) if name in inventory)
             parsed = person_from_image_url(url)
@@ -272,7 +295,7 @@ def assess_people_images(candidate: dict, inventories: dict[str, dict[str, str]]
             verified_at = next((getattr(inventory, "verified_images", {}).get(name) for name in names if name in getattr(inventory, "verified_images", {})), None)
             if verified_at:
                 availability[style.key].update(checked_at=verified_at, verification_source="image_url")
-    states = {item["status"] for item in availability.values()}
+    states = {item["status"] for item in availability.values() if item["required"]}
     overall = "incomplete" if "missing" in states else "pending_verification" if "unknown" in states else "complete"
     return {**candidate, "style_availability": availability, "people_image_status": overall}
 

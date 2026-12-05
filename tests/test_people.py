@@ -93,7 +93,8 @@ class Response:
 def fake_urlopen(request, timeout=0):
     url = request.full_url
     if "api.github.com/repos/Kometa-Team/People-Images" in url:
-        return Response({"sha": "verified-tree", "truncated": False, "tree": [{"type": "blob", "path": "C/Images/Completed Person.jpg"}]})
+        extension = "png" if "People-Images-transparent-1500/" in url else "jpg"
+        return Response({"sha": "verified-tree", "truncated": False, "tree": [{"type": "blob", "path": f"C/Images/Completed Person.{extension}"}]})
     if "raw.githubusercontent.com" in url:
         readme = "* [Completed Person](https://example.test/completed.jpg)\n" if "People-Images/refs" in url else ""
         return Response(readme, "text/plain")
@@ -518,7 +519,7 @@ class StreamingScanTests(unittest.TestCase):
         authenticated = client.get(path).get_data(as_text=True)
         self.assertIn("Signed in as", authenticated)
         self.assertIn("Discord Viewer", authenticated)
-        self.assertIn('src="https://cdn.example/viewer.png"', authenticated)
+        self.assertNotIn('src="https://cdn.example/viewer.png"', authenticated)
         self.assertIn("My uploads", authenticated)
 
     def test_direct_batch_link_shows_authentication_state_and_my_uploads(self):
@@ -550,7 +551,7 @@ class StreamingScanTests(unittest.TestCase):
         authenticated = client.get(path).get_data(as_text=True)
         self.assertIn("Signed in as", authenticated)
         self.assertIn("Batch Viewer", authenticated)
-        self.assertIn('src="https://cdn.example/batch-viewer.png"', authenticated)
+        self.assertNotIn('src="https://cdn.example/batch-viewer.png"', authenticated)
         self.assertIn("My uploads", authenticated)
 
     def test_bot_upload_runs_in_background_and_preserves_requester(self):
@@ -2281,7 +2282,7 @@ class PeopleUnionTests(unittest.TestCase):
 
     def test_known_requester_is_returned_with_missing_person(self):
         person = next(person for person in self.request_people() if person["tmdb_id"] == 1)
-        self.assertEqual(person["requested_by"], [{"name": "Request User", "id": "123"}])
+        self.assertEqual(person["requested_by"], [{"name": "Request User"}])
         self.assertEqual(person["provenance_tags"], ["Log Upload"])
 
     def test_log_upload_tag_is_searchable_for_historical_records(self):
@@ -2292,7 +2293,7 @@ class PeopleUnionTests(unittest.TestCase):
     def test_historical_log_record_uses_searchable_unknown_requester(self):
         people = self.request_people(tag="unknown")
         self.assertEqual([person["tmdb_id"] for person in people], [3])
-        self.assertEqual(people[0]["requested_by"], [{"name": "Unknown", "id": None}])
+        self.assertEqual(people[0]["requested_by"], [{"name": "Unknown"}])
 
     def test_requesters_accumulate_without_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2317,7 +2318,7 @@ class PeopleUnionTests(unittest.TestCase):
         self.assertEqual(
             person["requested_by"],
             [
-                {"name": "Updated Name", "id": "1"},
+                {"name": "First Name", "id": "1"},
                 {"name": "Second User", "id": "2"},
             ],
         )
@@ -2405,7 +2406,7 @@ class PeopleUnionTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 people = response.get_json()["people"]
                 alice = next(person for person in people if person["tmdb_id"] == 1)
-                self.assertEqual(alice["requested_by"], [{"name": "Automation", "id": "automation:top-250"}])
+                self.assertEqual(alice["requested_by"], [{"name": "Automation"}])
                 self.assertEqual(alice["provenance_tags"], ["Automated Top 250"])
                 self.assertNotIn("Completed Person", [record["name"] for record in PeopleStore(directory).list()])
                 self.assertEqual(AnonymousAnalyticsStore(directory).snapshot()["totals"]["people_submitted"], 1)
@@ -2453,7 +2454,7 @@ class PeopleUnionTests(unittest.TestCase):
     def test_repository_image_reconciliation_only_removes_missing_source(self):
         completed = next(person for person in self.request_people() if person["name"] == "Completed Person")
         self.assertEqual(completed["sources"], ["trending"])
-        self.assertEqual(completed["kometa_image"], "https://raw.githubusercontent.com/Kometa-Team/People-Images/master/C/Images/Completed%20Person.jpg")
+        self.assertEqual(completed["kometa_image"], "https://raw.githubusercontent.com/Kometa-Team/People-Images-1500/main/C/Images/Completed%20Person.jpg")
 
     def test_repository_image_reconciliation_ignores_accents_but_not_partial_names(self):
         Path(STORE.name, "people.json").write_text(
@@ -2468,7 +2469,8 @@ class PeopleUnionTests(unittest.TestCase):
 
         def accented_urlopen(request, timeout=0):
             if "api.github.com/repos/Kometa-Team/People-Images" in request.full_url:
-                return Response({"sha": "verified-tree", "truncated": False, "tree": [{"type": "blob", "path": "H/Images/Hikaru Kondô.jpg"}]})
+                extension = "png" if "People-Images-transparent-1500/" in request.full_url else "jpg"
+                return Response({"sha": "verified-tree", "truncated": False, "tree": [{"type": "blob", "path": f"H/Images/Hikaru Kondô.{extension}"}]})
             return fake_urlopen(request, timeout)
 
         with patch("logscan_web.app.urlopen", side_effect=accented_urlopen):
@@ -2536,10 +2538,16 @@ class PeopleUnionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_data(as_text=True).splitlines(), ["1|Alice Person"])
 
-    def authorize_support(self):
+    def authorize_support(self, *, oauth=False):
+        self.client.get("/people")
         with self.client.session_transaction() as support_session:
             support_session["support_authorized_at"] = 9999999999
             support_session["support_user"] = {"id": "42", "username": "Support Person", "avatar": "https://cdn.example/avatar.png"}
+            if oauth:
+                support_session["discord_oauth"] = app.extensions["discord_oauth"].create(
+                    {"id": "42", "username": "Support Person"}, app.config, {"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": time.time() + 3600}
+                )
+                support_session.pop("support_user")
 
     def test_support_identity_is_visible_in_shared_menu_on_every_public_page(self):
         self.authorize_support()
@@ -2549,7 +2557,7 @@ class PeopleUnionTests(unittest.TestCase):
             self.assertIn("Support Person", body)
             self.assertIn("Sign out", body)
             self.assertIn('class="header-my-uploads"', body)
-            self.assertIn('src="https://cdn.example/avatar.png"', body)
+            self.assertNotIn('src="https://cdn.example/avatar.png"', body)
             self.assertIn("view=mine", body)
             if path == "/":
                 self.assertIn("Uploading as Support Person", body)
@@ -2577,17 +2585,27 @@ class PeopleUnionTests(unittest.TestCase):
             payload = self.client.get("/api/people", query_string={"sources": "trending"}).get_json()
         self.assertFalse(payload["actions_enabled"])
         for action in ("check", "flag", "exclude"):
-            self.assertEqual(self.client.post(f"/api/people/tmdb-1/{action}").status_code, 404)
+            self.assertEqual(self.client.post(f"/api/people/tmdb-1/{action}").status_code, 403)
 
     def test_people_actions_are_enabled_for_support_session(self):
-        self.authorize_support()
-        with patch("logscan_web.app.urlopen", side_effect=fake_urlopen):
+        with (
+            patch.dict(app.config, DISCORD_CLIENT_ID="client", DISCORD_CLIENT_SECRET="secret", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"}),
+            patch("logscan_web.support._discord_request", return_value={"user": {"id": "42"}, "roles": ["54321"]}),
+            patch("logscan_web.app.urlopen", side_effect=fake_urlopen),
+        ):
+            self.authorize_support(oauth=True)
             payload = self.client.get("/api/people", query_string={"sources": "trending"}).get_json()
         self.assertTrue(payload["actions_enabled"])
 
     def test_complete_removes_missing_and_temporarily_checks_trending(self):
-        self.authorize_support()
-        response = self.client.post("/api/people/tmdb-1/check")
+        with (
+            patch.dict(app.config, DISCORD_CLIENT_ID="client", DISCORD_CLIENT_SECRET="secret", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"}),
+            patch("logscan_web.support._discord_request", return_value={"user": {"id": "42"}, "roles": ["54321"]}),
+        ):
+            self.authorize_support(oauth=True)
+            with self.client.session_transaction() as session:
+                csrf = session["people_csrf"]
+            response = self.client.post("/api/people/tmdb-1/check", headers={"X-CSRF-Token": csrf})
         self.assertEqual(response.status_code, 204)
         self.assertEqual([person["tmdb_id"] for person in self.request_people()], [3, 2])
 
@@ -2664,12 +2682,13 @@ class PeopleUnionTests(unittest.TestCase):
         self.assertNotIn("filenames", payload)
 
     def test_api_internal_errors_are_returned_as_json(self):
+        previous = app.config.get("PROPAGATE_EXCEPTIONS")
         app.config["PROPAGATE_EXCEPTIONS"] = False
         try:
             with patch("logscan_web.storage.AnonymousAnalyticsStore.snapshot", side_effect=RuntimeError("private failure detail")):
                 response = self.client.get("/api/analytics")
         finally:
-            app.config.pop("PROPAGATE_EXCEPTIONS", None)
+            app.config["PROPAGATE_EXCEPTIONS"] = previous
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.mimetype, "application/json")
         self.assertNotIn("private failure detail", response.get_data(as_text=True))

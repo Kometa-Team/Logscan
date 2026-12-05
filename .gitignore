@@ -6,6 +6,11 @@ __pycache__/
 node_modules/
 .idea/
 .env
+.env.*
+!.env.example
+secrets/
+.secrets/
+*oauth-keyring*.json
 data/scans/
 .local-server.out.log
 .local-server.err.log

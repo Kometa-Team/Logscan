@@ -65,6 +65,25 @@ class SupportConsoleTests(unittest.TestCase):
             return scan_id
 
         self.client = self.app.test_client()
+        self.roles = {"42": ["support-role"], "99": ["support-role"]}
+        self.discord = patch("logscan_web.support._discord_request", side_effect=self.discord_response)
+        self.discord.start()
+        self.addCleanup(self.discord.stop)
+
+    def discord_response(self, path, **kwargs):
+        from logscan_web.support import discord_session_user
+
+        user = discord_session_user()
+        return {"roles": self.roles.get(user["id"], [])}
+
+    def bind_session(self, cookie, user=None):
+        user = user or {"id": "42", "username": "Support Person"}
+        cookie["discord_oauth"] = self.app.extensions["discord_oauth"].create(
+            user, self.app.config, {"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": time.time() + 3600}
+        )
+        cookie["support_access"] = bool(self.roles.get(user["id"]))
+        cookie.pop("discord_user", None)
+        cookie.pop("support_user", None)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -124,12 +143,7 @@ class SupportConsoleTests(unittest.TestCase):
 
     def authorize_session(self):
         with self.client.session_transaction() as support_session:
-            support_session["support_authorized_at"] = 9999999999
-            support_session["support_user"] = {
-                "id": "42",
-                "username": "Support Person",
-                "avatar": "",
-            }
+            self.bind_session(support_session)
 
     def test_account_session_remains_authorized_for_30_days(self):
         with self.app.test_request_context("/"):
@@ -151,12 +165,13 @@ class SupportConsoleTests(unittest.TestCase):
             session["discord_user"] = {"id": "42"}
             session["support_authorized_at"] = time.time()
             session["support_access"] = True
+            self.bind_session(session)
             with patch("logscan_web.support._discord_request", return_value={"roles": ["support-role"]}) as request:
                 self.assertTrue(support_session_authorized())
                 self.assertTrue(support_session_authorized())
                 request.assert_called_once_with(
-                    "/guilds/guild/members/42",
-                    headers={"Authorization": "Bot bot-secret"},
+                    "/users/@me/guilds/guild/member",
+                    headers={"Authorization": "Bearer access-token"},
                 )
 
     def test_newly_granted_support_role_is_recognized_without_signing_in_again(self):
@@ -168,6 +183,7 @@ class SupportConsoleTests(unittest.TestCase):
             session["discord_user"] = {"id": "42"}
             session["support_authorized_at"] = time.time()
             session["support_access"] = False
+            self.bind_session(session)
             with patch("logscan_web.support._discord_request", return_value={"roles": ["support-role"]}):
                 self.assertTrue(support_session_authorized())
 
@@ -180,6 +196,7 @@ class SupportConsoleTests(unittest.TestCase):
             session["discord_user"] = {"id": "42"}
             session["support_authorized_at"] = time.time()
             session["support_access"] = True
+            self.bind_session(session)
             with patch("logscan_web.support._discord_request", return_value={"roles": []}):
                 self.assertFalse(support_session_authorized())
         with self.app.test_request_context("/"):
@@ -189,10 +206,11 @@ class SupportConsoleTests(unittest.TestCase):
             session["discord_user"] = {"id": "42"}
             session["support_authorized_at"] = time.time()
             session["support_access"] = True
+            self.bind_session(session)
             with patch("logscan_web.support._discord_request", side_effect=URLError("offline")):
                 self.assertFalse(support_session_authorized())
 
-    def test_support_role_without_bot_token_expires_after_eight_hours(self):
+    def test_legacy_role_assertion_cannot_authorize_without_oauth_grant(self):
         with self.app.test_request_context("/"):
             from flask import session
             from logscan_web.support import support_session_authorized
@@ -201,7 +219,7 @@ class SupportConsoleTests(unittest.TestCase):
             session["support_authorized_at"] = time.time()
             session["support_access"] = True
             session["support_role_verified_at"] = time.time() - (7 * 60 * 60)
-            self.assertTrue(support_session_authorized())
+            self.assertFalse(support_session_authorized())
             session["support_role_verified_at"] = time.time() - (9 * 60 * 60)
             self.assertFalse(support_session_authorized())
 
@@ -218,7 +236,7 @@ class SupportConsoleTests(unittest.TestCase):
             self.assertTrue(support_session_role_hint())
             self.assertTrue(support_role_refresh_required())
 
-    def test_bot_revalidation_does_not_require_oauth_refresh_link(self):
+    def test_bot_token_cannot_authorize_a_legacy_session(self):
         self.app.config["DISCORD_BOT_TOKEN"] = "bot-secret"
         with self.app.test_request_context("/"):
             from flask import session
@@ -229,7 +247,7 @@ class SupportConsoleTests(unittest.TestCase):
             session["support_access"] = True
             session["support_role_verified_at"] = time.time() - (9 * 60 * 60)
 
-            self.assertFalse(support_role_refresh_required())
+            self.assertTrue(support_role_refresh_required())
 
     def test_regular_user_console_only_lists_owned_uploads(self):
         with self.client.session_transaction() as support_session:
@@ -256,6 +274,7 @@ class SupportConsoleTests(unittest.TestCase):
             support_session["support_authorized_at"] = 9999999999
             support_session["support_access"] = True
             support_session["discord_user"] = {"id": "support-99", "username": "Helper", "avatar": ""}
+            self.bind_session(support_session, {"id": "99", "username": "Helper"})
         personal = self.client.get("/support/logs").get_data(as_text=True)
         self.assertIn("My uploads", personal)
         self.assertNotIn("discord-example.log", personal)
@@ -286,7 +305,10 @@ class SupportConsoleTests(unittest.TestCase):
             self.assertTrue(support_session["oauth_state"])
 
     @patch("logscan_web.support._discord_get")
-    @patch("logscan_web.support._discord_token", return_value="access-token")
+    @patch(
+        "logscan_web.support._discord_token",
+        return_value={"access_token": "access-token", "refresh_token": "refresh-token", "scope": "identify guilds.members.read", "token_type": "Bearer", "expires_in": 3600},
+    )
     def test_callback_allows_configured_role(self, _token, discord_get):
         discord_get.side_effect = [
             {"id": "42", "username": "helper", "global_name": "Support Person", "avatar": None},
@@ -294,18 +316,23 @@ class SupportConsoleTests(unittest.TestCase):
         ]
         with self.client.session_transaction() as support_session:
             support_session["oauth_state"] = "state"
+            support_session["oauth_started"] = time.time()
             support_session["oauth_next"] = "/support/logs"
         response = self.client.get("/support/callback?state=state&code=code")
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.location, "/support/logs")
         with self.client.session_transaction() as support_session:
-            self.assertEqual(support_session["discord_user"]["id"], "42")
+            self.assertNotIn("discord_user", support_session)
+            self.assertEqual(self.app.extensions["discord_oauth"].get(support_session["discord_oauth"], self.app.config)["user"]["id"], "42")
             self.assertTrue(support_session["support_access"])
             self.assertTrue(support_session.permanent)
             self.assertIn("support_role_verified_at", support_session)
 
     @patch("logscan_web.support._discord_get")
-    @patch("logscan_web.support._discord_token", return_value="access-token")
+    @patch(
+        "logscan_web.support._discord_token",
+        return_value={"access_token": "access-token", "refresh_token": "refresh-token", "scope": "identify guilds.members.read", "token_type": "Bearer", "expires_in": 3600},
+    )
     def test_callback_allows_member_without_support_console_role(self, _token, discord_get):
         discord_get.side_effect = [
             {"id": "9", "username": "member", "avatar": None},
@@ -313,10 +340,12 @@ class SupportConsoleTests(unittest.TestCase):
         ]
         with self.client.session_transaction() as support_session:
             support_session["oauth_state"] = "state"
+            support_session["oauth_started"] = time.time()
         response = self.client.get("/support/callback?state=state&code=code")
         self.assertEqual(response.status_code, 302)
         with self.client.session_transaction() as support_session:
-            self.assertEqual(support_session["discord_user"]["id"], "9")
+            self.assertNotIn("discord_user", support_session)
+            self.assertEqual(self.app.extensions["discord_oauth"].get(support_session["discord_oauth"], self.app.config)["user"]["id"], "9")
             self.assertFalse(support_session["support_access"])
 
     def test_missing_configuration_is_logged_without_secret_values(self):
@@ -857,7 +886,8 @@ class SupportConsoleTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.location, "/support/logs?view=mine")
         self.assertIsNone(self.store.get(self.scan_id))
-        self.assertIn("user_id=42", "\n".join(captured.output))
+        self.assertNotIn("user_id=", "\n".join(captured.output))
+        self.assertIn("Stored log deleted", "\n".join(captured.output))
 
     def test_support_member_my_uploads_deletion_keeps_other_owners(self):
         result = SimpleNamespace(filename="shared.log", recommendations=[], metadata={}, overview={"uploaded_by_id": "99"}, categories=[])

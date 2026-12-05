@@ -9,7 +9,7 @@ from logscan_web.people_images import PEOPLE_IMAGE_STYLES
 from logscan_web.people_readme import PeopleReadmeCache
 
 STYLE = PEOPLE_IMAGE_STYLES[-1]
-README = "# Kometa People Images (1 Images)\n* [Bruce Langley](https://raw.githubusercontent.com/Kometa-Team/People-Images-transparent/master/B/Images/Bruce%20Langley.png)\n"
+README = "# Kometa People Images (1 Images)\n* [Bruce Langley](https://raw.githubusercontent.com/Kometa-Team/People-Images-transparent-1500/main/B/Images/Bruce%20Langley.png)\n"
 
 
 class Response(BytesIO):
