@@ -31,7 +31,7 @@ def test_direct_submissions_preserve_events_and_never_steal(service):
     _, create, root, _ = service
     app = create()
     anonymous, headers = visitor(app)
-    assert submit(anonymous, headers).json["owner"] is None
+    assert "owner" not in submit(anonymous, headers).json
     first, headers = visitor(app, {"id": "111", "username": "Same name"})
     result = submit(first, headers)
     assert result.json["owner"] == {"name": "Same name"}
@@ -229,13 +229,68 @@ def test_public_payloads_minimize_identity_and_event_details(service, authentica
         assert "ownership_history" not in text and "submission_events" not in text
         assert "claimed_at" not in text and "requested_at" not in text
     person = next(person for person in payloads[1]["people"] if person["tmdb_id"] == 777)
-    assert person["owner"] == {"name": "Display name"}
-    assert person["is_owner"] is authenticated
+    if authenticated:
+        assert person["owner"] == {"name": "Display name"}
+        assert person["is_owner"] and person["ownership_visible"]
+    else:
+        assert not {"owner", "ownership_visible", "is_owner", "can_claim"} & person.keys()
     assert person["requested_by"] == [{"name": "Display name"}]
     assert person["submission_count"] == 1
     # Minimization is a response boundary, never a destructive data migration.
     state = PeopleStore(root).ownership([777])[777]
     assert state["owner"]["id"] == user_id and state["submission_events"][0]["id"] == user_id
+
+
+@pytest.mark.parametrize("audience", ["anonymous", "contributor", "owner", "other_owner", "maintainer", "failed_membership", "unavailable"])
+def test_ownership_visibility_requires_current_guild_authority(service, monkeypatch, audience):
+    _, create, root, _ = service
+    store = discovered(root)
+    if audience in {"anonymous", "owner", "other_owner", "failed_membership", "unavailable"}:
+        store.claim("tmdb-777", {"id": "111", "name": "Private owner"})
+    app = create()
+    identity = "111" if audience == "owner" else "222"
+    client, headers = visitor(app, None if audience == "anonymous" else {"id": identity, "username": "Viewer"})
+
+    def membership(*args, **kwargs):
+        if audience == "failed_membership":
+            raise HTTPError("https://discord.com", 404, "Not a member", {}, None)
+        if audience == "unavailable":
+            raise URLError("private failure detail")
+        return {"user": {"id": identity}, "roles": ["54321"] if audience == "maintainer" else []}
+
+    monkeypatch.setattr(support, "_discord_request", membership)
+    listing = client.get("/api/people").json
+    search = client.get("/api/people/search?q=777").json
+    visible = audience not in {"anonymous", "failed_membership", "unavailable"}
+    for payload in (listing, search):
+        person = next(item for item in payload["people"] if item["tmdb_id"] == 777)
+        assert not {"ownership_history", "submission_events"} & person.keys()
+        if visible:
+            assert person["ownership_visible"]
+            assert person["can_claim"] is (audience in {"contributor", "maintainer"})
+            assert person["is_owner"] is (audience == "owner")
+            if audience in {"owner", "other_owner"}:
+                assert person["owner"] == {"name": "Private owner"}
+        else:
+            assert not {"owner", "ownership_visible", "can_claim", "is_owner"} & person.keys()
+            assert "Private owner" not in json.dumps(person)
+    assert listing["actions_enabled"] is (audience == "maintainer")
+    if audience in {"anonymous", "failed_membership", "unavailable"}:
+        assert claim(client, headers).status_code == {"anonymous": 401, "failed_membership": 403, "unavailable": 503}[audience]
+    assert (store.ownership([777])[777]["owner"] is not None) is (audience not in {"contributor", "maintainer"})
+
+
+def test_anonymous_duplicate_submission_does_not_disclose_existing_owner(service):
+    _, create, root, _ = service
+    app = create()
+    owner, headers = visitor(app, {"id": "111", "username": "Owner"})
+    assert submit(owner, headers).status_code == 201
+    anonymous, headers = visitor(app)
+    result = submit(anonymous, headers)
+    assert result.status_code == 200 and result.json["submission_count"] == 2
+    assert not {"owner", "ownership_visible", "can_claim", "is_owner"} & result.json.keys()
+    state = PeopleStore(root).ownership([777])[777]
+    assert state["owner"]["id"] == "111" and len(state["submission_events"]) == 2
 
 
 def test_ordinary_store_reads_need_no_schema_or_writer_lock(service):
