@@ -72,6 +72,7 @@ from .support import (
     discord_public_user,
     discord_session_user,
     people_session_member,
+    people_display_member,
     support_role_refresh_required,
     support_session_authorized,
     support_session_role_hint,
@@ -2270,7 +2271,7 @@ def create_app() -> Flask:
         if hasattr(g, "people_optional_member"):
             return g.people_optional_member
         try:
-            g.people_optional_member = people_session_member()
+            g.people_optional_member = people_display_member()
         except PeopleAuthorizationError:
             g.people_optional_member = None
         return g.people_optional_member
@@ -2457,7 +2458,7 @@ def create_app() -> Flask:
             per_page=per_page,
             sources=sorted(sources),
             actions_enabled=bool(member and member["maintainer"] and not (background and loading["refreshing"])),
-            authorization=people_authorization_status(),
+            authorization=people_authorization_status(display=background),
             loading=loading,
             tag=tag_query,
             selected_tags=selected_tags,

@@ -13,6 +13,42 @@ identity, not current guild membership. `actions_enabled` controls Maintainer
 Check/Exclude/Flag actions only: a verified Contributor can claim work while
 that flag is false.
 
+### Poster polling and disappearing claim controls
+
+The reported transition is reproduced with TMDb 4705772 in an isolated fixture:
+an authorized repository-progress response includes `can_claim`; an injected
+network timeout on the completion response omits all ownership fields while
+the durable owner remains null. The renderer then rebuilds the card without
+the claim control. An HTTP 429 or an active refresh lease produces the same
+authorization transition. This demonstrates the failure mechanism; it does
+**not** establish that the production incident was rate limiting. There is no
+completion-specific rule revoking Contributor eligibility. Poster refresh and
+guild verification were unnecessarily coupled by one Discord call per poll.
+
+Only `GET /api/people?background=1` now reuses a successful membership preview
+for at most 60 seconds per application process (bounded to 128 sessions).
+Every request still authenticates/decrypts the live grant. The preview is bound
+to the opaque session, access-token fingerprint, OAuth application, guild and
+configured role set, and stops before token refresh is due. A missing grant,
+refresh in progress, decryption failure, changed identity/configuration, or
+expiry prevents reuse. `authorization.verification` distinguishes `current`
+from `recent` verification. Other reads, sign-in and every mutation retain fresh
+checks. A fresh check invalidates the old preview before contacting Discord;
+no client parameter can enable this display cache for a mutation. Membership
+or role removal can remain visible for up to 60 seconds on read-only polling,
+but never authorizes a claim or maintenance action.
+
+When verification temporarily fails, the browser retains only clearly marked
+last-verified ownership details for the same displayed TMDb item. Claim and
+maintenance controls are paused, and no absent ownership field is interpreted
+as an ownership change. Successful re-verification replaces those details with
+current data; anonymous, reauthorization-required and membership-denied states
+clear them. This preview is in page memory only and never supplies mutation
+authority. Guild/refresh HTTP failures log only their stage and numeric status
+(for example `People guild membership failed: Discord HTTP 429`), allowing
+operators to distinguish observed rate limiting from other causes without
+logging credentials, user IDs or upstream response bodies.
+
 The existing OAuth flow already requests exactly `identify guilds.members.read`.
 Legacy identity-only sessions must repeat consent; login state, CSRF tokens and
 People data survive this transition. Each protected mutation checks current
@@ -27,7 +63,7 @@ upstream response bodies or encryption configuration:
 | State | Meaning and next action |
 | --- | --- |
 | `anonymous` | Public browsing and anonymous requests remain available. |
-| `verified` | Current guild member; Contributor is true. Maintainer reflects current configured roles, independently of claim eligibility. |
+| `verified` | Verified guild member; Contributor is true. Polls identify recent versus current verification. Maintainer reflects configured roles, independently of claim eligibility; mutations always check current roles. |
 | `reauthorization_required` | Missing/expired grant, old identity-only session, revoked credentials or missing consent. Use **Verify Discord membership**, complete consent and retry. |
 | `membership_denied` | Discord reports no current Kometa guild membership, or membership screening is incomplete. Join/complete screening before retrying. |
 | `service_unavailable` | Discord timeout, rate limit, refresh in progress, storage I/O failure or malformed upstream data. Retry later; mutations remain denied. |

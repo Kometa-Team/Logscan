@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import secrets
 import sqlite3
@@ -79,6 +80,14 @@ def people_session_member() -> dict:
         return g.people_member
     if hasattr(g, "people_authorization_error"):
         raise g.people_authorization_error
+    # A fresh check (especially a mutation) supersedes any read-only preview.
+    preview = current_app.extensions["people_membership_preview"]
+    reference = _oauth_store().reference(session.get("discord_oauth"))
+    with preview["lock"]:
+        if reference:
+            preview["revision"] += 1
+        g.people_preview_revision = preview["revision"]
+        preview["entries"].pop(reference, None)
     try:
         g.people_member = _people_oauth_member()
         return g.people_member
@@ -106,6 +115,46 @@ def _reauthorize():
     raise PeopleAuthorizationError("Sign in with Discord again to verify your current Kometa membership.", 401)
 
 
+def people_display_member():
+    """Short-lived display authority for repository polls, NEVER mutations."""
+    if request.method != "GET" or request.endpoint != "people" or request.args.get("background") != "1":
+        return people_session_member()
+    if hasattr(g, "people_display_member"):
+        return g.people_display_member
+    try:
+        grant = _oauth_store().get(session.get("discord_oauth"), current_app.config)
+    except (CredentialStorageError, sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+        return people_session_member()  # Existing typed, fail-closed diagnostics.
+    if not grant or grant["refreshing"] or grant.get("expires_at", 0) <= time.time() + 30:
+        return people_session_member()
+    reference = _oauth_store().reference(session.get("discord_oauth"))
+    identity = (
+        hashlib.sha256(grant.get("access_token", "").encode()).digest(),
+        current_app.config.get("DISCORD_CLIENT_ID"),
+        current_app.config.get("DISCORD_GUILD_ID"),
+        frozenset(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set())),
+    )
+    preview = current_app.extensions["people_membership_preview"]
+    with preview["lock"]:
+        cached = preview["entries"].get(reference)
+        if cached and cached[0] > time.monotonic() and cached[1] == identity:
+            g.people_display_member = cached[2]
+            g.people_display_cached = True
+            return cached[2]
+    member = people_session_member()
+    # Only successful verification is cached. Fresh checks invalidate the old
+    # entry first, so a denial cannot leave a previously authorized preview.
+    with preview["lock"]:
+        # A slower read cannot restore a preview after a newer fresh denial.
+        if preview["revision"] == g.people_preview_revision:
+            preview["entries"][reference] = (time.monotonic() + min(60, grant["expires_at"] - time.time() - 30), identity, member)
+            preview["entries"].move_to_end(reference)
+            while len(preview["entries"]) > 128:
+                preview["entries"].popitem(last=False)
+    g.people_display_member = member
+    return member
+
+
 def _refresh_oauth(sid, grant):
     lease = _oauth_store().acquire_refresh(sid, grant["access_token"])
     if not lease:
@@ -119,6 +168,7 @@ def _refresh_oauth(sid, grant):
             _reauthorize()
         return {**grant, **tokens}
     except HTTPError as error:
+        current_app.logger.warning("People OAuth refresh failed: Discord HTTP %s", error.code)
         if error.code in {400, 401, 403}:
             _oauth_store().delete(sid)
             _reauthorize()
@@ -163,6 +213,7 @@ def _people_oauth_member():
         if not current or current.get("access_token") != grant["access_token"] or current["refreshing"]:
             _reauthorize()
     except HTTPError as error:
+        current_app.logger.warning("People guild membership failed: Discord HTTP %s", error.code)
         if error.code in {401, 403}:
             _oauth_store().delete(sid)
             _reauthorize()
@@ -175,11 +226,14 @@ def _people_oauth_member():
     return {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(member["roles"]))}
 
 
-def people_authorization_status():
+def people_authorization_status(*, display=False):
     """Safe diagnostics, never an authorization input or a cached role claim."""
     try:
-        member = people_session_member()
-        return {"state": "verified", "contributor": True, "maintainer": member["maintainer"]}
+        member = people_display_member() if display else people_session_member()
+        result = {"state": "verified", "contributor": True, "maintainer": member["maintainer"]}
+        if display:
+            result["verification"] = "recent" if getattr(g, "people_display_cached", False) else "current"
+        return result
     except PeopleAuthorizationError as error:
         result = {"state": error.code, "message": str(error)}
         if error.code == "reauthorization_required":
@@ -294,6 +348,7 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
     @blueprint.record_once
     def register_oauth(state):
         state.app.extensions["discord_oauth"] = DiscordOAuthStore(store)
+        state.app.extensions["people_membership_preview"] = {"entries": OrderedDict(), "lock": Lock(), "revision": 0}
 
     @blueprint.before_app_request
     def migrate_legacy_identity():

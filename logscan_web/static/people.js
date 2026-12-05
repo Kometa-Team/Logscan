@@ -112,7 +112,7 @@ function updatePeopleAuthorization(authorization) {
   const area = document.querySelector("#people-authorization");
   if (!area) return;
   area.hidden = ["anonymous", "verified"].includes(authorization.state);
-  document.querySelector("#people-authorization-message").textContent = authorization.message || "";
+  document.querySelector("#people-authorization-message").textContent = (authorization.message || "") + (authorization.state === "service_unavailable" ? " A verification failure does not change ownership. Claims are paused; any last verified ownership shown may be out of date." : "");
   // Fixed same-origin destination; never navigate to a payload-supplied URL.
   document.querySelector("#people-reauthorize").hidden = authorization.state !== "reauthorization_required";
 }
@@ -152,7 +152,7 @@ function styleAvailability(person) {
 function ownershipControls(person) {
   const area = document.createElement("div");
   area.className = "people-ownership";
-  if (!person.ownership_visible || (!person.owner && !person.can_claim)) {
+  if (!person.ownership_visible || (!person.owner && !person.can_claim && !person.ownership_stale)) {
     area.hidden = true;
     return area;
   }
@@ -169,6 +169,10 @@ function ownershipControls(person) {
   }
   if (person.is_owner) showOwned();
   else if (person.owner) label.textContent = `Claimed by ${person.owner.name}`;
+  if (person.ownership_stale) {
+    label.hidden = false;
+    label.textContent = person.owner ? `Last verified: ${label.textContent}. Verification unavailable.` : "Claim verification temporarily unavailable";
+  }
   area.append(label);
   if (person.can_claim) {
     const claim = document.createElement("button");
@@ -375,9 +379,24 @@ let loadingTimer;
 let loadingStarted;
 let renderedPeople = "";
 let stopped = false;
+let ownershipPreview = new Map();
 
 function renderPeoplePage({ people, page: currentPage, total: totalResults, total_pages: totalPages, actions_enabled: canManagePeople, available_tags: availableTags, loading, authorization }) {
   updatePeopleAuthorization(authorization);
+  if (authorization?.state === "verified") {
+    ownershipPreview = new Map(people.filter((person) => person.ownership_visible && person.tmdb_id).map((person) => [person.tmdb_id, {
+      ownership_visible: true, owner: person.owner, is_owner: person.is_owner,
+    }]));
+  } else if (authorization?.state === "service_unavailable") {
+    // An absent field is not an ownership transition. Keep only clearly marked
+    // last-verified display details; NEVER retain claim eligibility.
+    people = people.map((person) => ownershipPreview.has(person.tmdb_id) ? {
+      ...person, ...ownershipPreview.get(person.tmdb_id), can_claim: false, ownership_stale: true,
+    } : person);
+    canManagePeople = false;
+  } else if (authorization) {
+    ownershipPreview.clear();
+  }
   const signature = JSON.stringify([people, currentPage, totalResults, totalPages, canManagePeople, availableTags, !people.length && loading?.refreshing]);
   // Keep loaded portraits and expanded cards in place during progress polling.
   if (signature === renderedPeople) return;

@@ -105,7 +105,8 @@ test("membership diagnostics offer reauthorization without enabling claims or ac
     assert.equal(ids["people-authorization"].hidden, ["anonymous", "verified"].includes(state));
     assert.equal(ids["people-reauthorize"].hidden, state !== "reauthorization_required");
     assert.equal(ids["people-reauthorize"].href, "/support/authorize?next=/people");
-    assert.equal(ids["people-authorization-message"].textContent, "<private-looking text>");
+    assert.equal(ids["people-authorization-message"].textContent.startsWith("<private-looking text>"), true);
+    if (state === "service_unavailable") assert.match(ids["people-authorization-message"].textContent, /does not change ownership.*Claims are paused/);
   }
 });
 
@@ -507,7 +508,7 @@ function loadingHarness(responses) {
       return { ok: !next.error, json: async () => next };
     },
   });
-  vm.runInContext(source.slice(source.indexOf("function renderPeoplePage(")), sandbox);
+  vm.runInContext(source.slice(source.indexOf("let ownershipPreview =")), sandbox);
   return {
     ids, calls, sandbox, timers, clock, windowEvents,
     async settle() { await new Promise(setImmediate); },
@@ -550,6 +551,56 @@ test("People loading shows saved cards and real progress without rebuilding thei
   assert.equal(harness.ids.loadingRetry.hidden, false);
   assert.equal(harness.timers.size, 0);
   assert.equal(card.expanded, true);
+});
+
+test("repository polling distinguishes transient verification from a change in ownership", async () => {
+  const person = { tmdb_id: 4705772, name: "Sara Boustany", ownership_visible: true, can_claim: true, owner: null, is_owner: false };
+  const publicPerson = { tmdb_id: person.tmdb_id, name: person.name };
+  const harness = loadingHarness([
+    loadingResponse({ people: [person], authorization: { state: "verified" } }),
+    loadingResponse({ people: [publicPerson], authorization: { state: "service_unavailable" } }),
+    loadingResponse({ people: [{ ...person, can_claim: false, owner: { name: "Other Contributor" } }], authorization: { state: "verified" }, loading: { refreshing: false } }),
+  ]);
+  await harness.settle();
+  assert.equal(harness.ids.gallery.children[0].person.can_claim, true);
+  await harness.tick(1500);
+  const paused = harness.ids.gallery.children[0].person;
+  assert.equal(paused.owner, null);
+  assert.equal(paused.ownership_visible, true);
+  assert.equal(paused.ownership_stale, true);
+  assert.equal(paused.can_claim, false);
+  const rendering = searchHarness([]).sandbox;
+  const ownership = rendering.ownershipControls(paused);
+  assert.equal(ownership.hidden, undefined);
+  assert.equal(ownership.children[0].textContent, "Claim verification temporarily unavailable");
+  assert.equal(descendants(ownership, (node) => node.tag === "button").length, 0);
+  await harness.tick(1500);
+  const recovered = harness.ids.gallery.children[0].person;
+  assert.equal(recovered.owner.name, "Other Contributor");
+  assert.equal(recovered.ownership_stale, undefined);
+});
+
+for (const state of ["anonymous", "reauthorization_required", "membership_denied"]) {
+  test(`polling clears last verified ownership on ${state} and cannot resurrect it after a later outage`, async () => {
+    const publicPerson = { tmdb_id: 4705772, name: "Sara Boustany" };
+    const harness = loadingHarness([
+      loadingResponse({ people: [{ ...publicPerson, ownership_visible: true, owner: { name: "Existing owner" } }], authorization: { state: "verified" } }),
+      loadingResponse({ people: [publicPerson], authorization: { state } }),
+      loadingResponse({ people: [publicPerson], authorization: { state: "service_unavailable" }, loading: { refreshing: false } }),
+    ]);
+    await harness.settle();
+    await harness.tick(1500);
+    assert.equal(harness.ids.gallery.children[0].person.owner, undefined);
+    await harness.tick(1500);
+    assert.equal(harness.ids.gallery.children[0].person.owner, undefined);
+    assert.equal(harness.ids.gallery.children[0].person.can_claim, undefined);
+  });
+}
+
+test("temporary failures label last verified owners without offering a claim", () => {
+  const ownership = searchHarness([]).sandbox.ownershipControls({ ownership_visible: true, owner: { name: "Existing owner" }, ownership_stale: true, can_claim: false });
+  assert.equal(ownership.children[0].textContent, "Last verified: Claimed by Existing owner. Verification unavailable.");
+  assert.equal(descendants(ownership, (node) => node.tag === "button").length, 0);
 });
 
 test("People loading explains GitHub cooldown instead of showing an endless spinner", async () => {
