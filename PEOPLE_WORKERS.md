@@ -38,7 +38,7 @@ Run inside the existing Logscan environment on the control-plane host. Use
 `python -m flask` on Linux, followed by:
 
 ```text
---app logscan_web.app people_jobs register-worker --name worker-label --high-memory
+--app logscan_web.app people_jobs register-worker --name worker-label --high-memory --candidate-recovery
 --app logscan_web.app people_jobs worker-status WORKER_ID --disabled
 --app logscan_web.app people_jobs rotate-worker WORKER_ID
 --app logscan_web.app people_jobs worker-status WORKER_ID --enabled
@@ -65,9 +65,11 @@ canonical inventories. Unknown inventory is rejected; historical style absence
 does not authorize a new canonical input. No source URL, owner ID, target path,
 shell command or processing configuration is accepted from the client. Filenames
 are ignored. A duplicate input returns its original job without adding an attempt.
-Recovery images are bound to the same immutable manifest; workers may not fetch
-arbitrary alternate URLs or substitute an unlisted source. The primary input's
-recovery list cannot be edited after admission. One active input per person,
+Preselected recovery images are bound to the immutable manifest. The primary
+input, these images and the authorized recovery policy cannot be edited after
+admission. Additional worker-discovered TMDb candidates must pass the fenced
+source-verification endpoint described below before processing. Arbitrary URLs
+and unverified substitutions are forbidden. One active input per person,
 100 queued/leased jobs globally and 20 new inputs per
 owner per day bound admission. Owner or Maintainer can explicitly cancel an active
 job; cancellation fences outstanding uploads. Cancellation never reassigns ownership.
@@ -85,6 +87,8 @@ Workers use their own bearer credential and outbound HTTPS only:
 | `POST /lease` with `{}` | Atomically lease eligible work, or return a bounded polling delay |
 | `GET /jobs/JOB/input` | Read that attempt's authenticated source bytes |
 | `GET /jobs/JOB/inputs/INDEX` | Read a numbered source from its immutable recovery list |
+| `GET /jobs/JOB/candidates` | Read submitted and append-only verified candidate identities |
+| `POST /jobs/JOB/candidates` | Verify an exact-person TMDb profile path and physical-byte hash |
 | `POST /jobs/JOB/heartbeat` | Renew within the finite attempt deadline |
 | `POST /jobs/JOB/failure` | Record a bounded failure outcome |
 | `POST /jobs/JOB/result` | Upload both image files and JSON processing evidence |
@@ -142,6 +146,95 @@ its own hashes. A changed completed result is rejected. Model/source evidence is
 still **untrusted worker testimony**, not remote attestation or human approval.
 Processed never means approved or published. No publication credential is provided
 to a worker. Responses are private and non-cacheable.
+
+## Photograph selection and recovery contract
+
+New jobs use **manifest version 2**, while the two pixel outputs retain
+`source-only-1000x1500-v1`. `processing_mode` is an optional authenticated admission
+field: `automatic_recovery` is the server default; `strict_source` forbids
+substitution, discovery and preselected alternates. The server fixes the limits
+and QA policy in the manifest. A duplicate source cannot change its policy.
+An old manifest is never rewritten or silently granted new recovery authority.
+
+One execution may evaluate the submitted photograph and **up to twelve** distinct
+alternatives (including any preselected images). These are photograph candidates,
+not the three infrastructure attempts. Candidate rejection neither requeues the
+job nor increments its execution counter. The existing 30-minute execution ceiling
+still applies. If insufficient time remains, report `requires_review` with all
+evaluated evidence rather than misreporting catalogue exhaustion or choosing bad
+artwork. Timeouts/crashes remain fenced execution failures.
+
+Discovery, ranking, normalization, DDColor, BiRefNet, edge/head checks, face/crop
+diagnostics and recovery all remain in the **Defaults-Image-Creation worker**.
+Discovery must use `/person/{manifest.tmdb_id}/images`, not the legacy name-search
+fallback in `recover_edge_chops.tmdb_candidates`. Never infer identity from a name.
+The worker's separately configured TMDb credential is not a Discord, session or
+publication credential, and must not enter model subprocesses or evidence.
+
+For a discovered photograph, the worker posts only `{"path":"/profile.jpg",
+"sha256":"..."}` to its leased job's candidate endpoint. Logscan does **not**
+discover, rank or process candidates: it independently verifies that the proposed
+path belongs to that exact TMDb person and that a bounded fixed-CDN fetch has the
+claimed physical hash. This verification/staging fetch prevents an untrusted
+worker from labeling unrelated uploaded bytes as a TMDb photograph. Fixed hosts,
+strict paths, no redirects/proxies, response bounds and deadlines apply. A single
+verification slot and at most 26 upstream checks per job bound failures as well
+as successful candidates. Unavailable verification cannot authorize a source.
+
+Verified bytes and provenance are appended once, with their TMDb ID, path, hash
+and verification time. The original manifest/hash is unchanged. Enumerating
+`candidates` returns their durable order; `inputs/INDEX` serves only those exact
+bytes. Repeated verification is idempotent, changed bytes for a recorded path are
+rejected, and cancellation/expiry/revocation fences both verification and its
+commit. Human-supplied photographs remain labeled `submitted` or
+`submitted_alternate`, not falsely described as independently verified TMDb bytes.
+
+Every result requires `processing_outcome` (`succeeded`, `exhausted` or
+`requires_review`) and ordered `candidate_evaluations`. Each evaluation has
+`source_sha256`, `decision` (`accepted`/`rejected`), a bounded `reason`, and `qa`
+states for `head_chop`, `color`, `alpha`, `face_crop` (`passed`, `failed`,
+`unavailable`). Required head-chop checks run **after background removal** and on
+the final output, using existing processing code; color and alpha must also pass.
+The existing face/crop diagnostic remains report-only: findings and unavailable
+detectors must be disclosed, never invented as a pass. The manifest explicitly
+distinguishes required checks from this diagnostic. No algorithm runs in Logscan.
+
+On success, the final evaluated candidate must be accepted and its hash must
+equal `selected_input_sha256`. Earlier evaluations must be rejected. Both output
+files and their exact hashes are required. If no candidate is acceptable, send
+evidence **without output files**, with null selected source and empty output
+hashes. Every registered candidate must be reported; `exhausted` refers to the
+bounded available candidate set, not proof that TMDb has no other photographs.
+Both unsuccessful outcomes enter durable **Requires review**, not infrastructure
+failure or success. They consume no further execution attempt and cannot be
+retried as an infrastructure error or overwritten with a defective output.
+
+Result revision hashes cover source provenance, evaluation evidence and output
+identities. `approval_binding` explicitly names the manifest, submitted source,
+selected source and output hashes. This is material for a **later** independent
+Maintainer approval, never an approval endpoint or publication permission.
+Worker QA remains untrusted testimony; provenance verification does not attest
+that an AI model or quality check actually ran.
+
+### Independent rollout gate
+
+Existing workers cannot implement this contract merely by changing a label.
+New jobs require operator-enrolled `people-candidate-recovery-v2` capability
+(`--candidate-recovery`). Older workers cannot lease these jobs. Existing v1
+queued inputs remain preserved and cannot be leased as v2; inspect/cancel them
+under normal authorization rather than editing their manifests or histories.
+An exact source with a different historical policy is intentionally rejected;
+state migration/re-admission needs explicit operator review, not receipt rewriting.
+
+The separate worker still needs: v2 lease validation; exact-ID bounded TMDb
+discovery and registration; lazy candidate processing using the existing helpers;
+ordered per-candidate QA evidence; strict-source enforcement; no last-defective-
+candidate fallback; a no-output quality-result upload; and cancellation/heartbeat
+coverage throughout discovery and processing. Its current three-input adapter is
+**not compatible**. Keep that deployment independent and do not enroll it as v2.
+Real CPU/model, memory/deadline, network/TLS and Unraid recovery qualification remain
+required before claiming end-to-end readiness. No live processing or publication
+is authorized by these server changes.
 
 ## Production verification and rollback
 

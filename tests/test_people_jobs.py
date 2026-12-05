@@ -13,7 +13,7 @@ from flask import Flask
 from PIL import Image
 
 from logscan_web import support
-from logscan_web.people_jobs import CONTRACT, JobError, PeopleJobStore, create_people_jobs_blueprint, digest, encoded
+from logscan_web.people_jobs import CONTRACT, QA_CHECKS, RECOVERY_CAPABILITY, JobError, PeopleJobStore, create_people_jobs_blueprint, digest, encoded
 from logscan_web.discord_oauth import token_payload
 from logscan_web.storage import ScanStore
 from test_people_search import service as _search_service
@@ -77,7 +77,7 @@ class FakeWorker:
 
     def __init__(self, app, store, name="fake"):
         self.client = app.test_client()
-        self.id, self.token = store.register(name, ["people-source-only", "cpu", "high-memory"])
+        self.id, self.token = store.register(name, ["people-source-only", "cpu", "high-memory", RECOVERY_CAPABILITY])
         self.headers = {"Authorization": f"Bearer {self.token}"}
 
     def poll(self):
@@ -103,6 +103,8 @@ class FakeWorker:
             "contract": CONTRACT,
             "models": manifest["models"],
             "output_sha256": {key: digest(image_bytes(key)) for key in ("original", "transparent")},
+            "processing_outcome": "succeeded",
+            "candidate_evaluations": [{"source_sha256": manifest["input"]["sha256"], "decision": "accepted", "reason": "qa_passed", "qa": {key: "passed" for key in QA_CHECKS}}],
             **overrides,
         }
         return self.client.post(
@@ -142,7 +144,7 @@ def test_concurrent_workers_cannot_duplicate_live_lease_and_global_slot(service)
     store.people.upsert({"key": "tmdb-778", "tmdb_id": 778, "name": "Other"})
     store.people.claim("tmdb-778", {"id": "111", "name": "Owner"})
     store.admit({"id": 778, "name": "Other"}, {"id": "111"}, image_bytes(color="red"), availability)
-    credentials = [store.register("worker", ["people-source-only", "cpu", "high-memory"])[1] for _ in range(2)]
+    credentials = [store.register("worker", ["people-source-only", "cpu", "high-memory", RECOVERY_CAPABILITY])[1] for _ in range(2)]
     barrier = Barrier(2)
 
     def acquire(token):
@@ -445,7 +447,16 @@ def test_recovery_sources_are_immutable_owner_selected_and_fenced(service):
     route = f"/api/people-worker/jobs/{worker.job}/inputs"
     assert worker.client.get(f"{route}/1", headers=worker.attempt_headers).data == alternative
     assert worker.client.get(f"{route}/2", headers=worker.attempt_headers).status_code == 404
-    assert worker.result(selected_input_sha256=digest(alternative)).status_code == 200
+    evaluations = [
+        {
+            "source_sha256": lease["manifest"]["input"]["sha256"],
+            "decision": "rejected",
+            "reason": "head_chop",
+            "qa": {key: "failed" if key == "head_chop" else "passed" for key in QA_CHECKS},
+        },
+        {"source_sha256": digest(alternative), "decision": "accepted", "reason": "qa_passed", "qa": {key: "passed" for key in QA_CHECKS}},
+    ]
+    assert worker.result(selected_input_sha256=digest(alternative), candidate_evaluations=evaluations).status_code == 200
 
 
 def test_duplicate_recovery_sources_and_extra_files_are_rejected(service):

@@ -1,4 +1,4 @@
-"""Durable People processing protocol. No rendering, remote URLs or publication."""
+"""Durable People protocol. No rendering, arbitrary URLs or publication."""
 
 import hashlib
 import hmac
@@ -20,11 +20,18 @@ import click
 from flask import Blueprint, abort, current_app, jsonify, request, send_file, session
 from PIL import Image, UnidentifiedImageError
 
+from .people_images import tmdb_image_path
 from .storage import PeopleStore
 from .support import PeopleAuthorizationError, people_job_member, people_session_member
 
 CONTRACT = "source-only-1000x1500-v1"
-CAPABILITIES = {"people-source-only", "cpu", "high-memory"}
+RECOVERY_CAPABILITY = "people-candidate-recovery-v2"
+CAPABILITIES = {"people-source-only", "cpu", "high-memory", RECOVERY_CAPABILITY}
+MAX_CANDIDATES = 13  # Original photograph plus the existing recovery limit of 12.
+PROCESSING_MODES = {"automatic_recovery", "strict_source"}
+QA_CHECKS = {"head_chop", "face_crop", "color", "alpha"}
+REQUIRED_QA = {"head_chop", "color", "alpha"}  # Existing face_crop.py is report-only.
+SOURCE_VERIFICATION_SLOT = BoundedSemaphore(1)
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 LEASE_SECONDS = 300
 MAX_ATTEMPT_SECONDS = 1800
@@ -171,6 +178,7 @@ class PeopleJobStore:
             "CREATE TABLE IF NOT EXISTS people_job_authorizations (job TEXT PRIMARY KEY, actor TEXT NOT NULL, name TEXT NOT NULL, grant_reference TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_job_submitters (job TEXT PRIMARY KEY, actor TEXT NOT NULL, name TEXT NOT NULL, owner_name TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS people_job_events_job ON people_job_events(job,id)",
+            "CREATE TABLE IF NOT EXISTS people_job_candidates (job TEXT NOT NULL, ordinal INTEGER NOT NULL, sha TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(job,sha), UNIQUE(job,ordinal))",
             "CREATE TABLE IF NOT EXISTS people_queue_control (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL)",
             "INSERT OR IGNORE INTO people_queue_control VALUES (1, 0)",
             "CREATE TRIGGER IF NOT EXISTS people_job_manifest_immutable BEFORE UPDATE OF manifest,input_sha,tmdb_id,owner ON people_jobs BEGIN SELECT RAISE(ABORT, 'Immutable job input'); END",
@@ -192,6 +200,9 @@ class PeopleJobStore:
             )
             db.execute(
                 f"CREATE TRIGGER IF NOT EXISTS people_job_submitters_no_{action.lower()} BEFORE {action} ON people_job_submitters BEGIN SELECT RAISE(ABORT, 'Immutable job submitter'); END"
+            )
+            db.execute(
+                f"CREATE TRIGGER IF NOT EXISTS people_job_candidates_no_{action.lower()} BEFORE {action} ON people_job_candidates BEGIN SELECT RAISE(ABORT, 'Immutable candidate provenance'); END"
             )
 
     @staticmethod
@@ -251,7 +262,9 @@ class PeopleJobStore:
             self.event(db, None, "credential_rotated", worker_id)
         return token
 
-    def admit(self, person, member, data, availability, alternates=(), *, grant_reference=None, expected_owner=None, connection=None):
+    def admit(self, person, member, data, availability, alternates=(), *, grant_reference=None, expected_owner=None, connection=None, processing_mode="automatic_recovery"):
+        if not isinstance(processing_mode, str) or processing_mode not in PROCESSING_MODES or (processing_mode == "strict_source" and alternates):
+            raise JobError("Choose automatic_recovery or strict_source; strict source forbids alternates.", 400)
         image = validate_image(data)
         if len(alternates) > 2:
             raise JobError("At most two owner-selected recovery sources are allowed.", 400)
@@ -277,8 +290,9 @@ class PeopleJobStore:
                     raise JobError("This input belongs to a different historical claim.")
                 if previous["status"] in {"dead", "cancelled"}:
                     raise JobError("Use an explicit authorized retry for this failed or cancelled input.")
-                if json.loads(previous["manifest"]).get("alternates", []) != alternate_images:
-                    raise JobError("An existing input's immutable recovery sources cannot be changed.")
+                prior = json.loads(previous["manifest"])
+                if prior.get("alternates", []) != alternate_images or prior.get("processing_policy", {}).get("mode") != processing_mode:
+                    raise JobError("An existing input's immutable recovery sources or policy cannot be changed.")
                 self.save_blob(data)  # Safe same-hash recovery of a missing blob.
                 for alternate in alternates:
                     self.save_blob(alternate)
@@ -293,7 +307,7 @@ class PeopleJobStore:
                 raise JobError("This person already has an active input. Finish or cancel it first.")
             job = uuid.uuid4().hex
             manifest = {
-                "version": 1,
+                "version": 2,
                 "job_id": job,
                 "tmdb_id": person["id"],
                 "name": person["name"],
@@ -301,9 +315,16 @@ class PeopleJobStore:
                 "models": MODELS,
                 "input": image,
                 "alternates": alternate_images,
+                "processing_policy": {
+                    "mode": processing_mode,
+                    "max_candidates": 1 if processing_mode == "strict_source" else MAX_CANDIDATES,
+                    "discovery": "tmdb_person_profiles",
+                    "qa_checks": sorted(QA_CHECKS),
+                    "required_qa": sorted(REQUIRED_QA),
+                },
                 "targets": {"original": "Kometa-Team/People-Images-1500", "transparent": "Kometa-Team/People-Images-transparent-1500"},
                 "inventory": {key: availability[key] for key in ("primary", "transparent")},
-                "required_capabilities": ["cpu", "high-memory", "people-source-only"],
+                "required_capabilities": ["cpu", "high-memory", "people-source-only", RECOVERY_CAPABILITY],
             }
             self.save_blob(data)
             for alternate in alternates:
@@ -374,6 +395,8 @@ class PeopleJobStore:
                 current = db.execute("SELECT actor,grant_reference FROM people_job_authorizations WHERE job=?", (row["id"],)).fetchone()
                 if current is None or (current["actor"], current["grant_reference"]) != authorization:
                     raise JobError("Processing authorization changed while it was being verified.")
+            if json.loads(row["manifest"]).get("version") != 2:
+                return None  # Never reinterpret an immutable legacy input as a v2 authorization.
             if not set(json.loads(row["manifest"])["required_capabilities"]) <= set(json.loads(worker["capabilities"])):
                 return None
             owner = db.execute("SELECT discord_id FROM people_claims WHERE tmdb_id=?", (row["tmdb_id"],)).fetchone()
@@ -409,7 +432,7 @@ class PeopleJobStore:
         row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
         if row is None or row["worker"] != worker["id"] or not isinstance(token, str) or len(token) > 100 or not hmac.compare_digest(row["token"] or "", digest(token.encode())):
             raise JobError("The worker does not own this processing attempt.", 403)
-        if completed and row["status"] == "processed":
+        if completed and row["status"] in {"processed", "requires_review"}:
             return row
         if row["status"] != "leased" or row["expires"] <= time.time() or row["started"] + MAX_ATTEMPT_SECONDS <= time.time():
             raise JobError("This processing lease is stale.")
@@ -432,20 +455,121 @@ class PeopleJobStore:
     def input(self, job, credential, token, index=0):
         with self.transaction(read=True) as db:
             row = self.leased(db, job, credential, token)
-            manifest = json.loads(row["manifest"])
-            inputs = [manifest["input"], *manifest.get("alternates", [])]
+            inputs = self.candidates(db, row)
             if type(index) is not int or not 0 <= index < len(inputs):
                 raise JobError("Unknown immutable source index.", 404)
             sha = inputs[index]["sha256"]
         return self.blob(sha)
 
+    def candidates(self, db, row):
+        manifest = json.loads(row["manifest"])
+        initial = [manifest["input"], *manifest.get("alternates", [])]
+        return [{**source, "provenance": {"kind": "submitted" if index == 0 else "submitted_alternate", "tmdb_id": row["tmdb_id"]}} for index, source in enumerate(initial)] + [
+            json.loads(item[0]) for item in db.execute("SELECT source FROM people_job_candidates WHERE job=? ORDER BY ordinal", (row["id"],))
+        ]
+
+    def add_candidate(self, job, credential, token, path, sha, verify_source):
+        if not isinstance(path, str) or len(path) > 128 or tmdb_image_path("https://image.tmdb.org/t/p/original" + path) != path:
+            raise JobError("Only an exact TMDb profile path is accepted.", 400)
+        if not isinstance(sha, str) or not HEX.fullmatch(sha):
+            raise JobError("Provide an exact source hash.", 400)
+        with self.transaction(read=True) as db:
+            row = self.leased(db, job, credential, token)
+            policy = json.loads(row["manifest"]).get("processing_policy", {})
+            if policy.get("mode") != "automatic_recovery":
+                raise JobError("This immutable job forbids source substitution.", 403)
+            sources = self.candidates(db, row)
+            previous = next((source for source in sources if source["provenance"].get("path") == path), None)
+            if previous:
+                if previous["sha256"] != sha:
+                    raise JobError("The recorded TMDb source bytes changed.")
+                return previous
+            if len(sources) >= policy["max_candidates"]:
+                raise JobError("The authorized photograph-candidate budget is exhausted.")
+        # No SQLite write lock during upstream verification. The verifier checks
+        # both exact-person membership and independently fetched physical bytes.
+        if not SOURCE_VERIFICATION_SLOT.acquire(blocking=False):
+            raise JobError("Source verification is busy; retry within the live lease.", 429)
+        try:
+            with self.transaction() as db:
+                self.leased(db, job, credential, token)
+                if db.execute("SELECT COUNT(*) FROM people_job_events WHERE job=? AND event='candidate_verification_requested'", (job,)).fetchone()[0] >= 2 * MAX_CANDIDATES:
+                    raise JobError("Source verification request budget exhausted; operator review is required.", 429)
+                self.event(db, job, "candidate_verification_requested", row["worker"])
+            data = verify_source(row["tmdb_id"], path, sha)
+        finally:
+            SOURCE_VERIFICATION_SLOT.release()
+        source = {**validate_image(data), "provenance": {"kind": "tmdb", "tmdb_id": row["tmdb_id"], "path": path, "verified_at": time.time()}}
+        if source["sha256"] != sha:
+            raise JobError("Verified source identity mismatch.")
+        with self.transaction() as db:
+            row = self.leased(db, job, credential, token)
+            sources = self.candidates(db, row)
+            same_path = next((item for item in sources if item["provenance"].get("path") == path), None)
+            if same_path and same_path["sha256"] != sha:
+                raise JobError("The recorded TMDb source bytes changed during verification.")
+            previous = next((item for item in sources if item["sha256"] == sha), None)
+            if previous:
+                return previous
+            if len(sources) >= policy["max_candidates"]:
+                raise JobError("The authorized photograph-candidate budget is exhausted.")
+            self.save_blob(data)
+            db.execute("INSERT INTO people_job_candidates VALUES (?,?,?,?)", (job, len(sources), sha, encoded(source)))
+            self.event(db, job, "tmdb_candidate_verified", row["worker"])
+        return source
+
+    def validate_evaluations(self, db, row, evidence):
+        policy = json.loads(row["manifest"]).get("processing_policy")
+        evaluations = evidence.get("candidate_evaluations")
+        sources = self.candidates(db, row)
+        if not policy or not isinstance(evaluations, list) or not 1 <= len(evaluations) <= len(sources):
+            raise JobError("Bounded photograph QA evidence is required.")
+        for index, item in enumerate(evaluations):
+            if not isinstance(item, dict) or set(item) != {"source_sha256", "decision", "reason", "qa"}:
+                raise JobError("Invalid photograph evaluation.")
+            qa = item["qa"]
+            if (
+                item["source_sha256"] != sources[index]["sha256"]
+                or not isinstance(qa, dict)
+                or set(qa) != QA_CHECKS
+                or any(not isinstance(value, str) or value not in {"passed", "failed", "unavailable"} for value in qa.values())
+                or not isinstance(item["decision"], str)
+                or item["decision"] not in {"accepted", "rejected"}
+                or not isinstance(item["reason"], str)
+                or item["reason"] not in {"qa_passed", "head_chop", "face_crop", "noncolor", "invalid_alpha", "qa_unavailable", "invalid_image"}
+                or (item["reason"] == "qa_passed" and item["decision"] != "accepted")
+                or (item["decision"] == "accepted") != (all(qa[key] == "passed" for key in REQUIRED_QA) and item["reason"] == "qa_passed")
+                or (index < len(evaluations) - 1 and item["decision"] != "rejected")
+            ):
+                raise JobError("Photograph decisions do not match required QA checks or source order.")
+        success = evidence.get("processing_outcome") == "succeeded"
+        if not isinstance(evidence.get("processing_outcome"), str) or evidence["processing_outcome"] not in {"succeeded", "exhausted", "requires_review"}:
+            raise JobError("An explicit processing outcome is required.")
+        selected = evidence.get("selected_input_sha256")
+        if success:
+            if evaluations[-1]["decision"] != "accepted" or selected != evaluations[-1]["source_sha256"]:
+                raise JobError("Processing success requires an accepted selected photograph.")
+        elif selected is not None or any(item["decision"] != "rejected" for item in evaluations):
+            raise JobError("Unsuccessful recovery cannot select a defective photograph.")
+        if policy["mode"] == "strict_source" and len(evaluations) != 1:
+            raise JobError("Strict source cannot evaluate substitute photographs.")
+        if not success and len(evaluations) != len(sources):
+            raise JobError("Recovery must report every registered candidate.")
+        return success, sources
+
     def complete(self, job, credential, token, original, transparent, evidence):
-        outputs = {"original": validate_image(original, "original"), "transparent": validate_image(transparent, "transparent")}
         if not isinstance(evidence, dict) or len(encoded(evidence).encode()) > 65536:
             raise JobError("Bounded processing evidence is required.", 400)
         # Evidence is untrusted worker testimony. It never grants human approval.
         with self.transaction(read=True) as db:
             row = self.leased(db, job, credential, token, completed=True)
+            success, sources = self.validate_evaluations(db, row, evidence)
+            if success:
+                outputs = {"original": validate_image(original, "original"), "transparent": validate_image(transparent, "transparent")}
+            else:
+                if original is not None or transparent is not None:
+                    raise JobError("Failed quality checks cannot upload a successful output pair.")
+                outputs = {}
             if (
                 evidence.get("job_id") != job
                 or evidence.get("attempt") != row["attempts"]
@@ -453,33 +577,43 @@ class PeopleJobStore:
                 or evidence.get("input_sha256") != row["input_sha"]
                 or evidence.get("contract") != CONTRACT
                 or evidence.get("manifest_sha256") != digest(row["manifest"].encode())
-                or evidence.get("selected_input_sha256")
-                not in {value["sha256"] for value in [json.loads(row["manifest"])["input"], *json.loads(row["manifest"]).get("alternates", [])]}
                 or evidence.get("models") != MODELS
                 or evidence.get("output_sha256") != {key: value["sha256"] for key, value in outputs.items()}
             ):
                 raise JobError("Processing evidence does not match this immutable attempt.")
             result = {
-                "revision": digest(encoded({"job": job, "outputs": outputs, "evidence": evidence}).encode()),
+                "revision": digest(encoded({"job": job, "outputs": outputs, "evidence": evidence, "sources": sources}).encode()),
                 "outputs": outputs,
                 "evidence": evidence,
                 "worker_id": row["worker"],
                 "attempt": row["attempts"],
+                "outcome": evidence["processing_outcome"],
+                "sources": sources,
+                "source_changed": success and evidence["selected_input_sha256"] != row["input_sha"],
+                "approval_binding": {
+                    "manifest_sha256": evidence["manifest_sha256"],
+                    "original_source_sha256": row["input_sha"],
+                    "selected_source_sha256": evidence.get("selected_input_sha256"),
+                    "output_sha256": evidence["output_sha256"],
+                },
             }
-            if row["status"] == "processed":
+            if row["status"] in {"processed", "requires_review"}:
                 if encoded(result) != row["result"]:
                     raise JobError("A completed revision cannot be replaced.")
                 return json.loads(row["result"])
         # Fence again after decoding and storage, before admitting the revision.
         with self.transaction() as db:
             row = self.leased(db, job, credential, token, completed=True)
-            if row["status"] == "processed" and row["result"] != encoded(result):
+            if self.candidates(db, row) != sources:
+                raise JobError("Candidate provenance changed during result intake; retry the complete evidence.")
+            if row["status"] in {"processed", "requires_review"} and row["result"] != encoded(result):
                 raise JobError("A completed revision cannot be replaced.")
             for data in (original, transparent):
-                self.save_blob(data)
-            if row["status"] != "processed":
-                db.execute("UPDATE people_jobs SET status='processed',result=? WHERE id=?", (encoded(result), job))
-                self.event(db, job, "processed_not_approved", row["worker"])
+                if data is not None:
+                    self.save_blob(data)
+            if row["result"] is None:
+                db.execute("UPDATE people_jobs SET status=?,result=? WHERE id=?", ("processed" if success else "requires_review", encoded(result), job))
+                self.event(db, job, "processed_not_approved" if success else "quality_requires_review", row["worker"])
         return result
 
     def status(self, person_id):
@@ -554,6 +688,8 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         maximum = (3 if request.endpoint == "people_jobs.submit_job" else 2) * MAX_IMAGE_BYTES + 100000
         if request.is_json:
             maximum = 65536
+        if request.endpoint == "people_jobs.register_candidate":
+            maximum = 4096
         if request.content_length is not None and request.content_length > maximum:
             raise JobError("Processing upload exceeds the request limit.", 413)
         request.max_content_length = maximum
@@ -570,7 +706,12 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         owner = store.people.ownership([person_id]).get(person_id, {}).get("owner")
         if not owner or (owner["id"] != member["id"] and not member["maintainer"]):
             raise JobError("A current claim and its owner or a Maintainer are required.", 403)
-        if not {"source"} <= set(request.files) <= {"source", "alternate1", "alternate2"} or request.form or any(len(request.files.getlist(key)) != 1 for key in request.files):
+        if (
+            not {"source"} <= set(request.files) <= {"source", "alternate1", "alternate2"}
+            or set(request.form) - {"processing_mode"}
+            or any(len(request.files.getlist(key)) != 1 for key in request.files)
+            or any(len(request.form.getlist(key)) != 1 for key in request.form)
+        ):
             raise JobError("Upload a source and at most two recovery images, without identity or URL overrides.", 400)
         person, status = verify_person(person_id)
         if person is None:
@@ -586,6 +727,7 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
             assessed["style_availability"],
             [upload(key) for key in ("alternate1", "alternate2") if key in request.files],
             grant_reference=reference,
+            processing_mode=request.form.get("processing_mode", "automatic_recovery"),
         )
         return jsonify(job_id=job, created=created), 201 if created else 200
 
@@ -656,21 +798,50 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         # Authenticate before reading/decoding untrusted upload contents.
         with store.transaction(read=True) as db:
             store.leased(db, job, auth, lease_token(), completed=True)
-        if set(request.files) != {"original", "transparent"} or set(request.form) != {"evidence"} or len(request.form["evidence"]) > 65536:
-            raise JobError("Provide both outputs and bounded evidence only.", 400)
+        if (
+            set(request.files) not in ({"original", "transparent"}, set())
+            or set(request.form) != {"evidence"}
+            or len(request.form["evidence"]) > 65536
+            or len(request.form.getlist("evidence")) != 1
+            or any(len(request.files.getlist(key)) != 1 for key in request.files)
+        ):
+            raise JobError("Provide bounded QA evidence and a complete output pair only on success.", 400)
         try:
             evidence = json.loads(request.form["evidence"])
         except ValueError:
             raise JobError("Invalid processing evidence.", 400) from None
-        revision = store.complete(job, auth, lease_token(), upload("original"), upload("transparent"), evidence)
+        revision = store.complete(job, auth, lease_token(), upload("original") if request.files else None, upload("transparent") if request.files else None, evidence)
         return jsonify(result=revision, approved=False, published=False)
+
+    @blueprint.post("/api/people-worker/jobs/<job>/candidates")
+    def register_candidate(job):
+        from .people_sources import verified_tmdb_source
+
+        auth = credential()
+        with store.transaction(read=True) as db:
+            store.leased(db, job, auth, lease_token())
+        value = request.get_json(silent=True)
+        if not isinstance(value, dict) or set(value) != {"path", "sha256"}:
+            raise JobError("Provide only a TMDb profile path and its exact hash.", 400)
+        source = store.add_candidate(job, auth, lease_token(), value["path"], value["sha256"], verified_tmdb_source)
+        return jsonify(source=source)
+
+    @blueprint.get("/api/people-worker/jobs/<job>/candidates")
+    def candidate_sources(job):
+        with store.transaction(read=True) as db:
+            row = store.leased(db, job, credential(), lease_token())
+            sources = store.candidates(db, row)
+        return jsonify(sources=sources)
 
     @blueprint.cli.command("register-worker")
     @click.option("--name", required=True)
     @click.option("--high-memory", is_flag=True)
-    def register_worker(name, high_memory):
+    @click.option("--candidate-recovery", is_flag=True, help="Only for workers qualified for the v2 QA/recovery protocol.")
+    def register_worker(name, high_memory, candidate_recovery):
         """Operator only: emit a unique credential once; store its hash."""
         capabilities = ["people-source-only", "cpu"] + (["high-memory"] if high_memory else [])
+        if candidate_recovery:
+            capabilities.append(RECOVERY_CAPABILITY)
         worker, token = store.register(name, capabilities)
         click.echo(encoded({"worker_id": worker, "credential": token}))
 

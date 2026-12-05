@@ -10,6 +10,8 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.mergevalue import MergeValue
 
+from .config_yaml import safe_load_config
+
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
 MAX_YAML_EVENTS = 30000
 MAX_DEPTH = 80
@@ -77,7 +79,7 @@ def optimize_config(config: str) -> dict:
                     raise ValueError("Recursive YAML aliases cannot be optimized.")
                 children = [child for pair in item.value for child in pair] if isinstance(item, yaml.MappingNode) else item.value
                 pending.extend((child, ancestors | {id(item)}) for child in children)
-        original = yaml.safe_load(config)
+        original = safe_load_config(config)
         original_signature = _signature(original)
         round_trip = YAML()
         round_trip.version = (1, 1)
@@ -169,7 +171,7 @@ def optimize_config(config: str) -> dict:
     round_trip.dump(document, stream)
     optimized = stream.getvalue()
     try:
-        if _signature(yaml.safe_load(optimized)) != original_signature:
+        if _signature(safe_load_config(optimized)) != original_signature:
             raise ValueError("The proposed anchors changed resolved values; no download was generated.")
     except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError("The proposed YAML could not be verified; no download was generated.") from exc
