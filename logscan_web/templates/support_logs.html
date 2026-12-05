@@ -64,7 +64,7 @@
               <a class="support-attention-badge critical" href="{{ url_for('result_page', scan_id=row.id) }}#section=critical">Critical issues ({{ row.counts.critical }})</a>
               {% endif %}
             </td>
-            <td><strong>{{ row.uploader }}</strong>{% if row.uploader_id %}<small>{{ row.uploader_id }}</small>{% endif %}</td>
+            <td><strong>{{ row.uploader }}</strong></td>
             <td><span class="support-source {{ row.source }}">{{ row.source|title }}</span></td>
             <td><time datetime="{{ row.created_at.isoformat() }}">{{ row.created_at.strftime('%Y-%m-%d %H:%M') }} UTC</time></td>
             <td><strong>{{ hours }}h {{ minutes }}m</strong><small><time datetime="{{ row.expires_at.isoformat() }}">{{ row.expires_at.strftime('%Y-%m-%d %H:%M') }} UTC</time></small></td>

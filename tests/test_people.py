@@ -519,7 +519,7 @@ class StreamingScanTests(unittest.TestCase):
         authenticated = client.get(path).get_data(as_text=True)
         self.assertIn("Signed in as", authenticated)
         self.assertIn("Discord Viewer", authenticated)
-        self.assertIn('src="https://cdn.example/viewer.png"', authenticated)
+        self.assertNotIn('src="https://cdn.example/viewer.png"', authenticated)
         self.assertIn("My uploads", authenticated)
 
     def test_direct_batch_link_shows_authentication_state_and_my_uploads(self):
@@ -551,7 +551,7 @@ class StreamingScanTests(unittest.TestCase):
         authenticated = client.get(path).get_data(as_text=True)
         self.assertIn("Signed in as", authenticated)
         self.assertIn("Batch Viewer", authenticated)
-        self.assertIn('src="https://cdn.example/batch-viewer.png"', authenticated)
+        self.assertNotIn('src="https://cdn.example/batch-viewer.png"', authenticated)
         self.assertIn("My uploads", authenticated)
 
     def test_bot_upload_runs_in_background_and_preserves_requester(self):
@@ -2538,11 +2538,16 @@ class PeopleUnionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_data(as_text=True).splitlines(), ["1|Alice Person"])
 
-    def authorize_support(self):
+    def authorize_support(self, *, oauth=False):
         self.client.get("/people")
         with self.client.session_transaction() as support_session:
             support_session["support_authorized_at"] = 9999999999
             support_session["support_user"] = {"id": "42", "username": "Support Person", "avatar": "https://cdn.example/avatar.png"}
+            if oauth:
+                support_session["discord_oauth"] = app.extensions["discord_oauth"].create(
+                    {"id": "42", "username": "Support Person"}, app.config, {"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": time.time() + 3600}
+                )
+                support_session.pop("support_user")
 
     def test_support_identity_is_visible_in_shared_menu_on_every_public_page(self):
         self.authorize_support()
@@ -2552,7 +2557,7 @@ class PeopleUnionTests(unittest.TestCase):
             self.assertIn("Support Person", body)
             self.assertIn("Sign out", body)
             self.assertIn('class="header-my-uploads"', body)
-            self.assertIn('src="https://cdn.example/avatar.png"', body)
+            self.assertNotIn('src="https://cdn.example/avatar.png"', body)
             self.assertIn("view=mine", body)
             if path == "/":
                 self.assertIn("Uploading as Support Person", body)
@@ -2583,23 +2588,23 @@ class PeopleUnionTests(unittest.TestCase):
             self.assertEqual(self.client.post(f"/api/people/tmdb-1/{action}").status_code, 403)
 
     def test_people_actions_are_enabled_for_support_session(self):
-        self.authorize_support()
         with (
-            patch.dict(app.config, DISCORD_BOT_TOKEN="fixture-token", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"}),
+            patch.dict(app.config, DISCORD_CLIENT_ID="client", DISCORD_CLIENT_SECRET="secret", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"}),
             patch("logscan_web.support._discord_request", return_value={"user": {"id": "42"}, "roles": ["54321"]}),
             patch("logscan_web.app.urlopen", side_effect=fake_urlopen),
         ):
+            self.authorize_support(oauth=True)
             payload = self.client.get("/api/people", query_string={"sources": "trending"}).get_json()
         self.assertTrue(payload["actions_enabled"])
 
     def test_complete_removes_missing_and_temporarily_checks_trending(self):
-        self.authorize_support()
-        with self.client.session_transaction() as session:
-            csrf = session["people_csrf"]
         with (
-            patch.dict(app.config, DISCORD_BOT_TOKEN="fixture-token", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"}),
+            patch.dict(app.config, DISCORD_CLIENT_ID="client", DISCORD_CLIENT_SECRET="secret", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"}),
             patch("logscan_web.support._discord_request", return_value={"user": {"id": "42"}, "roles": ["54321"]}),
         ):
+            self.authorize_support(oauth=True)
+            with self.client.session_transaction() as session:
+                csrf = session["people_csrf"]
             response = self.client.post("/api/people/tmdb-1/check", headers={"X-CSRF-Token": csrf})
         self.assertEqual(response.status_code, 204)
         self.assertEqual([person["tmdb_id"] for person in self.request_people()], [3, 2])

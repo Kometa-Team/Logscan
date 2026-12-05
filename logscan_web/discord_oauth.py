@@ -1,0 +1,162 @@
+"""Private OAuth grants in the existing scan-store SQLite database.
+
+The cookie contains only an unguessable reference; credentials and immutable
+identities never leave the server. Protect the scan volume and its backups as
+secrets. Refresh leases fence concurrent workers without holding a database
+transaction open during Discord requests.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+import sqlite3
+import time
+from contextlib import closing
+
+from .oauth_crypto import CredentialCipher, CredentialStorageError
+
+ACCOUNT_SESSION_SECONDS = 30 * 24 * 60 * 60
+OAUTH_SCOPES = frozenset({"identify", "guilds.members.read"})
+
+
+def token_payload(value: dict) -> dict:
+    if not isinstance(value, dict) or str(value.get("token_type", "")).casefold() != "bearer":
+        raise ValueError("Invalid OAuth response")
+    if not isinstance(value.get("scope"), str) or not OAUTH_SCOPES <= set(value["scope"].split()):
+        raise ValueError("Missing OAuth scope")
+    for field in ("access_token", "refresh_token"):
+        if not isinstance(value.get(field), str) or not 1 <= len(value[field]) <= 4096 or any(c.isspace() for c in value[field]):
+            raise ValueError("Invalid OAuth credential")
+    lifetime = value.get("expires_in")
+    if type(lifetime) is not int or not 0 < lifetime <= ACCOUNT_SESSION_SECONDS:
+        raise ValueError("Invalid OAuth expiry")
+    return {"access_token": value["access_token"], "refresh_token": value["refresh_token"], "expires_at": time.time() + lifetime}
+
+
+class DiscordOAuthStore:
+    def __init__(self, scan_store):
+        self.store = scan_store
+        self.path = (scan_store.root / "dedup.sqlite3").resolve()
+        self._cipher = None
+        with self.store._transaction() as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS discord_oauth (reference TEXT PRIMARY KEY, expires REAL NOT NULL, payload TEXT NOT NULL, lease TEXT, lease_until REAL)")
+        try:
+            cipher = CredentialCipher.from_environment(scan_store.root)
+            # No plaintext migration. Refuse to mix new encrypted writes with
+            # legacy plaintext or undecryptable records, including expired ones.
+            with self.store._transaction() as connection:
+                for reference, expires, payload in connection.execute("SELECT reference, expires, payload FROM discord_oauth").fetchall():
+                    cipher.decrypt(reference, expires, payload)
+                    if expires <= time.time():
+                        connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (reference,))
+            self._cipher = cipher
+        except CredentialStorageError:
+            pass  # Anonymous scanning remains available; protected paths fail closed.
+
+    def require_cipher(self):
+        if self._cipher is None:
+            raise CredentialStorageError()
+        return self._cipher
+
+    @staticmethod
+    def reference(sid):
+        return hashlib.sha256(sid.encode()).hexdigest() if isinstance(sid, str) and len(sid) == 43 else ""
+
+    def create(self, user, config, tokens=None, *, previous_sid=None, authorized_at=None):
+        sid = secrets.token_urlsafe(32)
+        payload = {"user": user, "client": config.get("DISCORD_CLIENT_ID"), "guild": config.get("DISCORD_GUILD_ID"), **(tokens or {})}
+        expires = min(time.time(), authorized_at) + ACCOUNT_SESSION_SECONDS if authorized_at is not None else time.time() + ACCOUNT_SESSION_SECONDS
+        encrypted = self.require_cipher().encrypt(self.reference(sid), expires, payload)
+        with self.store._transaction() as connection:
+            connection.execute("INSERT INTO discord_oauth VALUES (?, ?, ?, NULL, NULL)", (self.reference(sid), expires, encrypted))
+            if previous_sid:
+                connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (self.reference(previous_sid),))
+        return sid
+
+    def _reference(self, sid, server_reference):
+        # Internal queue bindings are hashes, never browser-selected identities.
+        if server_reference is None:
+            return self.reference(sid)
+        if not isinstance(server_reference, str) or len(server_reference) != 64 or any(c not in "0123456789abcdef" for c in server_reference):
+            raise CredentialStorageError()
+        return server_reference
+
+    def get(self, sid, config, *, server_reference=None):
+        reference = self._reference(sid, server_reference)
+        # Ordinary identity reads do not initialize schema or obtain a write lock.
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+            row = connection.execute("SELECT payload, expires, lease_until FROM discord_oauth WHERE reference = ?", (reference,)).fetchone()
+        if not row:
+            return None
+        value = self.require_cipher().decrypt(reference, row[1], row[0])
+        if row[1] <= time.time():
+            return None
+        if value.get("client") != config.get("DISCORD_CLIENT_ID") or value.get("guild") != config.get("DISCORD_GUILD_ID"):
+            return None
+        return {**value, "refreshing": bool(row[2] and row[2] > time.time())}
+
+    def delete(self, sid, *, server_reference=None):
+        with self.store._transaction() as connection:
+            connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (self._reference(sid, server_reference),))
+
+    def acquire_refresh(self, sid, expected_token, *, server_reference=None):
+        reference = self._reference(sid, server_reference)
+        lease = secrets.token_urlsafe(24)
+        with self.store._transaction() as connection:
+            row = connection.execute(
+                "SELECT payload, expires FROM discord_oauth WHERE reference = ? AND expires > ? AND (lease_until IS NULL OR lease_until <= ?)",
+                (reference, time.time(), time.time()),
+            ).fetchone()
+            if not row or self.require_cipher().decrypt(reference, row[1], row[0]).get("access_token") != expected_token:
+                return None
+            connection.execute("UPDATE discord_oauth SET lease = ?, lease_until = ? WHERE reference = ?", (lease, time.time() + 60, reference))
+        return lease
+
+    def finish_refresh(self, sid, lease, tokens=None, *, server_reference=None):
+        reference = self._reference(sid, server_reference)
+        with self.store._transaction() as connection:
+            row = connection.execute(
+                "SELECT payload, expires FROM discord_oauth WHERE reference = ? AND lease = ? AND lease_until > ? AND expires > ?",
+                (reference, lease, time.time(), time.time()),
+            ).fetchone()
+            if not row:
+                return False
+            value = self.require_cipher().decrypt(reference, row[1], row[0])
+            value.update(tokens or {})
+            connection.execute(
+                "UPDATE discord_oauth SET payload = ?, lease = NULL, lease_until = NULL WHERE reference = ? AND lease = ?",
+                (self.require_cipher().encrypt(reference, row[1], value), reference, lease),
+            )
+        return True
+
+    def reencrypt(self):
+        """Explicit offline rotation. Preserve identity/expiry and reject live leases."""
+        cipher = self.require_cipher()
+        with self.store._transaction() as connection:
+            rows = connection.execute("SELECT reference, expires, payload, lease_until FROM discord_oauth").fetchall()
+            if any(row[3] and row[3] > time.time() for row in rows):
+                raise CredentialStorageError()
+            for reference, expires, payload, _ in rows:
+                encrypted = cipher.encrypt(reference, expires, cipher.decrypt(reference, expires, payload))
+                connection.execute("UPDATE discord_oauth SET payload = ? WHERE reference = ?", (encrypted, reference))
+        return len(rows)
+
+
+if __name__ == "__main__":
+    import argparse
+    import os
+    import sys
+
+    from .storage import ScanStore
+
+    parser = argparse.ArgumentParser(description="Offline OAuth credential key rotation; stop all Logscan processes first.")
+    parser.add_argument("operation", choices=["reencrypt"])
+    parser.add_argument("--scan-store", default=os.environ.get("SCAN_STORE", "/data/scans"))
+    args = parser.parse_args()
+    try:
+        count = DiscordOAuthStore(ScanStore(args.scan_store)).reencrypt()
+    except (CredentialStorageError, OSError, sqlite3.Error):
+        print("OAuth credential rotation failed; restore the correct keyring and verify storage/leases. No credentials are printed.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Re-encrypted {count} OAuth grant record(s).")

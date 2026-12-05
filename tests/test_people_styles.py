@@ -923,11 +923,15 @@ def test_manual_completion_and_exclusion_survive_later_upload_and_backfill(servi
     first = upload(app)
     client = app.test_client()
     client.get("/people")
-    app.config.update(DISCORD_BOT_TOKEN="test-only-token", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"})
+    app.config.update(DISCORD_CLIENT_ID="client", DISCORD_CLIENT_SECRET="secret", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"})
     monkeypatch.setattr("logscan_web.support._discord_request", lambda *args, **kwargs: {"user": {"id": "42"}, "roles": ["54321"]})
     with client.session_transaction() as session:
         session["support_authorized_at"] = 9999999999
-        session["support_user"] = {"id": "42", "username": "Support Person"}
+        session["discord_oauth"] = app.extensions["discord_oauth"].create(
+            {"id": "42", "username": "Support Person"},
+            app.config,
+            {"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": datetime.now(UTC).timestamp() + 3600},
+        )
         csrf = session["people_csrf"]
     assert client.post(f"/api/people/tmdb-909/{action}", headers={"X-CSRF-Token": csrf}).status_code == 204
     upload(app, poster_error("signature"))

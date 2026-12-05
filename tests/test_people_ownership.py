@@ -6,6 +6,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ import pytest
 
 from logscan_web import support
 from logscan_web.people_images import PEOPLE_IMAGE_STYLES, PeopleImageInventory, assess_people_images, parse_people_inventory, person_from_image_url
-from logscan_web.storage import PeopleStore
+from logscan_web.storage import PeopleStore, ScanStore
 from test_people_search import service as service, submit, visitor
 
 
@@ -31,7 +32,7 @@ def test_direct_submissions_preserve_events_and_never_steal(service):
     _, create, root, _ = service
     app = create()
     anonymous, headers = visitor(app)
-    assert submit(anonymous, headers).json["owner"] is None
+    assert "owner" not in submit(anonymous, headers).json
     first, headers = visitor(app, {"id": "111", "username": "Same name"})
     result = submit(first, headers)
     assert result.json["owner"] == {"name": "Same name"}
@@ -81,7 +82,7 @@ def test_claim_race_across_independent_stores(service):
     assert len(state["ownership_history"]) == 1
 
 
-@pytest.mark.parametrize("failure,status", [(404, 403), (403, 503), (429, 503), (500, 503), ("offline", 503), ("mismatch", 503), ("roles", 503), ("pending", 403)])
+@pytest.mark.parametrize("failure,status", [(404, 403), (403, 401), (429, 503), (500, 503), ("offline", 503), ("mismatch", 503), ("roles", 503), ("pending", 403)])
 def test_uncertain_membership_denies_submission_and_claim(service, monkeypatch, failure, status):
     _, create, root, _ = service
     store = discovered(root)
@@ -108,9 +109,9 @@ def test_cached_support_or_expired_identity_cannot_grant_claim(service):
     client, headers = visitor(app, {"id": "111", "username": "Contributor"})
     with client.session_transaction() as session:
         session.update(support_access=True, support_role_verified_at=time.time())
-    app.config["DISCORD_BOT_TOKEN"] = ""
-    assert claim(client, headers).status_code == 503
-    app.config["DISCORD_BOT_TOKEN"] = "test-only-token"
+    with client.session_transaction() as session:
+        app.extensions["discord_oauth"].delete(session["discord_oauth"])
+    assert claim(client, headers).status_code == 401
     with client.session_transaction() as session:
         session["support_authorized_at"] = 0
     assert claim(client, headers).status_code == 401
@@ -229,13 +230,68 @@ def test_public_payloads_minimize_identity_and_event_details(service, authentica
         assert "ownership_history" not in text and "submission_events" not in text
         assert "claimed_at" not in text and "requested_at" not in text
     person = next(person for person in payloads[1]["people"] if person["tmdb_id"] == 777)
-    assert person["owner"] == {"name": "Display name"}
-    assert person["is_owner"] is authenticated
+    if authenticated:
+        assert person["owner"] == {"name": "Display name"}
+        assert person["is_owner"] and person["ownership_visible"]
+    else:
+        assert not {"owner", "ownership_visible", "is_owner", "can_claim"} & person.keys()
     assert person["requested_by"] == [{"name": "Display name"}]
     assert person["submission_count"] == 1
     # Minimization is a response boundary, never a destructive data migration.
     state = PeopleStore(root).ownership([777])[777]
     assert state["owner"]["id"] == user_id and state["submission_events"][0]["id"] == user_id
+
+
+@pytest.mark.parametrize("audience", ["anonymous", "contributor", "owner", "other_owner", "maintainer", "failed_membership", "unavailable"])
+def test_ownership_visibility_requires_current_guild_authority(service, monkeypatch, audience):
+    _, create, root, _ = service
+    store = discovered(root)
+    if audience in {"anonymous", "owner", "other_owner", "failed_membership", "unavailable"}:
+        store.claim("tmdb-777", {"id": "111", "name": "Private owner"})
+    app = create()
+    identity = "111" if audience == "owner" else "222"
+    client, headers = visitor(app, None if audience == "anonymous" else {"id": identity, "username": "Viewer"})
+
+    def membership(*args, **kwargs):
+        if audience == "failed_membership":
+            raise HTTPError("https://discord.com", 404, "Not a member", {}, None)
+        if audience == "unavailable":
+            raise URLError("private failure detail")
+        return {"user": {"id": identity}, "roles": ["54321"] if audience == "maintainer" else []}
+
+    monkeypatch.setattr(support, "_discord_request", membership)
+    listing = client.get("/api/people").json
+    search = client.get("/api/people/search?q=777").json
+    visible = audience not in {"anonymous", "failed_membership", "unavailable"}
+    for payload in (listing, search):
+        person = next(item for item in payload["people"] if item["tmdb_id"] == 777)
+        assert not {"ownership_history", "submission_events"} & person.keys()
+        if visible:
+            assert person["ownership_visible"]
+            assert person["can_claim"] is (audience in {"contributor", "maintainer"})
+            assert person["is_owner"] is (audience == "owner")
+            if audience in {"owner", "other_owner"}:
+                assert person["owner"] == {"name": "Private owner"}
+        else:
+            assert not {"owner", "ownership_visible", "can_claim", "is_owner"} & person.keys()
+            assert "Private owner" not in json.dumps(person)
+    assert listing["actions_enabled"] is (audience == "maintainer")
+    if audience in {"anonymous", "failed_membership", "unavailable"}:
+        assert claim(client, headers).status_code == {"anonymous": 401, "failed_membership": 403, "unavailable": 503}[audience]
+    assert (store.ownership([777])[777]["owner"] is not None) is (audience not in {"contributor", "maintainer"})
+
+
+def test_anonymous_duplicate_submission_does_not_disclose_existing_owner(service):
+    _, create, root, _ = service
+    app = create()
+    owner, headers = visitor(app, {"id": "111", "username": "Owner"})
+    assert submit(owner, headers).status_code == 201
+    anonymous, headers = visitor(app)
+    result = submit(anonymous, headers)
+    assert result.status_code == 200 and result.json["submission_count"] == 2
+    assert not {"owner", "ownership_visible", "can_claim", "is_owner"} & result.json.keys()
+    state = PeopleStore(root).ownership([777])[777]
+    assert state["owner"]["id"] == "111" and len(state["submission_events"]) == 2
 
 
 def test_ordinary_store_reads_need_no_schema_or_writer_lock(service):
@@ -335,3 +391,20 @@ def test_maintainer_controls_require_csrf_and_remain_functional(service, monkeyp
     payload = {"reason": "Needs review"} if action == "flag" else None
     assert client.post(endpoint, json=payload).status_code == 403
     assert client.post(endpoint, headers=headers, json=payload).status_code in {200, 204}
+
+
+def test_public_scan_page_and_cookie_do_not_expose_account_identity(service):
+    _, create, root, _ = service
+    app = create()
+    identity = "111222333444555666"
+    record = SimpleNamespace(filename="fixture.log", recommendations=[], categories=[], metadata={}, overview={"uploaded_by": "Display name", "uploaded_by_id": identity})
+    scan_store = ScanStore(root)
+    scan_id, _ = scan_store.create(record.filename, b"fixture", record)
+    client, _ = visitor(app, {"id": identity, "username": "Display name"})
+    for browser in (client, app.test_client()):
+        body = browser.get(f"/scan/{scan_id}").get_data(as_text=True)
+        assert identity not in body and "uploaded_by_id" not in body
+        assert "Display name" in body
+    with client.session_transaction() as cookie:
+        assert identity not in json.dumps(dict(cookie))
+    assert scan_store.get(scan_id)["overview"]["uploaded_by_id"] == identity

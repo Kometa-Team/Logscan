@@ -16,11 +16,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import click
-from flask import Blueprint, abort, jsonify, request, send_file, session
+from flask import Blueprint, abort, current_app, jsonify, request, send_file, session
 from PIL import Image, UnidentifiedImageError
 
 from .storage import PeopleStore
-from .support import people_guild_member, people_session_member
+from .support import people_job_member, people_session_member
 
 CONTRACT = "source-only-1000x1500-v1"
 CAPABILITIES = {"people-source-only", "cpu", "high-memory"}
@@ -157,6 +157,7 @@ class PeopleJobStore:
             "CREATE UNIQUE INDEX IF NOT EXISTS people_job_input ON people_jobs(tmdb_id, input_sha)",
             "CREATE UNIQUE INDEX IF NOT EXISTS people_job_active ON people_jobs(tmdb_id) WHERE status IN ('queued', 'leased')",
             "CREATE TABLE IF NOT EXISTS people_job_events (id INTEGER PRIMARY KEY, job TEXT, occurred REAL NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_job_authorizations (job TEXT PRIMARY KEY, actor TEXT NOT NULL, name TEXT NOT NULL, grant_reference TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_queue_control (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL)",
             "INSERT OR IGNORE INTO people_queue_control VALUES (1, 0)",
             "CREATE TRIGGER IF NOT EXISTS people_job_manifest_immutable BEFORE UPDATE OF manifest,input_sha,tmdb_id,owner ON people_jobs BEGIN SELECT RAISE(ABORT, 'Immutable job input'); END",
@@ -225,7 +226,7 @@ class PeopleJobStore:
             self.event(db, None, "credential_rotated", worker_id)
         return token
 
-    def admit(self, person, member, data, availability, alternates=()):
+    def admit(self, person, member, data, availability, alternates=(), *, grant_reference=None):
         image = validate_image(data)
         if len(alternates) > 2:
             raise JobError("At most two owner-selected recovery sources are allowed.", 400)
@@ -248,6 +249,8 @@ class PeopleJobStore:
                 self.save_blob(data)  # Safe same-hash recovery of a missing blob.
                 for alternate in alternates:
                     self.save_blob(alternate)
+                if grant_reference:
+                    self.authorize(db, previous[0], member, grant_reference)
                 return previous[0], False
             if db.execute("SELECT COUNT(*) FROM people_jobs WHERE status IN ('queued','leased')").fetchone()[0] >= 100:
                 raise JobError("The bounded processing queue is full.", 429)
@@ -277,7 +280,25 @@ class PeopleJobStore:
                 (job, person["id"], member["id"], encoded(manifest), sha, time.time()),
             )
             self.event(db, job, "admitted", member["id"])
+            if grant_reference:
+                self.authorize(db, job, member, grant_reference)
             return job, True
+
+    def authorize(self, db, job, member, reference):
+        if not HEX.fullmatch(reference):
+            raise JobError("A live OAuth authorization is required.", 401)
+        db.execute("INSERT OR REPLACE INTO people_job_authorizations VALUES (?,?,?,?)", (job, member["id"], member.get("name", "Contributor"), reference))
+        self.event(db, job, "authorization_bound", member["id"])
+
+    def next_authorization(self, credential):
+        with self.transaction(read=True) as db:
+            self.worker(db, credential)
+            row = db.execute(
+                "SELECT j.id,j.owner,a.actor,a.grant_reference FROM people_jobs j LEFT JOIN people_job_authorizations a ON a.job=j.id "
+                "WHERE j.status='queued' OR (j.status='leased' AND j.expires<=?) ORDER BY j.created LIMIT 1",
+                (time.time(),),
+            ).fetchone()
+            return dict(row) if row else None
 
     def next_owner(self, credential):
         # Discord I/O is performed by the caller without holding a write lock.
@@ -286,7 +307,7 @@ class PeopleJobStore:
             row = db.execute("SELECT owner FROM people_jobs WHERE status='queued' OR (status='leased' AND expires<=?) ORDER BY created LIMIT 1", (time.time(),)).fetchone()
             return row[0] if row else None
 
-    def lease(self, credential, verified_owner):
+    def lease(self, credential, verified_owner, *, authorized_job=None):
         with self.transaction() as db:
             worker = self.worker(db, credential)
             now = time.time()
@@ -300,7 +321,7 @@ class PeopleJobStore:
             if db.execute("SELECT paused FROM people_queue_control WHERE id=1").fetchone()[0] or db.execute("SELECT 1 FROM people_jobs WHERE status='leased'").fetchone():
                 return None
             row = db.execute("SELECT * FROM people_jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
-            if row is None or row["owner"] != verified_owner:
+            if row is None or row["owner"] != verified_owner or (authorized_job is not None and row["id"] != authorized_job):
                 return None
             if not set(json.loads(row["manifest"])["required_capabilities"]) <= set(json.loads(worker["capabilities"])):
                 return None
@@ -487,7 +508,17 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         if person is None:
             raise JobError("TMDb identity could not be independently verified.", status)
         assessed = inventory(person)
-        job, created = store.admit(person, member, upload("source"), assessed["style_availability"], [upload(key) for key in ("alternate1", "alternate2") if key in request.files])
+        reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
+        if not reference:
+            raise JobError("A live OAuth authorization is required.", 401)
+        job, created = store.admit(
+            person,
+            member,
+            upload("source"),
+            assessed["style_availability"],
+            [upload(key) for key in ("alternate1", "alternate2") if key in request.files],
+            grant_reference=reference,
+        )
         return jsonify(job_id=job, created=created), 201 if created else 200
 
     @blueprint.get("/api/people/tmdb-<int:person_id>/jobs")
@@ -511,11 +542,15 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         if request.get_json(silent=True) != {}:
             raise JobError("Worker capabilities are assigned by the operator.", 400)
         auth = credential()
-        owner = store.next_owner(auth)
-        if not owner:
+        authorization = store.next_authorization(auth)
+        if not authorization:
             return jsonify(lease=None, retry_after=15)
-        people_guild_member({"id": owner})
-        result = store.lease(auth, owner)
+        if not authorization["grant_reference"]:
+            raise JobError("The submitting Contributor must reauthorize this queued input.", 409)
+        member = people_job_member(authorization["grant_reference"])
+        if member["id"] != authorization["actor"] or member["id"] != authorization["owner"]:
+            raise JobError("The processing authorization no longer matches its owner.", 403)
+        result = store.lease(auth, authorization["owner"], authorized_job=authorization["id"])
         return jsonify(lease=result, retry_after=15)
 
     @blueprint.post("/api/people-worker/jobs/<job>/heartbeat")

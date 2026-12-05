@@ -14,6 +14,8 @@ from PIL import Image
 
 from logscan_web import support
 from logscan_web.people_jobs import CONTRACT, JobError, PeopleJobStore, create_people_jobs_blueprint, digest, encoded
+from logscan_web.discord_oauth import token_payload
+from logscan_web.storage import ScanStore
 from test_people_search import service as _search_service
 
 
@@ -34,7 +36,10 @@ def image_bytes(kind="source", color="blue"):
 @pytest.fixture
 def service(tmp_path, monkeypatch):
     app = Flask(__name__)
-    app.config.update(TESTING=True, SECRET_KEY="fixture-only", DISCORD_GUILD_ID="12345", DISCORD_BOT_TOKEN="fixture-only", DISCORD_SUPPORT_ROLE_IDS={"54321"})
+    app.config.update(
+        TESTING=True, SECRET_KEY="fixture-only", DISCORD_CLIENT_ID="fixture", DISCORD_CLIENT_SECRET="fixture-secret", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"}
+    )
+    app.register_blueprint(support.create_support_blueprint(ScanStore(tmp_path), 3600))
     availability = {
         key: {"status": "missing", "repository": repository} for key, repository in (("primary", "People-Images-1500"), ("transparent", "People-Images-transparent-1500"))
     }
@@ -42,7 +47,7 @@ def service(tmp_path, monkeypatch):
         create_people_jobs_blueprint(tmp_path, lambda person_id: ({"id": person_id, "name": "Verified Person"}, 200), lambda person: {"style_availability": availability})
     )
     app.register_error_handler(support.PeopleAuthorizationError, lambda error: ({"error": str(error)}, error.status))
-    monkeypatch.setattr(support, "_discord_request", lambda path, **kwargs: {"user": {"id": path.rsplit("/", 1)[1], "username": "Member"}, "roles": []})
+    monkeypatch.setattr(support, "_discord_request", lambda path, **kwargs: {"roles": []})
     store = PeopleJobStore(tmp_path)
     store.people.upsert({"key": "tmdb-777", "tmdb_id": 777, "name": "Verified Person"})
     store.people.claim("tmdb-777", {"id": "111", "name": "Owner"})
@@ -51,8 +56,13 @@ def service(tmp_path, monkeypatch):
 
 def human(app, identity="111"):
     client = app.test_client()
+    sid = app.extensions["discord_oauth"].create(
+        {"id": identity, "username": "Member"},
+        app.config,
+        token_payload({"access_token": "fixture-access", "refresh_token": "fixture-refresh", "token_type": "Bearer", "expires_in": 3600, "scope": "identify guilds.members.read"}),
+    )
     with client.session_transaction() as session:
-        session.update(discord_user={"id": identity, "username": "Member"}, support_authorized_at=time.time(), people_csrf="csrf-fixture")
+        session.update(discord_oauth=sid, people_csrf="csrf-fixture")
     return client, {"X-CSRF-Token": "csrf-fixture"}
 
 
@@ -445,3 +455,37 @@ def test_duplicate_recovery_sources_and_extra_files_are_rejected(service):
     assert client.post("/api/people/tmdb-777/jobs", data=data, headers=headers).status_code == 400
     assert not store.status(777)
     assert not list(store.root.iterdir())
+
+
+def test_logout_fences_queued_authority_without_exposing_grant(service):
+    app, store, _ = service
+    client, headers = human(app)
+    response = client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes()), "source.jpg")}, headers=headers)
+    worker = FakeWorker(app, store)
+    with client.session_transaction() as cookie:
+        sid = cookie["discord_oauth"]
+    app.extensions["discord_oauth"].delete(sid)
+    denied = worker.poll()
+    assert denied.status_code == 401 and store.status(777)[0]["attempts"] == 0
+    assert sid not in response.text + denied.text and "grant_reference" not in response.text + denied.text
+
+
+def test_member_removal_and_missing_queue_binding_fail_closed(service, monkeypatch):
+    from urllib.error import HTTPError
+
+    app, store, _ = service
+    admit(service)
+    worker = FakeWorker(app, store)
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "removed", {}, None)))
+    assert worker.poll().status_code == 403
+    with store.transaction() as db:
+        db.execute("DELETE FROM people_job_authorizations")
+    assert worker.poll().status_code == 409
+    assert store.status(777)[0]["attempts"] == 0
+
+
+def test_worker_supplied_grant_reference_is_never_accepted(service):
+    app, store, _ = service
+    admit(service)
+    worker = FakeWorker(app, store)
+    assert worker.client.post("/api/people-worker/lease", json={"grant_reference": "a" * 64}, headers=worker.headers).status_code == 400

@@ -10,14 +10,14 @@ cannot claim People work or approve an artifact. The source contract remains
 
 ## Deployment and dependencies
 
-This increment builds on the already-merged People ownership PR (#129), present
-in main at `9e1b805b99b5d8520f6427f1921a9cf05cbb3133`. It can run without an
+This increment builds on current main, including encrypted bot-free OAuth (#133)
+and independent ownership verification (#136). It can run without an
 AI worker; processing stays queued until an eligible worker connects. It is not
 an end-to-end processing deployment by itself. The review UI follows separately.
 Do not deploy any increment without separate authorization.
 
 Install the updated requirements (Pillow 13.0.0). There are no new environment
-variables: existing Discord OAuth, bot/guild/role settings, session secret and
+variables: existing Discord OAuth, encryption keyring, guild/role settings, session secret and
 `SCAN_STORE` remain required. Tables, indexes and triggers are added to the existing
 `dedup.sqlite3` once at startup. No external database or migration command is needed.
 Existing records, requesters and claims are retained. Job status reads are read-only.
@@ -91,8 +91,13 @@ Workers use their own bearer credential and outbound HTTPS only:
 
 All attempt operations require `X-People-Lease`. A lease response includes worker
 ID, unique token, attempt number, expiry, immutable manifest and its hash. The
-server independently re-verifies the human owner's guild membership before leasing;
-missing or failed authorization never starts processing. A departed owner's queued
+server independently re-verifies the submitting human's guild membership through
+their encrypted OAuth grant before leasing. Only a server-side hashed grant
+reference is bound to the job; neither that reference nor OAuth credentials reach
+workers. Logout, expired sessions, revoked consent, missing keys and Discord errors
+fail closed. Re-submitting the same exact input after reauthorization can refresh
+the binding without changing the immutable job. No Discord bot is required.
+A departed owner's queued
 job can be cancelled by a verified Maintainer, without changing its owner.
 
 Only **one globally active heavyweight job** is admitted, regardless of worker

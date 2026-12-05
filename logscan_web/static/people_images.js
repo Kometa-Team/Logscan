@@ -2,17 +2,19 @@ window.PeopleImages = {
   styleGallery(person) {
     const grid = document.createElement("div");
     grid.className = "poster-style-gallery";
-    Object.values(person.style_availability || {}).forEach((style) => {
+    [{ key: "primary", label: "Original", format: "JPEG" }, { key: "transparent", label: "Transparent", format: "PNG" }].forEach(({ key, label, format }) => {
+      const style = person.style_availability?.[key] || {};
+      const description = `${label} — ${format}, 1000×1500`;
       let tile;
       if (style.status === "present" && style.image_url) {
-        tile = this.imageCard({ preview_url: style.image_url, download_url: style.image_url, label: style.label, alt: `${person.name} — ${style.label}` });
+        tile = this.imageCard({ preview_url: style.image_url, download_url: style.image_url, label: description, alt: `${person.name} — ${label}` });
       } else {
         tile = document.createElement("div");
         tile.className = "image-tile";
-        const label = document.createElement("div");
-        label.className = "image-label";
-        label.textContent = style.label;
-        tile.append(this.noImage(style.status === "missing" ? (style.verification_source === "readme_index" ? "Not listed" : "Missing") : style.status === "not_applicable" ? "Not applicable" : "Verification unavailable"), label);
+        const caption = document.createElement("div");
+        caption.className = "image-label";
+        caption.textContent = description;
+        tile.append(this.noImage(style.status === "missing" ? "Missing" : "Unknown"), caption);
         if (style.reason) tile.title = style.reason;
       }
       grid.append(tile);
