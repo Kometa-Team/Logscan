@@ -7,22 +7,26 @@
 The existing `/people` page is the distributed processing entry point. This does
 not duplicate the independent local poster studio in Defaults-Image-Creation #83.
 
-1. Review Logscan #130 against current `main`: retain fenced leases, immutable
-   inputs/results, authenticated worker polling and private artifact storage.
-   Replace its old bot lookup with encrypted bot-free OAuth authority. Browser
-   logout and dispatch revocation have separate lifetimes.
-2. Review this dependent console increment against #130: Maintainer inventory and
+1. Logscan #130 is merged into `main` at
+   `d49a40c3926a879aae46e8f4ae1314275844892a`. Its tree exactly matches the qualified
+   queue head `cf214010c294af5d5bcd96e78b507c6a0a9ec371`: fenced leases, immutable
+   inputs/results, authenticated worker polling, private artifact storage and
+   encrypted bot-free OAuth authority. Browser logout and dispatch revocation
+   have separate lifetimes.
+2. Review this console increment against current `main`: Maintainer inventory and
    filtering, private staged sources, reviewed bulk admission, individual owner
    preparation, cancellation, retry and renewed dispatch authority. It uses the
    same job store and worker protocol, without another queue or processor.
-3. Integrate #130 first, then retarget this PR to current `main` and verify its
-   diff contains only the console increment. No automatic merges or deployment.
-   Keep the Defaults-Image-Creation remote worker on its separate branch/PR.
+3. PR #137 now targets `main`. The integration merge preserves the full console
+   implementation and records the merged queue ancestry; its diff contains only
+   the console increment. No automatic merge or deployment. Keep the
+   Defaults-Image-Creation remote worker on its separate branch/PR.
 
-This PR is initially stacked on `codex/people-worker-queue` to expose only the
-console diff. Existing CI filters PR bases to `main`, so qualify this branch by
-dispatching the existing CI workflow explicitly, checking its exact head SHA.
-No workflow, event policy or repository setting needs to change.
+This PR was initially stacked on `codex/people-worker-queue`, with explicitly
+dispatched exact-head CI evidence. Its current `main` base now triggers the
+ordinary PR workflow. Require those attached checks at the final head before
+merging; historical manual runs do not replace them. No workflow, event policy
+or repository setting needs to change.
 
 The separate worker retains the `source-only-1000x1500-v1` pixel outputs; new jobs
 require manifest version 2 and the candidate-recovery capability described in
