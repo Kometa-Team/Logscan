@@ -128,8 +128,8 @@ only an opaque, random session reference; the database stores its hash. Grants
 expire after 30 days, survive application restarts and are invalidated locally
 on logout. Concurrent refreshes are fenced across server processes; a stale
 refresh cannot recreate a logged-out session. Logout does not revoke the entire
-Discord application grant. Discord avatars are omitted because their CDN URLs
-contain user IDs. Server authorization and durable requester attribution still
+Discord application grant. Discord avatars use an authenticated same-origin proxy
+so their CDN URLs and account IDs stay server-side. Authorization and durable requester attribution still
 use the original immutable IDs internally.
 
 OAuth grants are encrypted at rest using AES-256-GCM through PyCA cryptography,
@@ -266,8 +266,8 @@ Set `TMDB_API_KEY` so the service can resolve people and load profile images.
 
 Search by a person's name or exact numeric TMDb ID, including people outside
 the current queue. Name searches offer up to 20 TMDb identities before selection.
-Search results reuse the People card: the TMDb image is visible, and the seven
-Kometa styles are collapsed with previews, original-image links, and explicit
+Search results reuse the People card: the TMDb image is visible, and Original
+and Transparent are collapsed with previews, original-image links, and explicit
 missing or unavailable states. Select **Request poster** when at least one canonical source
 is verified missing and usable TMDb profile artwork is verified. If TMDb has no
 suitable image, the card links to Google Image Search and the person's TMDb
@@ -290,7 +290,7 @@ item; duplicate requests never replace its owner. Anonymous requests, log discov
 See [People membership diagnostics and private avatars](PEOPLE_AUTH_DIAGNOSTICS.md)
 for missing claim controls, reauthorization, deployment checks and rollback.
 Cards show ownership only to currently verified guild members: eligible unclaimed
-records offer **Claim work**, the owner sees **You own this request**, and other
+records show **Unclaimed** and offer **Claim work**, the owner sees **Your claim**, and other
 members see **Claimed by** the display name. Anonymous visitors and failed or
 unavailable membership checks see no ownership section or claim controls.
 Claims use immutable Discord user
@@ -376,7 +376,8 @@ on `master`. These five styles do not determine source completeness. Old
 `People-Images` and `People-Images-transparent` log URLs remain recognized,
 but cannot satisfy the new source pair. Legacy root image URLs remain recognized.
 No person-specific applicability exclusions are
-currently declared. Compact card details show each style's availability.
+currently declared. Compact card details show only Original and Transparent;
+historical style metadata remains available in the compatible backend payload.
 
 The service downloads the seven full repository READMEs concurrently and
 checks the declared image count and every image URL. These public indexes are the

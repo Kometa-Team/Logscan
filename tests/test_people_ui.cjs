@@ -34,7 +34,7 @@ for (const [name, primary, transparent, summary] of [
     const entries = detail.children[1].children;
     assert.equal(entries.length, 2);
     const labels = { present: "Available", missing: "Missing", unknown: "Unknown" };
-    assert.equal(entries[0].textContent, `Primary JPEG (1000×1500): ${labels[primary]}`);
+    assert.equal(entries[0].textContent, `Original JPEG (1000×1500): ${labels[primary]}`);
     assert.equal(entries[1].textContent, `Transparent PNG (1000×1500): ${labels[transparent]}`);
     assert.equal(entries[0].title, "People-Images-1500");
     assert.equal(entries[1].title, "People-Images-transparent-1500");
@@ -45,7 +45,7 @@ for (const [name, primary, transparent, summary] of [
 test("missing canonical inventory stays Unknown and keeps its safe explanation", () => {
   const detail = context.styleAvailability({ people_image_status: "complete", style_availability: { primary: { status: "unknown", reason: "Inventory unavailable" }, bw: { status: "present" } } });
   assert.equal(detail.children[0].textContent, "Source verification pending");
-  assert.equal(detail.children[1].children[0].textContent, "Primary JPEG (1000×1500): Unknown — Inventory unavailable");
+  assert.equal(detail.children[1].children[0].textContent, "Original JPEG (1000×1500): Unknown — Inventory unavailable");
   assert.equal(detail.children[1].children[1].textContent, "Transparent PNG (1000×1500): Unknown");
   assert.equal(context.styleAvailability({}).hidden, true);
 });
@@ -126,6 +126,28 @@ test("membership diagnostics offer reauthorization without enabling claims or ac
   }
 });
 
+test("Ownership navigation preserves tag search, selected tags and pagination using enum values only", () => {
+  const sandbox = vm.createContext({ URLSearchParams, tagQuery: "TMDb Ready", selectedTags: new Set(["Log Upload"]), ownershipFilter: "mine" });
+  vm.runInContext(source.slice(source.indexOf("function filteredParams("), source.indexOf("function updateControls(")), sandbox);
+  const params = sandbox.filteredParams(2);
+  assert.equal(params.get("ownership"), "mine");
+  assert.equal(params.get("tag"), "TMDb Ready");
+  assert.equal(params.get("tags"), "Log Upload");
+  assert.equal(params.get("page"), "2");
+});
+
+test("private Ownership filter choices require verified membership in the UI", () => {
+  const filter = { options: ["all", "unclaimed", "mine", "others"].map((value) => ({ value })) };
+  const ids = { "#people-authorization": {}, "#people-authorization-message": {}, "#people-reauthorize": {}, "#people-verify-retry": {}, "#ownership-filter": filter };
+  const sandbox = vm.createContext({ document: { querySelector: (selector) => ids[selector] } });
+  vm.runInContext(source.slice(source.indexOf("function updatePeopleAuthorization("), source.indexOf("async function runAction(")), sandbox);
+  for (const state of ["anonymous", "verifying", "service_unavailable", "membership_denied", "verified"]) {
+    sandbox.updatePeopleAuthorization({ state });
+    assert.equal(filter.options[0].disabled, false);
+    assert.equal(filter.options[1].disabled, state !== "verified");
+  }
+});
+
 test("request-time authorization failures expose the verify link in the existing People UI", async () => {
   const harness = searchHarness([{ people: [searchPerson("incomplete")] }, { error: "Verify your membership", authorization: { state: "reauthorization_required", message: "Sign in again" } }]);
   await harness.search("777");
@@ -157,7 +179,7 @@ test("claim controls send only CSRF and the canonical item, and failures preserv
   const controls = harness.sandbox.ownershipControls({ tmdb_id: 777, ownership_visible: true, can_claim: true });
   const button = controls.children[1];
   await button.events.click();
-  assert.equal(controls.children[0].textContent, "You own this request");
+  assert.equal(controls.children[0].textContent, "Your claim");
   assert.equal(controls.children[0].children[0].attributes["aria-hidden"], "true");
   assert.equal(button.hidden, true);
   assert.equal(harness.calls[0][0], "/api/people/tmdb-777/claim");
@@ -165,7 +187,7 @@ test("claim controls send only CSRF and the canonical item, and failures preserv
   assert.equal(harness.calls[0][1].headers["X-CSRF-Token"], "server-token");
   const racing = harness.sandbox.ownershipControls({ tmdb_id: 777, ownership_visible: true, can_claim: true });
   await racing.children[1].events.click();
-  assert.equal(racing.children[0].hidden, true);
+  assert.equal(racing.children[0].textContent, "Ownership verification required");
   assert.equal(racing.children[1].disabled, false);
   assert.deepEqual(alerts, ["Already claimed"]);
   const owned = harness.sandbox.ownershipControls({ ownership_visible: true, owner: { name: "<script>Other</script>" } });
@@ -183,14 +205,14 @@ test("anonymous and unverified cards hide all ownership even with stale claim fi
 });
 
 for (const role of ["Contributor", "Maintainer"]) {
-  test(`verified ${role} sees one compact claim button without an Unclaimed line`, () => {
+  test(`verified ${role} sees one compact Unclaimed badge and claim button`, () => {
     const harness = searchHarness([]);
     const area = harness.sandbox.ownershipControls({ ownership_visible: true, can_claim: true });
-    assert.equal(area.children[0].hidden, true);
+    assert.equal(area.children[0].hidden, false);
     const button = area.children[1];
     assert.equal(button.textContent, "Claim work");
     assert.match(button.className, /people-claim-button/);
-    assert.equal(descendants(area, (node) => node.textContent === "Unclaimed").length, 0);
+    assert.equal(descendants(area, (node) => node.textContent === "Unclaimed").length, 1);
   });
 }
 
@@ -198,7 +220,7 @@ test("verified owner sees request ownership and a subtle decorative check", () =
   const harness = searchHarness([]);
   const area = harness.sandbox.ownershipControls({ ownership_visible: true, owner: { name: "Owner" }, is_owner: true });
   assert.equal(area.children.length, 1);
-  assert.equal(area.children[0].textContent, "You own this request");
+  assert.equal(area.children[0].textContent, "Your claim");
   assert.equal(area.children[0].children[0].className, "fa-solid fa-check");
   assert.equal(area.children[0].children[0].attributes["aria-hidden"], "true");
 });
@@ -337,7 +359,7 @@ test("an older search cannot replace the current results or steal focus", async 
   assert.equal(harness.ids["poster-search-notice-message"].textContent, status.textContent);
 });
 
-test("search reuses the People card with only the TMDb image expanded and seven styles collapsed", async () => {
+test("search reuses the People card with only the TMDb image expanded and two canonical sources collapsed", async () => {
   const person = searchPerson();
   const harness = searchHarness([{ people: [person] }, { message: "Poster requested" }]);
   await harness.search("777");
@@ -350,11 +372,11 @@ test("search reuses the People card with only the TMDb image expanded and seven 
   assert.equal(sections.length, 2);
   assert(sections.every((node) => !node.open));
   const grid = descendants(card, (node) => node.className === "poster-style-gallery")[0];
-  assert.equal(grid.children.length, 7);
-  assert.equal(descendants(grid, (node) => node.tag === "img").length, 4);
+  assert.equal(grid.children.length, 2);
+  assert.equal(descendants(grid, (node) => node.tag === "img").length, 2);
   const previews = descendants(grid, (node) => node.className === "person-image");
   const downloads = descendants(grid, (node) => node.className === "image-download");
-  assert.equal(previews.length, 4); assert.equal(downloads.length, 4);
+  assert.equal(previews.length, 2); assert.equal(downloads.length, 2);
   previews.forEach((preview, index) => assert.equal(preview.href, downloads[index].href));
   assert.equal(descendants(card, (node) => node.tag === "h2")[0].children[0].textContent, person.name);
   const button = descendants(card, (node) => node.textContent === "Request poster")[0];
@@ -404,40 +426,57 @@ test("selected search and main-list cards share identical metadata, image layout
   assert.equal(serialize(searchCard), serialize(listCard));
   for (const card of [searchCard, listCard]) {
     assert.equal(card.children.find((child) => child.className === "image-row").children.length, 1);
-    assert.equal(descendants(card, (node) => node.textContent === "Show source images and optional historical styles").length, 1);
+    assert.equal(descendants(card, (node) => node.textContent === "Show source images").length, 1);
     assert.equal(descendants(card, (node) => node.textContent === "A known film").length, 1);
     assert.equal(descendants(card, (node) => node.className === "people-image-search").length, 1);
     assert(descendants(card, (node) => node.tag === "details").every((node) => !node.open));
   }
 });
 
-test("complete and unavailable inventories have no request button and keep seven gallery states", async () => {
+test("complete and unavailable inventories have no request button and show exactly two source tiles", async () => {
   for (const state of ["complete", "pending_verification"]) {
     const harness = searchHarness([{ people: [searchPerson(state)] }]);
     await harness.search("777");
     const card = harness.ids["poster-search-result"].children[0];
     assert.equal(descendants(card, (node) => node.textContent === "Request poster").length, 0);
     const grid = descendants(card, (node) => node.className === "poster-style-gallery")[0];
-    assert.equal(grid.children.length, 7);
+    assert.equal(grid.children.length, 2);
     if (state === "pending_verification") {
-      assert.equal(descendants(grid, (node) => node.textContent === "Verification unavailable").length, 7);
+      assert.equal(descendants(grid, (node) => node.textContent === "Unknown").length, 2);
       assert.equal(descendants(grid, (node) => node.textContent === "Missing").length, 0);
-    } else assert.equal(descendants(grid, (node) => node.tag === "img").length, 7);
+    } else assert.equal(descendants(grid, (node) => node.tag === "img").length, 2);
   }
 });
 
-test("README omissions show not listed while unavailable checks remain distinct", async () => {
+test("historical README metadata stays out of the two canonical source tiles", async () => {
   const person = searchPerson();
   person.style_availability.bw = { label: "BW", status: "missing", verification_source: "readme_index", reason: "Not listed in the repository's generated README index." };
   person.style_availability.transparent = { label: "Transparent", status: "unknown", reason: "Index unavailable." };
   const harness = searchHarness([{ people: [person] }]);
   await harness.search("777");
   const grid = descendants(harness.ids["poster-search-result"], (node) => node.className === "poster-style-gallery")[0];
-  assert.equal(descendants(grid, (node) => node.textContent === "Not listed").length, 1);
-  assert.equal(grid.children[1].title, person.style_availability.bw.reason);
-  assert.equal(descendants(grid, (node) => node.textContent === "Verification unavailable").length, 1);
-  assert.equal(descendants(grid, (node) => node.textContent === "Missing").length, 2);
+  assert.equal(descendants(grid, (node) => node.textContent === "Not listed").length, 0);
+  assert.equal(grid.children[1].title, person.style_availability.transparent.reason);
+  assert.equal(descendants(grid, (node) => node.textContent === "Unknown").length, 1);
+  assert.equal(descendants(grid, (node) => node.textContent === "Missing").length, 0);
 });
+
+for (const original of ["present", "missing", "unknown"]) {
+  for (const transparent of ["present", "missing", "unknown"]) {
+    test(`exactly Original/Transparent tiles: ${original}/${transparent}`, () => {
+      const person = searchPerson();
+      person.style_availability.primary.status = original;
+      person.style_availability.transparent.status = transparent;
+      const before = JSON.stringify(person);
+      const grid = searchHarness([]).sandbox.window.PeopleImages.styleGallery(person);
+      assert.equal(grid.children.length, 2);
+      assert.equal(descendants(grid, (node) => node.tag === "img").length, [original, transparent].filter((status) => status === "present").length);
+      assert.equal(descendants(grid, (node) => node.textContent === "Original — JPEG, 1000×1500").length, 1);
+      assert.equal(descendants(grid, (node) => node.textContent === "Transparent — PNG, 1000×1500").length, 1);
+      assert.equal(JSON.stringify(person), before);
+    });
+  }
+}
 
 test("duplicate requests retain each submission and failed requests can be retried with a visible error", async () => {
   const duplicate = searchHarness([{ people: [searchPerson("incomplete", true)] }]);
@@ -524,7 +563,7 @@ function loadingHarness(responses) {
       return { ok: !next.error, json: async () => next };
     },
   });
-  vm.runInContext(source.slice(source.indexOf("let ownershipPreview =")), sandbox);
+  vm.runInContext(source.slice(source.indexOf("function renderPeoplePage(")), sandbox);
   return {
     ids, calls, sandbox, timers, clock, windowEvents,
     async settle() { await new Promise(setImmediate); },
@@ -558,7 +597,7 @@ for (const transparent of ["present", "unknown"]) {
     await harness.settle();
     assert.doesNotMatch(harness.ids.loadingDetail.textContent, /all seven/);
     if (transparent === "unknown") assert.match(harness.ids.loadingDetail.textContent, /required source checks are unavailable/);
-    else assert.match(harness.ids.loadingDetail.textContent, /two required outputs; historical styles are optional/);
+    else assert.match(harness.ids.loadingDetail.textContent, /Original and Transparent/);
   });
 }
 
@@ -597,14 +636,12 @@ test("repository polling distinguishes transient verification from a change in o
   assert.equal(harness.ids.gallery.children[0].person.can_claim, true);
   await harness.tick(1500);
   const paused = harness.ids.gallery.children[0].person;
-  assert.equal(paused.owner, null);
-  assert.equal(paused.ownership_visible, true);
-  assert.equal(paused.ownership_stale, true);
-  assert.equal(paused.can_claim, false);
+  assert.equal(paused.owner, undefined);
+  assert.equal(paused.ownership_visible, undefined);
+  assert.equal(paused.can_claim, undefined);
   const rendering = searchHarness([]).sandbox;
   const ownership = rendering.ownershipControls(paused);
-  assert.equal(ownership.hidden, undefined);
-  assert.equal(ownership.children[0].textContent, "Claim verification temporarily unavailable");
+  assert.equal(ownership.hidden, true);
   assert.equal(descendants(ownership, (node) => node.tag === "button").length, 0);
   await harness.tick(1500);
   const recovered = harness.ids.gallery.children[0].person;
@@ -629,10 +666,11 @@ for (const state of ["anonymous", "reauthorization_required", "membership_denied
   });
 }
 
-test("temporary failures label last verified owners without offering a claim", () => {
-  const ownership = searchHarness([]).sandbox.ownershipControls({ ownership_visible: true, owner: { name: "Existing owner" }, ownership_stale: true, can_claim: false });
-  assert.equal(ownership.children[0].textContent, "Last verified: Claimed by Existing owner. Verification unavailable.");
-  assert.equal(descendants(ownership, (node) => node.tag === "button").length, 0);
+test("unverified responses cannot disclose a stale owner or unclaimed badge", async () => {
+  const h = loadingHarness([loadingResponse({ people: [{ tmdb_id: 703, ownership_visible: true, owner: { name: "Private owner" }, can_claim: true }], authorization: { state: "service_unavailable" }, loading: { refreshing: false } })]);
+  await h.settle();
+  assert.equal(h.ids.gallery.children[0].person.owner, undefined);
+  assert.equal(h.ids.gallery.children[0].person.can_claim, undefined);
 });
 
 test("People loading explains GitHub cooldown instead of showing an endless spinner", async () => {
