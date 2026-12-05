@@ -1,0 +1,145 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { test } = require("node:test");
+const vm = require("node:vm");
+const { randomUUID } = require("node:crypto");
+
+const source = readFileSync("logscan_web/static/people_processing.js", "utf8");
+function harness(reply = () => ({})) {
+  class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.hidden = false; this.value = ""; this.textContent = ""; this.dataset = { csrf: "csrf-fixture" }; }
+    append(...items) { this.children.push(...items); }
+    replaceChildren(...items) { this.children = items; }
+    addEventListener(name, callback) { this.events[name] = callback; }
+    setAttribute(name, value) { this[name] = value; }
+    scrollIntoView() {}
+  }
+  const elements = new Map();
+  const get = (id) => { if (!elements.has(id)) elements.set(id, new Element("div")); return elements.get(id); };
+  ["claim", "status", "source"].forEach((id) => { get(id).value = "all"; });
+  const calls = [];
+  const context = vm.createContext({
+    window: { ConfirmDialog: { show: async () => true }, PeopleOwnership: { failure() {} } },
+    document: { querySelector: (selector) => get(selector.replace(/^#processing-/, "")), createElement: (tag) => new Element(tag) },
+    URLSearchParams, AbortController, setTimeout, clearTimeout, FormData, crypto: { randomUUID },
+    fetch: async (path, options) => { calls.push({ path, options }); const data = await reply(path, options); return { ok: !data.error, json: async () => data }; },
+  });
+  vm.runInContext(source, context);
+  return { context, ui: context.window.PeopleProcessing, model: context.window.PeopleProcessingModel, get, calls, click: async (id) => get(id).events.click() };
+}
+const verified = { state: "verified", contributor: true, maintainer: true };
+const person = { tmdb_id: 777, name: "Verified Person", claimant: "Contributor", job: null };
+const listed = { people: [person], total: 1, total_pages: 1, paused: false };
+const reviewed = { review_id: "a".repeat(32), people: [{ ...person, eligible: true, stage_id: "b".repeat(32), sha256: "c".repeat(64), origin: "upload", inventory: { primary: { status: "missing" }, transparent: { status: "missing" } } }] };
+
+test("selection spans pages, supports single/multiple selection, and fails atomically at its cap", () => {
+  const { model } = harness();
+  const selected = model.selection();
+  selected.toggle(777, true); selected.add([778, 779]); selected.toggle(778, false);
+  assert.deepEqual([...selected.ids()], [777, 779]);
+  assert.equal(selected.has(777), true);
+  assert.throws(() => selected.add(Array.from({ length: 100 }, (_, index) => index + 1)), /at most 100/);
+  assert.equal(selected.ids().length, 2);
+  assert.deepEqual([...model.chunks([1, 2, 3, 4, 5], 2)].map((item) => [...item]), [[1, 2], [3, 4], [5]]);
+  selected.clear(); assert.equal(selected.ids().length, 0);
+});
+
+test("anonymous, Contributor and failed verification never expose the Maintainer console", async () => {
+  const h = harness(() => listed);
+  for (const value of [{ state: "anonymous" }, { state: "service_unavailable" }, { state: "membership_denied" }, { ...verified, maintainer: false }]) {
+    h.ui.authorization(value);
+    assert.equal(h.get("open").hidden, true);
+    await h.click("open");
+    assert.equal(h.get("console").hidden, true);
+  }
+  assert.equal(h.calls.length, 0);
+  h.ui.authorization(verified); await h.click("open");
+  assert.equal(h.get("console").hidden, false);
+  h.ui.authorization({ ...verified, maintainer: false });
+  assert.equal(h.get("console").hidden, true);
+});
+
+test("select-all uses the full server-filtered result, not just the visible page", async () => {
+  const h = harness((path) => path.includes("select_all=1") ? { ids: [777, 778, 779], total: 3 } : listed);
+  h.ui.authorization(verified); await h.click("open");
+  h.get("query").value = "Contributor"; h.get("claim").value = "claimed";
+  await h.click("select-all");
+  assert.equal(h.get("count").textContent, "3 selected");
+  assert.match(h.calls.at(-1).path, /q=Contributor&claim=claimed/);
+  assert.match(h.calls.at(-1).path, /select_all=1/);
+});
+
+test("review shows the exact source and claimant without dispatching; submission is separate", async () => {
+  const h = harness((path) => path.endsWith("/review") ? reviewed : path.endsWith("/submit") ? { people: [{ tmdb_id: 777, status: "Queued" }] } : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review");
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.equal(h.calls.some((call) => call.path.endsWith("/submit")), false);
+  const card = h.get("review-rows").children[0];
+  assert.ok(card.children.some((child) => child.textContent.includes("Claimant: Contributor")));
+  assert.ok(card.children.some((child) => child.textContent === "c".repeat(64)));
+  assert.ok(card.children.some((child) => child.src === `/api/people/processing/sources/${"b".repeat(32)}`));
+  await h.click("submit");
+  const call = h.calls.find((item) => item.path.endsWith("/submit"));
+  assert.equal(call.options.headers["X-CSRF-Token"], "csrf-fixture");
+  assert.equal(JSON.parse(call.options.body).review_id, "a".repeat(32));
+  assert.match(h.get("message").textContent, /does not approve or publish/);
+});
+
+test("ambiguous submission retries the same durable idempotency key", async () => {
+  let attempts = 0;
+  const h = harness((path) => {
+    if (path.endsWith("/review")) return reviewed;
+    if (path.endsWith("/submit")) { if (++attempts === 1) throw new Error("network lost"); return { people: [{ tmdb_id: 777, status: "Queued" }] }; }
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review");
+  await h.click("submit"); assert.match(h.get("message").textContent, /network lost/);
+  await h.click("submit");
+  const requests = h.calls.filter((item) => item.path.endsWith("/submit"));
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].options.body, requests[1].options.body);
+});
+
+test("Contributor individual flow reviews only their claimed person and has no inventory controls", async () => {
+  const h = harness((path) => path.endsWith("/review") ? reviewed : { claimant: "Contributor", jobs: [] });
+  h.ui.authorization({ ...verified, maintainer: false });
+  await h.ui.individual({ ...person, is_owner: true });
+  assert.equal(h.get("console").hidden, false);
+  assert.equal(h.get("filters").hidden, true);
+  assert.equal(h.get("selection").hidden, true);
+  await h.click("review");
+  assert.deepEqual(JSON.parse(h.calls.at(-1).options.body).ids, [777]);
+  h.ui.authorization({ state: "reauthorization_required" });
+  assert.equal(h.get("console").hidden, true);
+  await h.click("submit");
+  assert.equal(h.calls.some((call) => call.path.endsWith("/submit")), false);
+});
+
+test("each queue state renders safe actions while completed output stays explicitly unapproved", async () => {
+  for (const [status, expected] of [["Queued", "Renew dispatch authority"], ["Processing", "Cancel job"], ["Failed", "Retry exact input"], ["Cancelled", "Retry exact input"], ["Completed", "View original"]]) {
+    const job = { id: "job", status, attempts: 1, input_sha256: "c".repeat(64), result_revision: "revision", submitted_by: "Maintainer" };
+    const h = harness(() => ({ ...listed, people: [{ ...person, job }] }));
+    h.ui.authorization(verified); await h.click("open");
+    assert.ok(h.get("rows").children[0].children.some((item) => item.textContent === expected), status);
+    if (status === "Completed") assert.ok(h.get("rows").children[0].children.some((item) => item.textContent.includes("not approved")));
+  }
+});
+
+test("out-of-date inventory responses cannot restore a closed or unauthorized console", async () => {
+  let resolve;
+  const h = harness(() => new Promise((done) => { resolve = done; }));
+  h.ui.authorization(verified);
+  const opening = h.click("open");
+  h.ui.authorization({ state: "membership_denied" });
+  resolve(listed); await opening;
+  assert.equal(h.get("console").hidden, true);
+  assert.equal(h.get("rows").children.length, 0);
+});
+
+test("exhausted inputs offer no retry that would exceed the preserved worker contract", async () => {
+  const h = harness(() => ({ ...listed, people: [{ ...person, job: { id: "job", status: "Failed", attempts: 3 } }] }));
+  h.ui.authorization(verified); await h.click("open");
+  const children = h.get("rows").children[0].children;
+  assert.equal(children.some((item) => item.textContent === "Retry exact input"), false);
+  assert.ok(children.some((item) => item.textContent.includes("budget exhausted")));
+});

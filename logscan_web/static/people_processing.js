@@ -1,0 +1,240 @@
+/* Human queue coordination. Processing never approves or publishes artwork. */
+(() => {
+  const limit = 100;
+  function chunks(values, size = 20) {
+    const result = [];
+    for (let index = 0; index < values.length; index += size) result.push(values.slice(index, index + size));
+    return result;
+  }
+  function selection() {
+    const values = new Set();
+    return {
+      add(ids) {
+        const combined = new Set([...values, ...ids]);
+        if (combined.size > limit) throw new Error(`Select at most ${limit} requests. Narrow the filter first.`);
+        combined.forEach((id) => values.add(id));
+      },
+      toggle(id, checked) { if (checked) this.add([id]); else values.delete(id); },
+      clear() { values.clear(); },
+      has(id) { return values.has(id); },
+      ids() { return [...values]; },
+    };
+  }
+  window.PeopleProcessingModel = { chunks, selection };
+  const element = (id) => document.querySelector(`#processing-${id}`);
+  const panel = element("console");
+  if (!panel) return;
+  let member = false;
+  let maintainer = false;
+  let individual = null;
+  let opened = false;
+  let page = 1;
+  let totalPages = 1;
+  let rows = [];
+  let busy = false;
+  let generation = 0;
+  const selected = selection();
+  const stages = new Map();
+  let reviews = [];
+
+  function node(tag, text, className) {
+    const item = document.createElement(tag);
+    if (text !== undefined) item.textContent = text;
+    if (className) item.className = className;
+    return item;
+  }
+  function button(text, action) {
+    const item = node("button", text, "secondary-button");
+    item.type = "button";
+    item.addEventListener("click", () => run(action));
+    return item;
+  }
+  function count() { element("count").textContent = `${selected.ids().length} selected`; }
+  function invalidate() { reviews = []; element("review-panel").hidden = true; }
+  function filters() {
+    return new URLSearchParams({ q: element("query").value, claim: element("claim").value, status: element("status").value, source: element("source").value });
+  }
+  function sync() {
+    element("open").hidden = !maintainer;
+    panel.hidden = !member || !opened || (!individual && !maintainer);
+    element("filters").hidden = Boolean(individual);
+    element("controls").disabled = busy || !member;
+    element("selection").hidden = Boolean(individual);
+    element("prev").disabled = busy || Boolean(individual) || page <= 1;
+    element("next").disabled = busy || Boolean(individual) || page >= totalPages;
+    ["review", "select-page", "select-all", "clear", "refresh"].forEach((id) => { element(id).disabled = busy || !member; });
+    element("submit").disabled = busy || !member || !reviews.some((review) => review.people.some((person) => person.eligible));
+    panel.setAttribute("aria-busy", String(busy));
+  }
+  async function api(path, options = {}) {
+    if (!member) throw new Error("Verify your current Discord membership before processing work.");
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), 180000);
+    try {
+      const response = await fetch(path, { cache: "no-store", signal: timeout.signal, ...options });
+      const data = await response.json();
+      if (!response.ok) {
+        if (data.authorization) window.PeopleOwnership?.failure(data.authorization);
+        throw new Error(data.error || "Processing request could not complete. Refresh verification and try again.");
+      }
+      return data;
+    } finally { clearTimeout(timer); }
+  }
+  function post(path, value) {
+    return api(path, { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf }, body: JSON.stringify(value) });
+  }
+  async function run(action) {
+    if (busy) return;
+    busy = true; sync();
+    try { await action(); }
+    catch (error) { element("message").textContent = error.name === "AbortError" ? "The request timed out. A submission may have committed: retry the same review to recover its recorded results." : error.message; }
+    finally { busy = false; sync(); }
+  }
+  function sourceUpload(person) {
+    const label = node("label", "Stage a source image ");
+    const input = node("input"); input.type = "file"; input.accept = "image/jpeg,image/png";
+    input.disabled = !person.claimant;
+    input.addEventListener("change", () => run(async () => {
+      if (!input.files[0]) return;
+      if (input.files[0].size > 20 * 1024 * 1024) throw new Error("Source images must be at most 20 MiB.");
+      const form = new FormData(); form.append("source", input.files[0]);
+      const result = await api(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { method: "POST", headers: { "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf }, body: form });
+      stages.set(person.tmdb_id, result.stage_id); invalidate();
+      element("message").textContent = `Source staged for ${person.name}. Review its exact hash before submitting.`;
+    }));
+    label.append(input);
+    return label;
+  }
+  function jobActions(area, job) {
+    if (!job) return;
+    const history = node("details"); history.append(node("summary", "Processing history"));
+    const historyList = node("ol");
+    history.append(button("Load history", async () => {
+      const data = await api(`/api/people/jobs/${job.id}/history`);
+      historyList.replaceChildren(...data.events.map((event) => node("li", `${new Date(event.occurred * 1000).toLocaleString()} · ${event.event.replaceAll("_", " ")} · ${event.actor}`)));
+    }), historyList);
+    area.append(history);
+    if (job.status === "Queued") area.append(button("Renew dispatch authority", async () => {
+      if (!await window.ConfirmDialog.show({ title: "Renew dispatch authority", message: `Authorize the unchanged queued input ${job.input_sha256} using your current membership? The owner and original dispatcher remain recorded.`, confirmText: "Renew authority" })) return;
+      await post(`/api/people/jobs/${job.id}/reauthorize`, { input_sha256: job.input_sha256 }); await load();
+    }));
+    if (["Queued", "Processing"].includes(job.status)) area.append(button("Cancel job", async () => {
+      if (!await window.ConfirmDialog.show({ title: "Cancel processing", message: "Cancel this exact job and fence its current worker attempt? Claims and saved evidence are preserved.", confirmText: "Cancel job" })) return;
+      await post(`/api/people/jobs/${job.id}/cancel`, {}); invalidate(); await load();
+    }));
+    if (["Failed", "Cancelled"].includes(job.status) && job.attempts >= 3) area.append(node("p", "Three-attempt budget exhausted. Inspect the failure before preparing a different source."));
+    if (["Failed", "Cancelled"].includes(job.status) && job.attempts < 3) area.append(button("Retry exact input", async () => {
+      if (!await window.ConfirmDialog.show({ title: "Retry processing", message: `Retry the saved input ${job.input_sha256}? OOM failures need a suitably sized worker first. This does not reset attempt history.`, confirmText: "Retry exact input" })) return;
+      await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
+    }));
+    if (job.status === "Completed") {
+      area.append(node("p", `Completed, not approved. Revision: ${job.result_revision}`));
+      for (const kind of ["original", "transparent"]) {
+        const link = node("a", `View ${kind}`); link.href = `/api/people/jobs/${job.id}/outputs/${kind}`;
+        link.target = "_blank"; link.rel = "noopener"; area.append(link);
+      }
+    }
+  }
+  function render() {
+    const container = element("rows"); container.replaceChildren();
+    rows.forEach((person) => {
+      const card = node("article", undefined, "processing-row");
+      const title = node("label");
+      if (!individual) {
+        const checkbox = node("input"); checkbox.type = "checkbox"; checkbox.checked = selected.has(person.tmdb_id);
+        checkbox.addEventListener("change", () => { try { selected.toggle(person.tmdb_id, checkbox.checked); invalidate(); count(); } catch (error) { checkbox.checked = false; element("message").textContent = error.message; } });
+        title.append(checkbox);
+      }
+      title.append(node("strong", `${person.name} · TMDb ${person.tmdb_id}`));
+      card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"} · ${person.job?.status || "Not queued"}`), node("p", person.source_readiness || "Upload or current TMDb profile import available at review."));
+      if (person.job) card.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
+      card.append(sourceUpload(person)); jobActions(card, person.job); container.append(card);
+    });
+    element("page").textContent = individual ? "Your claimed request" : `Page ${page} of ${totalPages}`;
+    count(); sync();
+  }
+  async function load() {
+    const current = ++generation;
+    if (individual) {
+      const data = await api(`/api/people/tmdb-${individual.tmdb_id}/processing`);
+      if (current !== generation || !member) return;
+      rows = [{ ...individual, claimant: data.claimant, job: data.jobs[0] }];
+      element("message").textContent = "Stage an image or review the current TMDb profile before submitting your claimed work.";
+    } else {
+      const query = filters(); query.set("page", page);
+      const data = await api(`/api/people/processing?${query}`);
+      if (current !== generation || !member || !maintainer) return;
+      rows = data.people; totalPages = data.total_pages;
+      element("message").textContent = `${data.total} requests${data.paused ? " · Queue paused by operator" : ""}. Current canonical availability is verified at review and dispatch.`;
+    }
+    render();
+  }
+  async function reviewSelected() {
+    invalidate();
+    const ids = selected.ids();
+    if (!ids.length) throw new Error("Select at least one request.");
+    const container = element("review-rows"); container.replaceChildren();
+    const current = generation;
+    for (const group of chunks(ids)) {
+      const staged = Object.fromEntries(group.filter((id) => stages.has(id)).map((id) => [id, stages.get(id)]));
+      const result = await post("/api/people/processing/review", { ids: group, stages: staged });
+      if (!member || current !== generation) throw new Error("Verification changed. Review again after verifying Discord membership.");
+      reviews.push({ ...result, key: crypto.randomUUID() });
+      result.people.forEach((person) => {
+        const card = node("article", undefined, "processing-row");
+        card.append(node("strong", `${person.name || "Person"} · TMDb ${person.tmdb_id}`));
+        if (person.eligible) {
+          const image = node("img"); image.src = `/api/people/processing/sources/${person.stage_id}`; image.alt = `Selected source for ${person.name}`; image.loading = "lazy";
+          card.append(node("p", `Claimant: ${person.claimant} · Source: ${person.origin}`), image, node("code", person.sha256));
+          card.append(node("p", `Original JPEG: ${person.inventory.primary.status} · Transparent PNG: ${person.inventory.transparent.status}`));
+        } else card.append(node("p", `Not eligible: ${person.error}`));
+        container.append(card);
+      });
+    }
+    element("review-panel").hidden = false;
+    element("message").textContent = "Review complete. Nothing has been queued. Submit only after checking the eligible sources below.";
+  }
+  async function submitReviewed() {
+    element("message").textContent = "Submitting reviewed requests…";
+    const results = [];
+    for (const reviewed of reviews) {
+      if (!member) throw new Error("Verification changed. Verify Discord membership before resuming this exact review.");
+      const result = await post("/api/people/processing/submit", { review_id: reviewed.review_id, idempotency_key: reviewed.key });
+      results.push(...result.people);
+      // Keep the same key after network failure or a partial multi-batch submit.
+      element("message").textContent = results.map((person) => `TMDb ${person.tmdb_id}: ${person.error || person.status}`).join(" · ");
+    }
+    const report = element("message").textContent;
+    invalidate(); selected.clear(); await load();
+    element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
+  }
+  element("open").addEventListener("click", () => run(async () => { if (!maintainer) return; individual = null; opened = true; sync(); await load(); panel.scrollIntoView({ block: "start", behavior: "smooth" }); }));
+  element("close").addEventListener("click", () => { opened = false; ++generation; sync(); });
+  element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); invalidate(); await load(); }); });
+  element("prev").addEventListener("click", () => run(async () => { page = Math.max(1, page - 1); await load(); }));
+  element("next").addEventListener("click", () => run(async () => { page = Math.min(totalPages, page + 1); await load(); }));
+  element("refresh").addEventListener("click", () => run(load));
+  element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); render(); }));
+  element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`/api/people/processing?${query}`); selected.add(data.ids); invalidate(); render(); }));
+  element("clear").addEventListener("click", () => { selected.clear(); invalidate(); render(); });
+  element("review").addEventListener("click", () => run(reviewSelected));
+  element("submit").addEventListener("click", () => run(submitReviewed));
+  element("back").addEventListener("click", () => { invalidate(); sync(); });
+  window.PeopleProcessing = {
+    authorization(value) {
+      member = value.state === "verified" && Boolean(value.contributor);
+      maintainer = member && Boolean(value.maintainer);
+      if (!member) ++generation;
+      if (!maintainer && !individual) panel.hidden = true;
+      sync();
+    },
+    individual(person) {
+      return run(async () => {
+        if (!member || !person.is_owner) throw new Error("Verify membership and ownership before preparing artwork.");
+        individual = person; opened = true; selected.clear(); selected.add([person.tmdb_id]); invalidate(); sync(); await load();
+        panel.scrollIntoView({ block: "start", behavior: "smooth" });
+      });
+    },
+  };
+  sync();
+})();

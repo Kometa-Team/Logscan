@@ -1,0 +1,34 @@
+<button id="processing-open" type="button" class="secondary-button" hidden>Processing Console</button>
+<section id="processing-console" class="processing-console" aria-labelledby="processing-title" hidden>
+  <div class="processing-toolbar"><h2 id="processing-title">Processing Console</h2><button id="processing-close" type="button" class="secondary-button">Close</button></div>
+  <p>Prepare the two canonical source images. Claims stay with their Contributors. Completed worker output still requires separate Maintainer approval and publication.</p>
+  <p>Logging out ends your browser session; it does not cancel work already dispatched. Cancel the job to revoke its processing authority. Discord membership and dispatch roles are checked again before each new lease.</p>
+  <fieldset id="processing-controls">
+  <form id="processing-filters" class="processing-toolbar">
+    <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>
+    <label>Claim<select id="processing-claim"><option value="all">All</option><option value="claimed">Claimed</option><option value="unclaimed">Unclaimed</option></select></label>
+    <label>Queue<select id="processing-status"><option value="all">All</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Failed</option><option>Cancelled</option></select></label>
+    <label>Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
+    <button type="submit" class="secondary-button">Filter</button>
+    <button id="processing-refresh" type="button" class="secondary-button">Refresh status</button>
+  </form>
+  <p id="processing-message" role="status" aria-live="polite"></p>
+  <div id="processing-selection" class="processing-toolbar">
+    <button id="processing-select-page" type="button" class="secondary-button">Select page</button>
+    <button id="processing-select-all" type="button" class="secondary-button">Select all filtered results</button>
+    <button id="processing-clear" type="button" class="secondary-button">Clear selection</button>
+    <output id="processing-count" aria-live="polite">0 selected</output>
+  </div>
+  <div id="processing-rows" class="processing-rows"></div>
+  <nav class="processing-toolbar" aria-label="Processing pages"><button id="processing-prev" type="button" class="secondary-button">Previous</button><output id="processing-page"></output><button id="processing-next" type="button" class="secondary-button">Next</button></nav>
+  <p>Choose uploaded JPEG/PNG sources below, or review to import the current profile resolved by TMDb. Saved inventory is a hint; review and dispatch independently verify both canonical repositories. Selection is limited to 100; admission runs in batches of 20.</p>
+  <button id="processing-review" type="button" class="secondary-button">Review selected requests</button>
+  <section id="processing-review-panel" aria-labelledby="processing-review-title" hidden>
+    <h3 id="processing-review-title">Review before submitting</h3>
+    <p>Check the exact source, claimant and canonical inventory for every eligible item. Reviews expire after 10 minutes. Dispatch rechecks eligibility and keeps the Contributor's claim.</p>
+    <div id="processing-review-rows" class="processing-rows"></div>
+    <button id="processing-submit" type="button" class="secondary-button">Submit reviewed eligible work</button>
+    <button id="processing-back" type="button" class="secondary-button">Back to selection</button>
+  </section>
+  </fieldset>
+</section>
