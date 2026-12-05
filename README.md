@@ -287,6 +287,8 @@ Verified members of `DISCORD_GUILD_ID` are People Contributors and can claim
 unclaimed work. A direct authenticated submission automatically claims an unclaimed
 item; duplicate requests never replace its owner. Anonymous requests, log discoveries
 (including signed-in uploaders) and automated discoveries remain unclaimed.
+See [People membership diagnostics and private avatars](PEOPLE_AUTH_DIAGNOSTICS.md)
+for missing claim controls, reauthorization, deployment checks and rollback.
 Cards show ownership only to currently verified guild members: eligible unclaimed
 records offer **Claim work**, the owner sees **You own this request**, and other
 members see **Claimed by** the display name. Anonymous visitors and failed or
