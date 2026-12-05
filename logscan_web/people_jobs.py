@@ -337,7 +337,9 @@ class PeopleJobStore:
         with self.transaction() as db:
             row = self.leased(db, job, credential, token)
             if action == "heartbeat":
-                db.execute("UPDATE people_jobs SET heartbeat=?,expires=? WHERE id=?", (time.time(), min(time.time() + LEASE_SECONDS, row["started"] + MAX_ATTEMPT_SECONDS), job))
+                expires = min(time.time() + LEASE_SECONDS, row["started"] + MAX_ATTEMPT_SECONDS)
+                db.execute("UPDATE people_jobs SET heartbeat=?,expires=? WHERE id=?", (time.time(), expires, job))
+                return expires
             elif action in {"interrupted", "timeout", "oom", "invalid_output", "failed"}:
                 status = "queued" if action in {"interrupted", "timeout"} and row["attempts"] < MAX_ATTEMPTS else "dead"
                 db.execute("UPDATE people_jobs SET status=?,token=NULL,expires=NULL,error=? WHERE id=?", (status, action, job))
@@ -518,8 +520,8 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
 
     @blueprint.post("/api/people-worker/jobs/<job>/heartbeat")
     def heartbeat(job):
-        store.attempt(job, credential(), lease_token(), action="heartbeat")
-        return jsonify(lease_seconds=LEASE_SECONDS)
+        expires = store.attempt(job, credential(), lease_token(), action="heartbeat")
+        return jsonify(lease_seconds=max(0, expires - time.time()), expires_at=expires)
 
     @blueprint.get("/api/people-worker/jobs/<job>/input")
     def input_artifact(job):

@@ -407,6 +407,10 @@ def test_heartbeat_cannot_extend_an_attempt_forever(service):
     worker = FakeWorker(app, store)
     worker.lease()
     with store.transaction() as connection:
+        connection.execute("UPDATE people_jobs SET started=? WHERE id=?", (time.time() - 1790, worker.job))
+    renewed = worker.client.post(f"/api/people-worker/jobs/{worker.job}/heartbeat", headers=worker.attempt_headers)
+    assert renewed.status_code == 200 and 0 < renewed.json["lease_seconds"] <= 10
+    with store.transaction() as connection:
         connection.execute("UPDATE people_jobs SET started=? WHERE id=?", (time.time() - 1801, worker.job))
     assert worker.client.post(f"/api/people-worker/jobs/{worker.job}/heartbeat", headers=worker.attempt_headers).status_code == 409
     assert worker.result().status_code == 409
