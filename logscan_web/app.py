@@ -68,6 +68,7 @@ from .support import (
     ACCOUNT_SESSION_SECONDS,
     PeopleAuthorizationError,
     create_support_blueprint,
+    discord_public_user,
     discord_session_user,
     people_session_member,
     support_role_refresh_required,
@@ -1653,10 +1654,11 @@ def create_app() -> Flask:
             support_refresh_url = url_for("support.authorize", next=url_for("support.logs", view="all"))
         return {
             "usage_stats": stats,
-            "discord_user": discord_session_user(),
+            "discord_user": discord_public_user(),
             "support_access": support_access,
             "support_menu_access": support_menu_access,
             "support_refresh_url": support_refresh_url,
+            "discord_reauthorize": support_role_refresh_required(),
         }
 
     @app.get("/")
@@ -1703,7 +1705,8 @@ def create_app() -> Flask:
         if isinstance(schema_count, int):
             counts["schema"] = schema_count
         metadata["counts"] = counts
-        overview = public.setdefault("overview", {})
+        overview = {key: value for key, value in (public.get("overview") or {}).items() if key != "uploaded_by_id"}
+        public["overview"] = overview
         overview["finding_count"] = sum(counts.values())
         overview["line_count"] = int(metadata.get("line_count") or 0)
         overview["size_display"] = _format_bytes(int(metadata.get("size_bytes") or 0))
@@ -2039,14 +2042,20 @@ def create_app() -> Flask:
                     "filename": result.filename,
                     "recommendations": result.recommendations,
                     "metadata": result.metadata,
-                    "overview": result.overview,
+                    "overview": result.overview if is_bot else {key: value for key, value in result.overview.items() if key != "uploaded_by_id"},
                     "categories": result.categories,
                     "result_url": result_url,
                     "delete_token": delete_token,
                     "expires_at": scan_expires_at,
                     "already_uploaded": already_uploaded,
                     "uploaded_by_bot": is_bot,
-                    "missing_people": missing_people,
+                    "missing_people": [
+                        {
+                            **{key: value for key, value in person.items() if key not in {"requested_by", "manual_requests", "owner", "ownership_history", "submission_events"}},
+                            "requested_by": [{"name": item["name"]} for item in person.get("requested_by", []) if item.get("name")],
+                        }
+                        for person in missing_people
+                    ],
                 }
             )
         submitted_people = [person for payload in payloads for person in payload["missing_people"]]
@@ -2355,7 +2364,7 @@ def create_app() -> Flask:
         if limited:
             return limited
         # Do not downgrade an expired/revoked signed-in request to anonymous.
-        user = people_session_member() if session.get("discord_user") or session.get("support_user") else None
+        user = people_session_member() if session.get("discord_oauth") or session.get("discord_reauthorize") or session.get("discord_user") or session.get("support_user") else None
         details, status = verified_person(payload["tmdb_id"])
         if details is None:
             return jsonify(error="Unable to verify this person with TMDb. Please try again later."), status

@@ -6,6 +6,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ import pytest
 
 from logscan_web import support
 from logscan_web.people_images import PEOPLE_IMAGE_STYLES, PeopleImageInventory, assess_people_images, parse_people_inventory, person_from_image_url
-from logscan_web.storage import PeopleStore
+from logscan_web.storage import PeopleStore, ScanStore
 from test_people_search import service as service, submit, visitor
 
 
@@ -81,7 +82,7 @@ def test_claim_race_across_independent_stores(service):
     assert len(state["ownership_history"]) == 1
 
 
-@pytest.mark.parametrize("failure,status", [(404, 403), (403, 503), (429, 503), (500, 503), ("offline", 503), ("mismatch", 503), ("roles", 503), ("pending", 403)])
+@pytest.mark.parametrize("failure,status", [(404, 403), (403, 401), (429, 503), (500, 503), ("offline", 503), ("mismatch", 503), ("roles", 503), ("pending", 403)])
 def test_uncertain_membership_denies_submission_and_claim(service, monkeypatch, failure, status):
     _, create, root, _ = service
     store = discovered(root)
@@ -108,9 +109,9 @@ def test_cached_support_or_expired_identity_cannot_grant_claim(service):
     client, headers = visitor(app, {"id": "111", "username": "Contributor"})
     with client.session_transaction() as session:
         session.update(support_access=True, support_role_verified_at=time.time())
-    app.config["DISCORD_BOT_TOKEN"] = ""
-    assert claim(client, headers).status_code == 503
-    app.config["DISCORD_BOT_TOKEN"] = "test-only-token"
+    with client.session_transaction() as session:
+        app.extensions["discord_oauth"].delete(session["discord_oauth"])
+    assert claim(client, headers).status_code == 401
     with client.session_transaction() as session:
         session["support_authorized_at"] = 0
     assert claim(client, headers).status_code == 401
@@ -390,3 +391,20 @@ def test_maintainer_controls_require_csrf_and_remain_functional(service, monkeyp
     payload = {"reason": "Needs review"} if action == "flag" else None
     assert client.post(endpoint, json=payload).status_code == 403
     assert client.post(endpoint, headers=headers, json=payload).status_code in {200, 204}
+
+
+def test_public_scan_page_and_cookie_do_not_expose_account_identity(service):
+    _, create, root, _ = service
+    app = create()
+    identity = "111222333444555666"
+    record = SimpleNamespace(filename="fixture.log", recommendations=[], categories=[], metadata={}, overview={"uploaded_by": "Display name", "uploaded_by_id": identity})
+    scan_store = ScanStore(root)
+    scan_id, _ = scan_store.create(record.filename, b"fixture", record)
+    client, _ = visitor(app, {"id": identity, "username": "Display name"})
+    for browser in (client, app.test_client()):
+        body = browser.get(f"/scan/{scan_id}").get_data(as_text=True)
+        assert identity not in body and "uploaded_by_id" not in body
+        assert "Display name" in body
+    with client.session_transaction() as cookie:
+        assert identity not in json.dumps(dict(cookie))
+    assert scan_store.get(scan_id)["overview"]["uploaded_by_id"] == identity

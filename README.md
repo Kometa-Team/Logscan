@@ -93,7 +93,8 @@ development. Real process environment variables take precedence.
 
 - `LOGSCAN_API_KEY` authenticates automated log uploads. Generate a long random value.
 - `DISCORD_CLIENT_ID` and `DISCORD_CLIENT_SECRET` identify a Discord application used for account sign-in.
-- `DISCORD_BOT_TOKEN` enables live support-role revalidation on privileged requests. The bot must belong to the configured guild and its token must remain secret.
+- People and support authorization use Discord OAuth; no bot installation or `DISCORD_BOT_TOKEN` is required. Unrelated bot uploads and webhooks retain their existing configuration.
+- `DISCORD_OAUTH_KEYRING_FILE` supplies the separate AES-256-GCM deployment keyring. See [OAuth credential security](OAUTH_CREDENTIALS.md) for generation, Compose secrets, backup and rotation. There is no generated startup key or plaintext fallback.
 - `DISCORD_REDIRECT_URI` must exactly match the application's OAuth redirect; production uses `https://logscan.kometa.team/support/callback`.
 - `DISCORD_GUILD_ID` is the Kometa Discord server ID.
 - `DISCORD_SUPPORT_ROLE_IDS` is a comma-separated allowlist of support or administrator role IDs. Holding any listed role grants access.
@@ -101,7 +102,7 @@ development. Real process environment variables take precedence.
 - `LOGSCAN_SECURE_COOKIES=true` restricts support sessions to HTTPS in production.
 - `TMDB_API_KEY` enables TMDb identity resolution, profile images, and trending people.
 - `DISCORD_PEOPLE_WEBHOOK_URL` optionally announces newly discovered missing people.
-- `SCAN_STORE` selects persistent storage. For local testing, `./data/scans` keeps data inside the checkout; containers use `/data/scans`.
+- `SCAN_STORE` selects persistent storage. For local testing, `./data/scans` keeps data inside the checkout; the repository container example sets `/data/scans`. Verify the actual deployment value.
 
 The unified People page is available at <http://127.0.0.1:5000/people> when
 using Flask, or the equivalent path on the selected Waitress port.
@@ -110,13 +111,70 @@ using Flask, or the equivalent path on the selected Waitress port.
 The protected support inventory is available at `/support/logs`. In the Discord
 Developer Portal, register the configured callback under OAuth2 Redirects.
 Enable Discord Developer Mode to copy the server and role IDs. Sign-in requests
-only `identify` and `guilds.members.read` and store no Discord OAuth access token.
-Account sessions persist for 30 days. When `DISCORD_BOT_TOKEN` is configured,
-support membership is revalidated against Discord on each request (including users
-who gained a support role after signing in), and access is denied if validation
-fails; repeated checks within one request share a single lookup. Without a bot
-token, the role assertion expires after eight hours and requires a fresh OAuth
-sign-in.
+only `identify` and `guilds.members.read`. These scopes were already requested;
+Logscan now retains the grant server-side so it can use Discord's
+[`GET /users/@me/guilds/{guild.id}/member`](https://docs.discord.com/developers/resources/user#get-current-user-guild-member)
+for fresh membership and roles on every People or support-authorized request.
+Repeated checks share a lookup only within that HTTP request. There is no cached
+role fallback when Discord is unavailable. Access tokens refresh before expiry;
+an unexpected 401 permits one refresh and retry. Revoked grants, insufficient
+scopes, mismatched identities and invalid refresh responses require sign-in again.
+Rate limits, network failures and Discord outages deny mutations with a retryable
+error. Community membership screening must be complete.
+
+OAuth access and refresh tokens and immutable user IDs stay in a private
+`discord_oauth` table in the existing `SCAN_STORE/dedup.sqlite3`. Cookies carry
+only an opaque, random session reference; the database stores its hash. Grants
+expire after 30 days, survive application restarts and are invalidated locally
+on logout. Concurrent refreshes are fenced across server processes; a stale
+refresh cannot recreate a logged-out session. Logout does not revoke the entire
+Discord application grant. Discord avatars are omitted because their CDN URLs
+contain user IDs. Server authorization and durable requester attribution still
+use the original immutable IDs internally.
+
+OAuth grants are encrypted at rest using AES-256-GCM through PyCA cryptography,
+with a separate 256-bit deployment key and a fresh 96-bit random nonce for each
+write. Associated data binds each encrypted grant to its record, purpose and
+expiry. Key IDs support rotation. Missing keys, wrong keys or tampering produce
+a storage error; Logscan preserves the grant and never falls back to plaintext.
+Restrict volume and backup access and keep encryption keys outside both. This
+protects credentials in a stolen database, not a compromised running server.
+Keep `LOGSCAN_SECRET_KEY` stable and enable secure cookies over HTTPS. Follow
+[OAuth credential security](OAUTH_CREDENTIALS.md) before upgrading or rotating keys.
+
+### OAuth deployment, existing sessions and rollback
+
+This change is independently deployable; it does not require the worker queue
+PR. Startup creates one additive table automatically; no People records, claims,
+history or attribution are rewritten. Back up the complete scan volume before
+upgrading. Existing signed-in sessions have no retained tokens: their identity is
+moved server-side and they see **Verify Discord membership**. Reauthorization
+preserves their CSRF token and other session state; failed or cancelled consent
+leaves the existing session intact. Claims and authenticated requests remain
+blocked until consent succeeds. Anonymous submission is unchanged.
+
+Use the existing Client ID/Secret, guild, roles and exact registered callback;
+configure the required separate encryption keyring. No bot invite is necessary. After deployment, with
+the bot token unset, verify member login and Claim work, Maintainer Check/Exclude/
+Flag controls, missing CSRF rejection, reauthorization from an old session, and
+anonymous requests. Confirm role removal and leaving the guild deny the next
+protected operation, and a Discord outage cannot grant access. Exercise expiry
+and refresh in staging without logging token responses or copying production
+credentials. Public API payloads, HTML, browser cookies and application logs must contain
+no OAuth tokens or immutable account IDs. Actual Discord consent/refresh needs
+operator verification; automated tests use isolated API fixtures.
+The separately authenticated bot-upload API keeps its existing private requester
+attribution response for integration compatibility; public scan pages omit IDs.
+
+Rollback the application image and keep the additive database table and complete
+People data intact. Older code cannot consume opaque OAuth sessions, so users
+must sign in again. Never roll back to a plaintext-writing PR #133 candidate.
+Keep the encryption keyring for recovery. Earlier releases require the bot for People operations:
+keep those operations unavailable during rollback unless the prior required
+configuration is deliberately restored. Do not restore an older database over
+new ownership history. To invalidate all retained OAuth sessions, stop all app
+processes and delete only `discord_oauth` rows, then restart; users reauthorize.
+Deleting local grants is not Discord-side consent revocation.
 
 ## Production
 
@@ -241,14 +299,16 @@ owner display names and claim eligibility require current guild verification.
 Responses never expose Discord IDs, ownership histories, per-request timestamps or submission events.
 The original IDs and event details remain server-side for authorization and audit.
 
-People mutations require a fresh guild-member lookup using the existing
-`DISCORD_BOT_TOKEN`, plus a signed OAuth identity and session CSRF token.
+People mutations require a fresh OAuth guild-member lookup, a retained scoped
+grant and a session CSRF token; a bot token is neither used nor required.
 Configure the real guild and existing Masters/Support IDs in
 `DISCORD_SUPPORT_ROLE_IDS`; no roles are assigned by Logscan. Those configured roles
-retain People maintenance controls. Missing bot configuration, expired sessions,
+retain People maintenance controls. Missing OAuth authorization, expired sessions,
 departed/pending members, malformed responses and failed Discord requests deny the
 operation. Cached support access and browser fields cannot authorize People changes.
-The existing support-console authentication remains compatible. Public browsing
+Support privileges use the same current OAuth roles; legacy cached roles cannot
+authorize operations. Personal upload identity remains available while an old
+session reauthorizes. Public browsing
 and anonymous direct submission do not require Discord membership.
 
 For processing, select **TMDb Ready** alone and use the existing download button.

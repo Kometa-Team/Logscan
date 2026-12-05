@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -80,19 +81,26 @@ def service(tmp_path, monkeypatch):
 
     monkeypatch.setattr(module, "urlopen", urlopen)
 
-    from flask import session
     from logscan_web import support
 
     def guild_member(path, **kwargs):
-        user = session.get("discord_user") or session.get("support_user")
-        return {"user": {"id": path.rsplit("/", 1)[1], "username": user["username"]}, "roles": []}
+        user = support.discord_session_user()
+        return {"user": {"id": user["id"], "username": user["username"]}, "roles": []}
 
     monkeypatch.setattr(support, "_discord_request", guild_member)
 
     def create():
         with patch("logscan_web.app.threading.Thread"):
             app = module.create_app()
-        app.config.update(TESTING=True, DISCORD_GUILD_ID="12345", DISCORD_BOT_TOKEN="test-only-token", DISCORD_SUPPORT_ROLE_IDS={"54321"})
+        app.config.update(
+            TESTING=True,
+            DISCORD_CLIENT_ID="client",
+            DISCORD_CLIENT_SECRET="secret",
+            LOGSCAN_SECRET_KEY="test-secret",
+            DISCORD_GUILD_ID="12345",
+            DISCORD_BOT_TOKEN="",
+            DISCORD_SUPPORT_ROLE_IDS={"54321"},
+        )
         return app
 
     return state, create, tmp_path, module
@@ -104,7 +112,8 @@ def visitor(app, user=None):
     with client.session_transaction() as session:
         token = session["people_csrf"]
         if user:
-            session.update(discord_user=user, support_authorized_at=time.time())
+            sid = app.extensions["discord_oauth"].create(user, app.config, {"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": time.time() + 3600})
+            session.update(discord_oauth=sid, support_authorized_at=time.time())
     return client, {"X-CSRF-Token": token}
 
 
@@ -380,7 +389,9 @@ def test_anonymous_2011_request_then_discord_login_keeps_original_request(servic
     assert response.status_code == 201
     original = PeopleStore(root).list()[0]["manual_requests"][0]
     with client.session_transaction() as session:
-        session.update(discord_user={"id": "111", "username": "Signed in user"}, support_authorized_at=time.time())
+        session["discord_oauth"] = app.extensions["discord_oauth"].create(
+            {"id": "111", "username": "Signed in user"}, app.config, {"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": time.time() + 3600}
+        )
     assert client.get("/api/people/search?q=2011").get_json()["people"][0]["already_added"]
     response = client.post("/api/people/request", json={"tmdb_id": 2011}, headers=headers)
     assert response.status_code == 200 and response.get_json()["message"] == "Request recorded"
@@ -463,7 +474,12 @@ def test_csrf_and_expired_discord_session(service):
     assert submit(client, {}).status_code == 403
     assert submit(client, {"X-CSRF-Token": "é"}).status_code == 403
     with client.session_transaction() as session:
-        session["support_authorized_at"] = 0
+        reference = client.application.extensions["discord_oauth"].reference(session["discord_oauth"])
+    with sqlite3.connect(root / "dedup.sqlite3") as connection:
+        envelope, expiry = connection.execute("SELECT payload, expires FROM discord_oauth WHERE reference = ?", (reference,)).fetchone()
+        cipher = client.application.extensions["discord_oauth"].require_cipher()
+        payload = cipher.decrypt(reference, expiry, envelope)
+        connection.execute("UPDATE discord_oauth SET expires = 0, payload = ? WHERE reference = ?", (cipher.encrypt(reference, 0.0, payload), reference))
     assert submit(client, headers).status_code == 401
     assert PeopleStore(root).list() == []
 
