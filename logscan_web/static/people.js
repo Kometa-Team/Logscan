@@ -187,6 +187,14 @@ function ownershipControls(person) {
   if (person.is_owner) showOwned();
   else if (person.owner) label.textContent = `Claimed by ${person.owner.name}`;
   area.append(label);
+  if (person.is_owner && person.tmdb_id && person.people_image_status !== "complete") {
+    const prepare = document.createElement("button");
+    prepare.type = "button";
+    prepare.className = "secondary-button";
+    prepare.textContent = "Prepare artwork";
+    prepare.addEventListener("click", () => window.PeopleProcessing?.individual(person));
+    area.append(prepare);
+  }
   if (person.can_claim) {
     const claim = document.createElement("button");
     claim.type = "button";

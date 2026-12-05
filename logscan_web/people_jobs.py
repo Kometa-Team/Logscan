@@ -12,9 +12,9 @@ import stat
 import time
 import uuid
 import warnings
-from threading import BoundedSemaphore
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import BoundedSemaphore
 
 import click
 from flask import Blueprint, abort, current_app, jsonify, request, send_file, session
@@ -37,6 +37,7 @@ LEASE_SECONDS = 300
 MAX_ATTEMPT_SECONDS = 1800
 MAX_ATTEMPTS = 3
 HEX = re.compile(r"[0-9a-f]{64}\Z")
+IMAGE_SLOTS = BoundedSemaphore(2)
 # Unchanged weights measured in Phase 0. Expectations are not proof that an
 # untrusted worker executed a model; independently validated images need review.
 MODELS = {"ddcolor": "d81711971ec59200da26d5e8a1afae8dd3778d495ea8ad7a7dadc769f403f7e7", "birefnet-portrait": "1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99"}
@@ -57,16 +58,25 @@ def digest(data):
 
 
 def validate_image(data, output=None):
+    if not IMAGE_SLOTS.acquire(blocking=False):
+        raise JobError("Image validation is busy. Retry this bounded request later.", 429)
+    try:
+        return _validate_image(data, output)
+    finally:
+        IMAGE_SLOTS.release()
+
+
+def _validate_image(data, output=None):
     if not data or len(data) > MAX_IMAGE_BYTES:
         raise JobError("Image exceeds the bounded artifact size.", 413)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
+            with Image.open(io.BytesIO(data), formats=["JPEG", "PNG"]) as image:
                 if image.width * image.height > 36_000_000 or max(image.size) > 12000 or getattr(image, "n_frames", 1) != 1:
                     raise ValueError("Unsupported image dimensions")
                 image.verify()
-            with Image.open(io.BytesIO(data)) as image:
+            with Image.open(io.BytesIO(data), formats=["JPEG", "PNG"]) as image:
                 image.load()
                 if image.format not in {"JPEG", "PNG"}:
                     raise ValueError("Unsupported image format")
@@ -166,6 +176,8 @@ class PeopleJobStore:
             "CREATE UNIQUE INDEX IF NOT EXISTS people_job_active ON people_jobs(tmdb_id) WHERE status IN ('queued', 'leased')",
             "CREATE TABLE IF NOT EXISTS people_job_events (id INTEGER PRIMARY KEY, job TEXT, occurred REAL NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_job_authorizations (job TEXT PRIMARY KEY, actor TEXT NOT NULL, name TEXT NOT NULL, grant_reference TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_job_submitters (job TEXT PRIMARY KEY, actor TEXT NOT NULL, name TEXT NOT NULL, owner_name TEXT NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS people_job_events_job ON people_job_events(job,id)",
             "CREATE TABLE IF NOT EXISTS people_job_candidates (job TEXT NOT NULL, ordinal INTEGER NOT NULL, sha TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(job,sha), UNIQUE(job,ordinal))",
             "CREATE TABLE IF NOT EXISTS people_queue_control (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL)",
             "INSERT OR IGNORE INTO people_queue_control VALUES (1, 0)",
@@ -173,9 +185,21 @@ class PeopleJobStore:
             "CREATE TRIGGER IF NOT EXISTS people_job_result_immutable BEFORE UPDATE OF result ON people_jobs WHEN OLD.result IS NOT NULL BEGIN SELECT RAISE(ABORT, 'Immutable job result'); END",
         ):
             db.execute(sql)
+        # Existing #130 jobs already have immutable admitted events. A later
+        # renewal must never be mistaken for their original dispatcher.
+        db.execute(
+            "INSERT OR IGNORE INTO people_job_submitters SELECT j.id,"
+            "COALESCE((SELECT e.actor FROM people_job_events e WHERE e.job=j.id AND e.event='admitted' ORDER BY e.id LIMIT 1),j.owner),"
+            "CASE WHEN a.actor=COALESCE((SELECT e.actor FROM people_job_events e WHERE e.job=j.id AND e.event='admitted' ORDER BY e.id LIMIT 1),j.owner) "
+            "THEN a.name ELSE 'Original dispatcher' END,COALESCE(c.name,'Claimant') "
+            "FROM people_jobs j LEFT JOIN people_job_authorizations a ON a.job=j.id LEFT JOIN people_claims c ON c.tmdb_id=j.tmdb_id"
+        )
         for action in ("UPDATE", "DELETE"):
             db.execute(
                 f"CREATE TRIGGER IF NOT EXISTS people_job_events_no_{action.lower()} BEFORE {action} ON people_job_events BEGIN SELECT RAISE(ABORT, 'Immutable job event'); END"
+            )
+            db.execute(
+                f"CREATE TRIGGER IF NOT EXISTS people_job_submitters_no_{action.lower()} BEFORE {action} ON people_job_submitters BEGIN SELECT RAISE(ABORT, 'Immutable job submitter'); END"
             )
             db.execute(
                 f"CREATE TRIGGER IF NOT EXISTS people_job_candidates_no_{action.lower()} BEFORE {action} ON people_job_candidates BEGIN SELECT RAISE(ABORT, 'Immutable candidate provenance'); END"
@@ -238,7 +262,7 @@ class PeopleJobStore:
             self.event(db, None, "credential_rotated", worker_id)
         return token
 
-    def admit(self, person, member, data, availability, alternates=(), *, grant_reference=None, processing_mode="automatic_recovery"):
+    def admit(self, person, member, data, availability, alternates=(), *, grant_reference=None, expected_owner=None, connection=None, processing_mode="automatic_recovery"):
         if not isinstance(processing_mode, str) or processing_mode not in PROCESSING_MODES or (processing_mode == "strict_source" and alternates):
             raise JobError("Choose automatic_recovery or strict_source; strict source forbids alternates.", 400)
         image = validate_image(data)
@@ -249,15 +273,23 @@ class PeopleJobStore:
             raise JobError("Recovery sources must contain different exact bytes.", 400)
         if any(availability.get(key, {}).get("status") not in {"present", "missing"} for key in ("primary", "transparent")):
             raise JobError("Verify both canonical inventories before preparing artwork.")
+        if all(availability[key]["status"] == "present" for key in ("primary", "transparent")):
+            raise JobError("Both canonical outputs already exist. No processing is required.")
         sha = digest(data)
-        with self.transaction() as db:
+        with self.transaction() if connection is None else nullcontext(connection) as db:
             owner = db.execute("SELECT discord_id FROM people_claims WHERE tmdb_id=?", (person["id"],)).fetchone()
-            if owner is None or owner[0] != member["id"]:
-                raise JobError("Only the current human owner can prepare artwork.", 403)
+            if owner is None or (owner[0] != member["id"] and not member.get("maintainer")):
+                raise JobError("A current claim and its owner or a Maintainer are required.", 403)
+            if expected_owner is not None and owner[0] != expected_owner:
+                raise JobError("The claim changed after review. Review this person again.")
             if not any(item.get("tmdb_id") == person["id"] for item in self.people._read()):
                 raise JobError("The canonical People item is unavailable.")
-            previous = db.execute("SELECT id,manifest FROM people_jobs WHERE tmdb_id=? AND input_sha=?", (person["id"], sha)).fetchone()
+            previous = db.execute("SELECT id,manifest,owner,status FROM people_jobs WHERE tmdb_id=? AND input_sha=?", (person["id"], sha)).fetchone()
             if previous:
+                if previous["owner"] != owner[0]:
+                    raise JobError("This input belongs to a different historical claim.")
+                if previous["status"] in {"dead", "cancelled"}:
+                    raise JobError("Use an explicit authorized retry for this failed or cancelled input.")
                 prior = json.loads(previous["manifest"])
                 if prior.get("alternates", []) != alternate_images or prior.get("processing_policy", {}).get("mode") != processing_mode:
                     raise JobError("An existing input's immutable recovery sources or policy cannot be changed.")
@@ -269,7 +301,7 @@ class PeopleJobStore:
                 return previous[0], False
             if db.execute("SELECT COUNT(*) FROM people_jobs WHERE status IN ('queued','leased')").fetchone()[0] >= 100:
                 raise JobError("The bounded processing queue is full.", 429)
-            if db.execute("SELECT COUNT(*) FROM people_jobs WHERE owner=? AND created>?", (member["id"], time.time() - 86400)).fetchone()[0] >= 20:
+            if db.execute("SELECT COUNT(*) FROM people_jobs WHERE owner=? AND created>?", (owner[0], time.time() - 86400)).fetchone()[0] >= 20:
                 raise JobError("Daily artwork preparation limit reached.", 429)
             if db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND status IN ('queued','leased')", (person["id"],)).fetchone():
                 raise JobError("This person already has an active input. Finish or cancel it first.")
@@ -299,7 +331,7 @@ class PeopleJobStore:
                 self.save_blob(alternate)
             db.execute(
                 "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status) VALUES (?,?,?,?,?,?,'queued')",
-                (job, person["id"], member["id"], encoded(manifest), sha, time.time()),
+                (job, person["id"], owner[0], encoded(manifest), sha, time.time()),
             )
             self.event(db, job, "admitted", member["id"])
             if grant_reference:
@@ -307,14 +339,22 @@ class PeopleJobStore:
             return job, True
 
     def authorize(self, db, job, member, reference):
-        if not HEX.fullmatch(reference):
+        if not isinstance(reference, str) or not HEX.fullmatch(reference):
             raise JobError("A live OAuth authorization is required.", 401)
         db.execute("INSERT OR REPLACE INTO people_job_authorizations VALUES (?,?,?,?)", (job, member["id"], member.get("name", "Contributor"), reference))
+        owner = db.execute("SELECT c.name FROM people_claims c JOIN people_jobs j ON j.tmdb_id=c.tmdb_id WHERE j.id=?", (job,)).fetchone()
+        db.execute("INSERT OR IGNORE INTO people_job_submitters VALUES (?,?,?,?)", (job, member["id"], member.get("name", "Contributor"), owner[0] if owner else "Contributor"))
         self.event(db, job, "authorization_bound", member["id"])
 
     def next_authorization(self, credential):
-        with self.transaction(read=True) as db:
+        with self.transaction() as db:
             self.worker(db, credential)
+            self.expire_leases(db)
+            if (
+                db.execute("SELECT paused FROM people_queue_control WHERE id=1").fetchone()[0]
+                or db.execute("SELECT 1 FROM people_jobs WHERE status='leased' AND expires>?", (time.time(),)).fetchone()
+            ):
+                return None
             row = db.execute(
                 "SELECT j.id,j.owner,a.actor,a.grant_reference FROM people_jobs j LEFT JOIN people_job_authorizations a ON a.job=j.id "
                 "WHERE j.status='queued' OR (j.status='leased' AND j.expires<=?) ORDER BY j.created LIMIT 1",
@@ -341,22 +381,20 @@ class PeopleJobStore:
             row = db.execute("SELECT owner FROM people_jobs WHERE status='queued' OR (status='leased' AND expires<=?) ORDER BY created LIMIT 1", (time.time(),)).fetchone()
             return row[0] if row else None
 
-    def lease(self, credential, verified_owner, *, authorized_job=None):
+    def lease(self, credential, verified_owner, *, authorized_job=None, authorization=None):
         with self.transaction() as db:
             worker = self.worker(db, credential)
             now = time.time()
-            expired = db.execute("SELECT id,worker FROM people_jobs WHERE status='leased' AND expires<=?", (now,)).fetchall()
-            for row in expired:
-                self.event(db, row["id"], "lease_expired", row["worker"])
-            db.execute(
-                "UPDATE people_jobs SET status=CASE WHEN attempts>=? THEN 'dead' ELSE 'queued' END,token=NULL,expires=NULL,error='lease_expired' WHERE status='leased' AND expires<=?",
-                (MAX_ATTEMPTS, now),
-            )
+            self.expire_leases(db)
             if db.execute("SELECT paused FROM people_queue_control WHERE id=1").fetchone()[0] or db.execute("SELECT 1 FROM people_jobs WHERE status='leased'").fetchone():
                 return None
             row = db.execute("SELECT * FROM people_jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
             if row is None or row["owner"] != verified_owner or (authorized_job is not None and row["id"] != authorized_job):
                 return None
+            if authorization is not None:
+                current = db.execute("SELECT actor,grant_reference FROM people_job_authorizations WHERE job=?", (row["id"],)).fetchone()
+                if current is None or (current["actor"], current["grant_reference"]) != authorization:
+                    raise JobError("Processing authorization changed while it was being verified.")
             if json.loads(row["manifest"]).get("version") != 2:
                 return None  # Never reinterpret an immutable legacy input as a v2 authorization.
             if not set(json.loads(row["manifest"])["required_capabilities"]) <= set(json.loads(worker["capabilities"])):
@@ -378,6 +416,16 @@ class PeopleJobStore:
                 "lease_token": token,
                 "expires_at": now + LEASE_SECONDS,
             }
+
+    def expire_leases(self, db):
+        now = time.time()
+        expired = db.execute("SELECT id,worker FROM people_jobs WHERE status='leased' AND expires<=?", (now,)).fetchall()
+        for row in expired:
+            self.event(db, row["id"], "lease_expired", row["worker"])
+        db.execute(
+            "UPDATE people_jobs SET status=CASE WHEN attempts>=? THEN 'dead' ELSE 'queued' END,token=NULL,expires=NULL,error='lease_expired' WHERE status='leased' AND expires<=?",
+            (MAX_ATTEMPTS, now),
+        )
 
     def leased(self, db, job, credential, token, *, completed=False):
         worker = self.worker(db, credential)
@@ -603,7 +651,12 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
     @blueprint.errorhandler(sqlite3.Error)
     @blueprint.errorhandler(OSError)
     def storage_error(error):
-        return jsonify(error="Processing storage is unavailable. No operation was authorized."), 503
+        return (
+            jsonify(
+                error="Processing storage is unavailable; this request was not acknowledged. Earlier batch items may have committed. Retry the same batch key or inspect its recorded results."
+            ),
+            503,
+        )
 
     def human(*, mutate=False):
         if mutate:
@@ -633,6 +686,8 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
     @blueprint.before_request
     def bound_request():
         maximum = (3 if request.endpoint == "people_jobs.submit_job" else 2) * MAX_IMAGE_BYTES + 100000
+        if request.is_json:
+            maximum = 65536
         if request.endpoint == "people_jobs.register_candidate":
             maximum = 4096
         if request.content_length is not None and request.content_length > maximum:
@@ -649,8 +704,8 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
     def submit_job(person_id):
         member = human(mutate=True)
         owner = store.people.ownership([person_id]).get(person_id, {}).get("owner")
-        if not owner or owner["id"] != member["id"]:
-            raise JobError("Only the current human owner can prepare artwork.", 403)
+        if not owner or (owner["id"] != member["id"] and not member["maintainer"]):
+            raise JobError("A current claim and its owner or a Maintainer are required.", 403)
         if (
             not {"source"} <= set(request.files) <= {"source", "alternate1", "alternate2"}
             or set(request.form) - {"processing_mode"}
@@ -711,9 +766,9 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
             member = people_job_member(authorization["grant_reference"])
         except PeopleAuthorizationError as error:
             return held(error.code)
-        if member["id"] != authorization["actor"] or member["id"] != authorization["owner"]:
+        if member["id"] != authorization["actor"] or (member["id"] != authorization["owner"] and not member["maintainer"]):
             return held("dispatch_authority_denied")
-        result = store.lease(auth, authorization["owner"], authorized_job=authorization["id"])
+        result = store.lease(auth, authorization["owner"], authorized_job=authorization["id"], authorization=(authorization["actor"], authorization["grant_reference"]))
         return jsonify(lease=result, retry_after=15)
 
     @blueprint.post("/api/people-worker/jobs/<job>/heartbeat")
@@ -808,4 +863,7 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
     def queue_status(paused):
         store.control(paused=paused)
 
+    from .people_processing import register_processing_routes
+
+    register_processing_routes(blueprint, store, verify_person, inventory, human, upload)
     return blueprint

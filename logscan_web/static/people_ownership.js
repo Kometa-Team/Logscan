@@ -14,6 +14,7 @@
   function render() {
     if (stopped) return;
     updatePeopleAuthorization(authorization);
+    window.PeopleProcessing?.authorization(authorization);
     if (!page) {
       if (authorization.state === "verified") loadPeoplePage();
       return;

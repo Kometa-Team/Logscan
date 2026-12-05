@@ -11,12 +11,14 @@
   <script src="{{ url_for('static', filename='people_images.js', v='20261205-canonical-pair') }}" defer></script><script src="{{ url_for('static', filename='confirm_dialog.js') }}" defer></script><script src="{{ url_for('static', filename='people.js', v='20261205-people-ownership') }}" defer></script>
   <script src="{{ url_for('static', filename='people_ownership.js', v='20261205-1') }}" defer></script>
   <script src="{{ url_for('static', filename='people_search.js', v='20261205-membership-status') }}" defer></script>
+  <script src="{{ url_for('static', filename='people_processing.js', v='20261205-1') }}" defer></script>
 </head>
 <body>
   {% set active_page = 'people' %}{% include '_site_header.html' %}
   <main class="shell people-shell">
     <p class="ownership-help">Requests may be anonymous. Sign in with Discord to claim unclaimed work; submitting while signed in claims it only if nobody owns it yet. Ownership does not approve artwork.</p>
     <p id="people-authorization" class="ownership-help" role="status" aria-live="polite"><span id="people-authorization-message">Verifying Discord membership for People ownership…</span> <a id="people-reauthorize" href="{{ url_for('support.authorize', next='/people') }}" hidden>Verify Discord membership</a> <button id="people-verify-retry" class="secondary-button" type="button" hidden>Retry verification</button></p>
+    {% include '_people_processing.html' %}
     <section class="hero"><p class="eyebrow">People Posters</p><h1><a class="page-heading-link" href="{{ request.full_path if request.query_string else request.path }}" title="Refresh this page">People</a></h1><p class="hero-copy">One queue for poster requests, people discovered in logs, and people currently trending across IMDb and TMDb. IMDb StarMeter people appear first, topped up to 250 from TMDb Popular People, with current TMDb profile images and matching Kometa People Images.</p>
       <dl class="usage-stats" aria-label="Service activity since tracking began">
         <div><dt>Logs processed</dt><dd>{{ "{:,}".format(usage_stats.logs_submitted) }}</dd></div>
