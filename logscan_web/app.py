@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from flask import Flask, abort, jsonify, render_template, request, send_file, session, url_for
+from flask import Flask, abort, g, jsonify, render_template, request, send_file, session, url_for
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from .models import Finding
@@ -64,7 +64,16 @@ from .storage import (
     TMDbFindCacheStore,
     UsageStatsStore,
 )
-from .support import ACCOUNT_SESSION_SECONDS, create_support_blueprint, discord_session_user, support_role_refresh_required, support_session_authorized, support_session_role_hint
+from .support import (
+    ACCOUNT_SESSION_SECONDS,
+    PeopleAuthorizationError,
+    create_support_blueprint,
+    discord_session_user,
+    people_session_member,
+    support_role_refresh_required,
+    support_session_authorized,
+    support_session_role_hint,
+)
 
 LOG_INDEX_STRIDE = 1000
 LOG_VIEW_MAX_LINES = 2000
@@ -2222,7 +2231,7 @@ def create_app() -> Flask:
         person["metadata_tags"] = ["TMDb Ready"] if person["can_add"] else []
         reason = None
         if person["people_image_status"] == "complete":
-            reason = "All styles are available."
+            reason = "Both canonical source images are available."
         elif not person.get("tmdb_image"):
             if person["tmdb_image_status"] == "missing":
                 person["metadata_tags"] = ["Missing TMDb"]
@@ -2233,7 +2242,53 @@ def create_app() -> Flask:
         elif not missing_styles:
             reason = "Repository verification is unavailable. Please try again later."
         person["request_unavailable_reason"] = reason
+        annotate_ownership([person])
         return person
+
+    @app.errorhandler(PeopleAuthorizationError)
+    def people_authorization_error(error):
+        return jsonify(error=str(error)), error.status
+
+    def optional_people_member():
+        if hasattr(g, "people_optional_member"):
+            return g.people_optional_member
+        try:
+            g.people_optional_member = people_session_member()
+        except PeopleAuthorizationError:
+            g.people_optional_member = None
+        return g.people_optional_member
+
+    def annotate_ownership(people):
+        member = optional_people_member()
+        ownership = people_store.ownership(person.get("tmdb_id") for person in people)
+        stored_ids = {person.get("tmdb_id") for person in people_store.list()} if member else set()
+        for person in people:
+            state = ownership.get(person.get("tmdb_id"), {"owner": None, "ownership_history": [], "submission_events": []})
+            person.update(state)
+            person["can_claim"] = bool(member and person.get("tmdb_id") in stored_ids and state["owner"] is None)
+            person["is_owner"] = bool(member and state["owner"] and state["owner"]["id"] == member["id"])
+
+    def require_people_csrf():
+        token = session.get("people_csrf", "")
+        if not token or not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), token.encode()):
+            abort(403)
+
+    @app.post("/api/people/<person_key>/claim")
+    def claim_people_work(person_key):
+        require_people_csrf()
+        member = people_session_member()
+        if not re.fullmatch(r"tmdb-[1-9][0-9]{0,9}", person_key) or request.get_json(silent=True) != {}:
+            return jsonify(error="Provide the canonical People item without identity or owner overrides."), 400
+        try:
+            owner = people_store.claim(person_key, member)
+        except KeyError:
+            return jsonify(error="Request this person before claiming work."), 404
+        except ValueError as error:
+            return jsonify(error=str(error)), 409
+        except (OSError, sqlite3.Error):
+            return jsonify(error="Unable to save the claim. Please try again later."), 503
+        people_loader.invalidate()
+        return jsonify(owner=owner, can_claim=False, is_owner=True)
 
     @app.get("/api/people/search")
     @people_service_errors
@@ -2277,9 +2332,7 @@ def create_app() -> Flask:
     @app.post("/api/people/request")
     @people_service_errors
     def request_people_poster():
-        token = session.get("people_csrf", "")
-        if not token or not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), token.encode()):
-            return jsonify(error="Refresh the People page before adding a person."), 403
+        require_people_csrf()
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict) or not {"tmdb_id"} <= set(payload) <= {"tmdb_id", "source_key"} or not valid_person_id(payload.get("tmdb_id")):
             return jsonify(error="Provide a valid TMDb person ID."), 400
@@ -2289,18 +2342,16 @@ def create_app() -> Flask:
         limited = public_people_limit("request")
         if limited:
             return limited
-        existing = next((item for item in people_store.list() if item.get("tmdb_id") == payload["tmdb_id"]), {})
-        if existing.get("manual_requests") and not source_key:
-            return jsonify(tmdb_id=payload["tmdb_id"], already_added=True, message="Already requested")
+        # Do not downgrade an expired/revoked signed-in request to anonymous.
+        user = people_session_member() if session.get("discord_user") or session.get("support_user") else None
         details, status = verified_person(payload["tmdb_id"])
         if details is None:
             return jsonify(error="Unable to verify this person with TMDb. Please try again later."), status
         person = poster_search_payload(details)
         if not person["can_add"]:
             return jsonify(error=person["request_unavailable_reason"]), 409
-        user = discord_session_user()
         timestamp = datetime.now(UTC).isoformat()
-        manual_request = {"id": user["id"] if user else None, "name": user["username"] if user else None, "requested_at": timestamp}
+        manual_request = {"id": user["id"] if user else None, "name": user["name"] if user else None, "requested_at": timestamp}
         try:
             record, created = people_store.upsert_with_status(
                 {
@@ -2311,7 +2362,7 @@ def create_app() -> Flask:
                     "tmdb_image_found": True if details.get("profile_path") else None,
                     "manual_requests": [manual_request],
                     "provenance_tags": ["Manually Added"],
-                    "requested_by": [{"id": user["id"], "name": user["username"]}] if user else [],
+                    "requested_by": [{"id": user["id"], "name": user["name"]}] if user else [],
                     "style_availability": person["style_availability"],
                     "people_image_status": person["people_image_status"],
                     **(
@@ -2323,19 +2374,20 @@ def create_app() -> Flask:
                         else {}
                     ),
                 },
-                manual_request_once=True,
                 unresolved_key=source_key,
+                record_submission=True,
+                submission_actor=user,
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             if source_key and isinstance(exc, ValueError):
                 return jsonify(error="The source person changed or could not be resolved. Refresh People and try again."), 409
             app.logger.warning("Unable to persist manual People request.")
             return jsonify(error="Unable to save this request. Please try again later."), 503
-        already_added = not any(entry.get("id") == manual_request["id"] and entry["requested_at"] == timestamp for entry in record["manual_requests"])
         if created:
             analytics.record_people_submitted(1)
         people_loader.invalidate()
-        return jsonify(tmdb_id=details["id"], already_added=already_added, message="Already requested" if already_added else "Poster requested"), 200 if already_added else 201
+        ownership = people_store.ownership([details["id"]])[details["id"]]
+        return jsonify(tmdb_id=details["id"], already_added=not created, message="Request recorded", **ownership), 201 if created else 200
 
     @app.get("/api/people")
     def people():
@@ -2365,14 +2417,17 @@ def create_app() -> Flask:
         if page is None or not 1 <= page <= total_pages:
             return jsonify(error=f"Page must be between 1 and {total_pages}."), 400
         first_index = (page - 1) * per_page
+        selected_people = [dict(person) for person in candidates[first_index : first_index + per_page]]
+        annotate_ownership(selected_people)
+        member = optional_people_member()
         return jsonify(
-            people=candidates[first_index : first_index + per_page],
+            people=selected_people,
             page=page,
             total=len(candidates),
             total_pages=total_pages,
             per_page=per_page,
             sources=sorted(sources),
-            actions_enabled=False if background and loading["refreshing"] else support_session_authorized(),
+            actions_enabled=bool(member and member["maintainer"] and not (background and loading["refreshing"])),
             loading=loading,
             tag=tag_query,
             selected_tags=selected_tags,
@@ -2419,7 +2474,8 @@ def create_app() -> Flask:
         return person_id, record
 
     def require_people_actions() -> None:
-        if not support_session_authorized():
+        require_people_csrf()
+        if not people_session_member()["maintainer"]:
             abort(404)
 
     @app.post("/api/people/<person_key>/check")

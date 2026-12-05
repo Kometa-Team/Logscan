@@ -37,6 +37,50 @@ def discord_session_user() -> dict | None:
     return session.get("discord_user") or session.get("support_user")
 
 
+class PeopleAuthorizationError(Exception):
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
+def people_session_member() -> dict:
+    """Fresh guild authority for People mutations; never use cached support hints.
+
+    OAuth establishes the signed identity. The existing bot independently checks
+    current membership/roles on each request. No token means no ownership grant.
+    Existing support-console session compatibility is intentionally separate.
+    """
+    if hasattr(g, "people_member"):
+        return g.people_member
+    user = discord_session_user()
+    if not isinstance(user, dict) or not isinstance(user.get("id"), str) or not re.fullmatch(r"[0-9]{1,20}", user["id"]):
+        raise PeopleAuthorizationError("Sign in with Discord before claiming People work.", 401)
+    guild = current_app.config.get("DISCORD_GUILD_ID")
+    token = current_app.config.get("DISCORD_BOT_TOKEN")
+    if not guild or not token:
+        raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
+    try:
+        member = _discord_request(f"/guilds/{guild}/members/{user['id']}", headers={"Authorization": f"Bot {token}"})
+        if not isinstance(member, dict) or not isinstance(member.get("user"), dict) or member["user"].get("id") != user["id"]:
+            raise ValueError("Mismatched guild member identity")
+        roles = member.get("roles")
+        if not isinstance(roles, list) or any(not isinstance(role, str) for role in roles) or type(member.get("pending", False)) is not bool:
+            raise ValueError("Invalid guild member response")
+        if member.get("pending"):
+            raise PeopleAuthorizationError("Complete Discord community membership before claiming work.", 403)
+    except HTTPError as error:
+        if error.code == 404:
+            raise PeopleAuthorizationError("Current Kometa Discord membership is required.", 403) from None
+        raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503) from None
+    except (OSError, ValueError, KeyError, TypeError):
+        raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503) from None
+    name = member["user"].get("global_name") or member["user"].get("username") or user.get("username") or "Discord member"
+    if not isinstance(name, str) or len(name) > 200:
+        raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
+    g.people_member = {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(roles))}
+    return g.people_member
+
+
 def support_session_role_hint() -> bool:
     """Return the last verified role for navigation only, never authorization."""
     return bool(discord_session_user() and (session.get("support_access") or session.get("support_user")))

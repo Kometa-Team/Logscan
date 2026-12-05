@@ -723,6 +723,75 @@ class PeopleStore:
         self.path = Path(root) / "people.json"
         self.transactions = ScanStore(root)
 
+    @staticmethod
+    def _ownership_schema(connection):
+        # Execute separately: executescript() would commit the caller's lock.
+        for statement in (
+            "CREATE TABLE IF NOT EXISTS people_claims (tmdb_id INTEGER PRIMARY KEY, discord_id TEXT NOT NULL, name TEXT NOT NULL, claimed_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_ownership_history (sequence INTEGER PRIMARY KEY, tmdb_id INTEGER NOT NULL, discord_id TEXT NOT NULL, name TEXT NOT NULL, occurred_at TEXT NOT NULL, source TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_submission_events (sequence INTEGER PRIMARY KEY, tmdb_id INTEGER NOT NULL, request_json TEXT NOT NULL)",
+        ):
+            connection.execute(statement)
+        for table in ("people_ownership_history", "people_submission_events"):
+            for operation in ("UPDATE", "DELETE"):
+                connection.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()} BEFORE {operation} ON {table} " "BEGIN SELECT RAISE(ABORT, 'People history is immutable'); END"
+                )
+
+    @staticmethod
+    def _claim(connection, tmdb_id, actor, source):
+        if (
+            not isinstance(actor, dict)
+            or not isinstance(actor.get("id"), str)
+            or not actor["id"].isascii()
+            or not actor["id"].isdigit()
+            or len(actor["id"]) > 20
+            or not isinstance(actor.get("name"), str)
+            or not 0 < len(actor["name"]) <= 200
+        ):
+            raise ValueError("A verified Discord identity is required")
+        now = datetime.now(UTC).isoformat()
+        inserted = connection.execute("INSERT OR IGNORE INTO people_claims VALUES (?, ?, ?, ?)", (tmdb_id, actor["id"], actor["name"], now)).rowcount
+        if inserted:
+            connection.execute("INSERT INTO people_ownership_history VALUES (NULL, ?, ?, ?, ?, ?)", (tmdb_id, actor["id"], actor["name"], now, source))
+        return connection.execute("SELECT discord_id, name, claimed_at FROM people_claims WHERE tmdb_id = ?", (tmdb_id,)).fetchone()
+
+    def ownership(self, person_ids) -> dict:
+        """Fresh authority, separate from cached discovery/inventory payloads."""
+        ids = list(dict.fromkeys(value for value in person_ids if type(value) is int and 0 < value <= 2_147_483_647))
+        if not ids:
+            return {}
+        result = {value: {"owner": None, "ownership_history": [], "submission_events": []} for value in ids}
+        with self.transactions._transaction() as connection:
+            self._ownership_schema(connection)
+            for offset in range(0, len(ids), 500):
+                selected = ids[offset : offset + 500]
+                marks = ",".join("?" for _ in selected)
+                for person_id, user_id, name, claimed_at in connection.execute(f"SELECT * FROM people_claims WHERE tmdb_id IN ({marks})", selected):
+                    result[person_id]["owner"] = {"id": user_id, "name": name, "claimed_at": claimed_at}
+                for sequence, person_id, user_id, name, occurred_at, source in connection.execute(
+                    f"SELECT * FROM people_ownership_history WHERE tmdb_id IN ({marks}) ORDER BY sequence", selected
+                ):
+                    result[person_id]["ownership_history"].append({"sequence": sequence, "id": user_id, "name": name, "occurred_at": occurred_at, "source": source})
+                for sequence, person_id, encoded in connection.execute(f"SELECT * FROM people_submission_events WHERE tmdb_id IN ({marks}) ORDER BY sequence", selected):
+                    result[person_id]["submission_events"].append({"sequence": sequence, **json.loads(encoded)})
+        return result
+
+    def claim(self, person_key: str, actor: dict) -> dict:
+        """Only unclaimed -> claimed; no release/reassignment operation exists."""
+        with self.transactions._transaction() as connection:
+            self._ownership_schema(connection)
+            person = next((item for item in self._read() if item["key"] == person_key or person_key == f"tmdb-{item.get('tmdb_id')}"), None)
+            if person is None:
+                raise KeyError(person_key)
+            person_id = person.get("tmdb_id")
+            if type(person_id) is not int or not 0 < person_id <= 2_147_483_647:
+                raise ValueError("Select a verified TMDb identity before claiming work")
+            owner = self._claim(connection, person_id, actor, "claim")
+            if owner[0] != actor["id"]:
+                raise ValueError("This work is already claimed. Refresh People to see its owner.")
+            return {"id": owner[0], "name": owner[1], "claimed_at": owner[2]}
+
     def allow_lookup(self, actor: str, action: str, limit: int, window: int) -> bool:
         """Bound public TMDb traffic across workers without storing visitor addresses."""
         now = datetime.now(UTC).timestamp()
@@ -765,19 +834,27 @@ class PeopleStore:
     def upsert(self, person: dict) -> dict:
         return self.upsert_with_status(person)[0]
 
-    def upsert_with_status(self, person: dict, *, manual_request_once: bool = False, unresolved_key: str | None = None) -> tuple[dict, bool]:
+    def upsert_with_status(
+        self, person: dict, *, manual_request_once: bool = False, unresolved_key: str | None = None, record_submission: bool = False, submission_actor: dict | None = None
+    ) -> tuple[dict, bool]:
         from .people_images import person_name_key
 
-        with self.transactions._transaction():
+        person = {key: value for key, value in person.items() if key not in {"owner", "ownership_history", "submission_events", "can_claim", "is_owner"}}
+        submission = dict(person["manual_requests"][0]) if record_submission else None
+        with self.transactions._transaction() as connection:
             people = self._read()
             existing = next((item for item in people if item["key"] == person["key"] or (person.get("tmdb_id") and item.get("tmdb_id") == person["tmdb_id"])), None)
+            if existing and existing.get("tmdb_id") and person.get("tmdb_id") and existing["tmdb_id"] != person["tmdb_id"]:
+                raise ValueError("The canonical TMDb identity cannot be reassigned")
             resolving = False
             if unresolved_key:
                 source = next((item for item in people if item["key"] == unresolved_key), None)
                 if source is None:
-                    if existing and unresolved_key in existing.get("resolved_from_keys", []):
+                    if existing and unresolved_key in existing.get("resolved_from_keys", []) and not record_submission:
                         return existing.copy(), False
-                    raise ValueError("The unresolved person has changed. Refresh People before selecting a match.")
+                    if not (existing and unresolved_key in existing.get("resolved_from_keys", [])):
+                        raise ValueError("The unresolved person has changed. Refresh People before selecting a match.")
+                    source = existing
                 if source.get("tmdb_id") and source["tmdb_id"] != person.get("tmdb_id"):
                     raise ValueError("This person already has a different TMDb identity. Refresh People before selecting a match.")
                 if source is not existing:
@@ -820,7 +897,6 @@ class PeopleStore:
                         if field == "manual_requests":
                             previous = next((item for item in merged[field] if item.get("id") == value.get("id")), None)
                             if previous is not None:
-                                previous["name"] = value.get("name")
                                 continue
                         if field == "log_provenance" and value.get("log_url"):
                             path = urlsplit(value["log_url"]).path
@@ -848,9 +924,7 @@ class PeopleStore:
                         ),
                         None,
                     )
-                    if match:
-                        match.update({key: value for key, value in requester.items() if value})
-                    else:
+                    if not match:
                         requesters.append(requester)
                 if requesters:
                     existing["requested_by"] = requesters
@@ -868,6 +942,13 @@ class PeopleStore:
                 people.append(result)
                 created = True
             self._write(people)
+            if record_submission:
+                self._ownership_schema(connection)
+                person_id = result["tmdb_id"]
+                submission["source_key"] = unresolved_key
+                connection.execute("INSERT INTO people_submission_events VALUES (NULL, ?, ?)", (person_id, json.dumps(submission, ensure_ascii=False)))
+                if submission_actor is not None:
+                    self._claim(connection, person_id, submission_actor, "submission")
             return result.copy(), created
 
     def delete(self, key: str) -> bool:

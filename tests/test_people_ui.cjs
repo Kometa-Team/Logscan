@@ -13,21 +13,21 @@ vm.runInContext(source.slice(source.indexOf("function sourceBadges("), source.in
 
 test("shows all style states in one compact person detail", () => {
   const detail = context.styleAvailability({ people_image_status: "incomplete", style_availability: {
-    primary: { label: "Primary", status: "present" },
+    primary: { label: "Primary", status: "missing", required: true },
     bw: { label: "BW", status: "missing" },
     signature: { label: "Signature", status: "missing" },
-    transparent: { label: "Transparent", status: "unknown" },
+    transparent: { label: "Transparent", status: "unknown", required: true },
     excluded: { label: "Excluded", status: "not_applicable" },
   } });
   assert.equal(detail.tag, "details");
-  assert.equal(detail.children[0].textContent, "Style availability: 2 missing");
+  assert.equal(detail.children[0].textContent, "Source availability: 1 missing");
   assert.equal(detail.children[1].children.length, 5);
   assert.equal(detail.children[1].children[3].textContent, "Transparent: unknown");
   assert.equal(detail.children[1].children[4].textContent, "Excluded: not applicable");
 });
 
 test("distinguishes verified completeness from pending verification", () => {
-  for (const [status, label] of [["complete", "All styles available"], ["pending_verification", "Style verification pending"]]) {
+  for (const [status, label] of [["complete", "Both source images available"], ["pending_verification", "Source verification pending"]]) {
     const detail = context.styleAvailability({ people_image_status: status, style_availability: { primary: { label: "Primary", status: status === "complete" ? "present" : "unknown" } } });
     assert.equal(detail.children[0].textContent, label);
   }
@@ -95,6 +95,28 @@ function searchHarness(responses) {
 function descendants(element, predicate) {
   return [element, ...(element.children || []).flatMap((child) => typeof child === "object" ? descendants(child, predicate) : [])].filter(predicate);
 }
+
+test("claim controls send only CSRF and the canonical item, and failures preserve ownership", async () => {
+  const harness = searchHarness([{ owner: { id: "111", name: "Owner" } }, { error: "Already claimed" }]);
+  const alerts = [];
+  harness.sandbox.alert = (message) => alerts.push(message);
+  const controls = harness.sandbox.ownershipControls({ tmdb_id: 777, can_claim: true });
+  const button = controls.children[1];
+  await button.events.click();
+  assert.equal(controls.children[0].textContent, "You own this work");
+  assert.equal(button.hidden, true);
+  assert.equal(harness.calls[0][0], "/api/people/tmdb-777/claim");
+  assert.equal(harness.calls[0][1].body, "{}");
+  assert.equal(harness.calls[0][1].headers["X-CSRF-Token"], "server-token");
+  const racing = harness.sandbox.ownershipControls({ tmdb_id: 777, can_claim: true });
+  await racing.children[1].events.click();
+  assert.equal(racing.children[0].textContent, "Unclaimed");
+  assert.equal(racing.children[1].disabled, false);
+  assert.deepEqual(alerts, ["Already claimed"]);
+  const owned = harness.sandbox.ownershipControls({ owner: { id: "222", name: "<script>Other</script>" } });
+  assert.equal(owned.children.length, 1);
+  assert.equal(owned.children[0].textContent, "Claimed by <script>Other</script>");
+});
 
 function searchPerson(status = "incomplete", alreadyAdded = false) {
   return {
@@ -244,7 +266,7 @@ test("search reuses the People card with only the TMDb image expanded and seven 
   assert.equal(descendants(card, (node) => node.tag === "h2")[0].children[0].textContent, person.name);
   const button = descendants(card, (node) => node.textContent === "Request poster")[0];
   await button.events.click();
-  assert.equal(button.textContent, "Already requested"); assert.equal(button.disabled, true);
+  assert.equal(button.textContent, "Request recorded"); assert.equal(button.disabled, true);
   const [url, options] = harness.calls[1];
   assert.equal(url, "/api/people/request");
   assert.deepEqual(JSON.parse(options.body), { tmdb_id: 777 });
@@ -289,7 +311,7 @@ test("selected search and main-list cards share identical metadata, image layout
   assert.equal(serialize(searchCard), serialize(listCard));
   for (const card of [searchCard, listCard]) {
     assert.equal(card.children.find((child) => child.className === "image-row").children.length, 1);
-    assert.equal(descendants(card, (node) => node.textContent === "Show all seven Kometa poster styles").length, 1);
+    assert.equal(descendants(card, (node) => node.textContent === "Show source images and historical styles").length, 1);
     assert.equal(descendants(card, (node) => node.textContent === "A known film").length, 1);
     assert.equal(descendants(card, (node) => node.className === "people-image-search").length, 1);
     assert(descendants(card, (node) => node.tag === "details").every((node) => !node.open));
@@ -324,10 +346,10 @@ test("README omissions show not listed while unavailable checks remain distinct"
   assert.equal(descendants(grid, (node) => node.textContent === "Missing").length, 2);
 });
 
-test("duplicate requests stay disabled and failed requests can be retried with a visible error", async () => {
+test("duplicate requests retain each submission and failed requests can be retried with a visible error", async () => {
   const duplicate = searchHarness([{ people: [searchPerson("incomplete", true)] }]);
   await duplicate.search("777");
-  assert.equal(descendants(duplicate.ids["poster-search-result"], (node) => node.textContent === "Already requested")[0].disabled, true);
+  assert.equal(descendants(duplicate.ids["poster-search-result"], (node) => node.textContent === "Add my request")[0].disabled, false);
   const failing = searchHarness([{ people: [searchPerson()] }, { error: "TMDb unavailable" }]);
   await failing.search("777");
   const button = descendants(failing.ids["poster-search-result"], (node) => node.textContent === "Request poster")[0];
