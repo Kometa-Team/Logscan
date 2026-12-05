@@ -1,6 +1,6 @@
 # People processing protocol
 
-<!-- cspell:words RGBA preimage preimages -->
+<!-- cspell:words RGBA preimage preimages Unraid -->
 
 This is the Logscan control plane. It never loads AI models, executes worker
 commands or publishes images. Human ownership comes from Discord; a machine lease
