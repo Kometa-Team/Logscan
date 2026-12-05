@@ -5,15 +5,19 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from functools import wraps
+from http.client import HTTPException
+from threading import BoundedSemaphore, Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from flask import Blueprint, abort, current_app, g, redirect, render_template, request, session, url_for
+from flask import Blueprint, Response, abort, current_app, g, redirect, render_template, request, session, url_for
 
 from .discord_oauth import ACCOUNT_SESSION_SECONDS, DiscordOAuthStore, token_payload
+from .discord_avatar import GENERIC_AVATAR, fetch_avatar
 from .oauth_crypto import CredentialStorageError
 
 DISCORD_API_URL = "https://discord.com/api/v10"
@@ -46,7 +50,7 @@ def discord_session_user() -> dict | None:
         try:
             grant = _oauth_store().get(session["discord_oauth"], current_app.config)
             return grant["user"] if grant else None
-        except (sqlite3.Error, OSError, ValueError, KeyError):
+        except (CredentialStorageError, sqlite3.Error, OSError, ValueError, KeyError):
             return None
     if time.time() - session.get("support_authorized_at", 0) > ACCOUNT_SESSION_SECONDS:
         return None
@@ -59,14 +63,14 @@ def _oauth_store():
 
 def discord_public_user():
     user = discord_session_user()
-    # Discord CDN avatar URLs contain immutable IDs. Do not expose them either.
-    return {"username": user.get("username", "Discord member"), "avatar": ""} if user else None
+    return {"username": user.get("username", "Discord member"), "avatar": url_for("support.avatar")} if user else None
 
 
 class PeopleAuthorizationError(Exception):
-    def __init__(self, message: str, status: int):
+    def __init__(self, message: str, status: int, code: str | None = None):
         super().__init__(message)
         self.status = status
+        self.code = code or {401: "reauthorization_required", 403: "membership_denied"}.get(status, "service_unavailable")
 
 
 def people_session_member() -> dict:
@@ -80,10 +84,21 @@ def people_session_member() -> dict:
         return g.people_member
     except PeopleAuthorizationError as error:
         g.people_authorization_error = error
+        if session.get("discord_oauth") or session.get("discord_reauthorize"):
+            current_app.logger.info("People authorization denied: %s", error.code)
         raise
-    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+    except CredentialStorageError:
+        error = PeopleAuthorizationError(
+            "Discord credential storage is unavailable. An administrator must check the encryption key configuration.", 503, "credential_storage_unavailable"
+        )
+        g.people_authorization_error = error
+        current_app.logger.error("People authorization denied: credential_storage_unavailable")
+        raise error from None
+    except (sqlite3.Error, OSError, HTTPException, ValueError, KeyError, TypeError):
         error = PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
         g.people_authorization_error = error
+        if session.get("discord_oauth"):
+            current_app.logger.info("People authorization denied: service_unavailable")
         raise error from None
 
 
@@ -120,10 +135,14 @@ def _people_oauth_member():
     grant = _oauth_store().get(sid, current_app.config) if sid else None
     user = grant["user"] if grant else discord_session_user() if not sid else None
     if not isinstance(user, dict) or not isinstance(user.get("id"), str) or not re.fullmatch(r"[0-9]{1,20}", user["id"]):
-        raise PeopleAuthorizationError("Sign in with Discord before claiming People work.", 401)
+        if sid or session.get("discord_reauthorize"):
+            _reauthorize()
+        raise PeopleAuthorizationError("Sign in with Discord before claiming People work.", 401, "anonymous")
     guild = current_app.config.get("DISCORD_GUILD_ID")
     if not guild or not current_app.config.get("DISCORD_CLIENT_SECRET"):
-        raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
+        raise PeopleAuthorizationError(
+            "Discord membership verification is not configured. An administrator must check the Discord configuration.", 503, "configuration_unavailable"
+        )
     if not grant or not grant.get("refresh_token"):
         _reauthorize()
     if grant["refreshing"]:
@@ -154,6 +173,18 @@ def _people_oauth_member():
     if not isinstance(name, str) or len(name) > 200:
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
     return {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(member["roles"]))}
+
+
+def people_authorization_status():
+    """Safe diagnostics, never an authorization input or a cached role claim."""
+    try:
+        member = people_session_member()
+        return {"state": "verified", "contributor": True, "maintainer": member["maintainer"]}
+    except PeopleAuthorizationError as error:
+        result = {"state": error.code, "message": str(error)}
+        if error.code == "reauthorization_required":
+            result["reauthorize_url"] = url_for("support.authorize", next="/people")
+        return result
 
 
 def _validate_member(member, user):
@@ -198,6 +229,60 @@ SUPPORT_CONFIG_KEYS = (
 
 def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
     blueprint = Blueprint("support", __name__, url_prefix="/support")
+    avatar_cache = OrderedDict()
+    avatar_lock = Lock()
+    avatar_slots = BoundedSemaphore(4)
+
+    @blueprint.get("/avatar")
+    def avatar():
+        # No user IDs, URLs or selectors are accepted, even for signed-in users.
+        image, status = GENERIC_AVATAR, 200
+        sid = session.get("discord_oauth")
+        try:
+            if request.args or request.headers.get("Sec-Fetch-Site") == "cross-site":
+                status = 400
+            else:
+                grant = _oauth_store().get(sid, current_app.config) if sid else None
+                if not grant:
+                    status = 401
+                elif grant.get("access_token") and grant.get("refresh_token") and not grant["refreshing"] and avatar_slots.acquire(blocking=False):
+                    try:
+                        if grant["expires_at"] <= time.time() + 30:
+                            grant = _refresh_oauth(sid, grant)
+                        # Cache only pixels, per opaque account session, for one
+                        # minute. Always check the live grant before using them.
+                        key = _oauth_store().reference(sid)
+                        with avatar_lock:
+                            cached = avatar_cache.get(key)
+                        if cached and cached[0] > time.monotonic():
+                            image = cached[1]
+                        else:
+                            try:
+                                user = _discord_get("/users/@me", grant["access_token"])
+                            except HTTPError as error:
+                                if error.code != 401:
+                                    raise
+                                grant = _refresh_oauth(sid, grant)
+                                user = _discord_get("/users/@me", grant["access_token"])
+                            if not isinstance(user, dict) or user.get("id") != grant["user"]["id"]:
+                                raise ValueError("Mismatched avatar identity")
+                            image = fetch_avatar(user)
+                            with avatar_lock:
+                                avatar_cache[key] = (time.monotonic() + 60, image)
+                                avatar_cache.move_to_end(key)
+                                while len(avatar_cache) > 128:
+                                    avatar_cache.popitem(last=False)
+                        current = _oauth_store().get(sid, current_app.config)
+                        if not current or current.get("access_token") != grant["access_token"] or current["refreshing"]:
+                            image = GENERIC_AVATAR
+                    finally:
+                        avatar_slots.release()
+        except (CredentialStorageError, PeopleAuthorizationError, OSError, HTTPException, sqlite3.Error, ValueError, KeyError, TypeError):
+            # Upstream URLs contain IDs. Never log exceptions or response bodies.
+            image = GENERIC_AVATAR
+        response = Response(image, status=status, mimetype="image/png")
+        response.headers.update({"Cache-Control": "private, no-store", "Vary": "Cookie", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'"})
+        return response
 
     @blueprint.app_errorhandler(CredentialStorageError)
     def credential_storage_unavailable(error):

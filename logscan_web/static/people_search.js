@@ -1,5 +1,5 @@
 /* TMDb identity selection and manual requests share the existing People dataset. */
-/* global addPerson */
+/* global addPerson, updatePeopleAuthorization */
 (() => {
   const form = document.querySelector("#poster-search");
   const input = document.querySelector("#poster-search-input");
@@ -28,6 +28,7 @@
 
   async function readResponse(response) {
     const data = await response.json();
+    updatePeopleAuthorization(data.authorization);
     if (!response.ok) throw new Error(data.error || "Unable to complete the request. Please try again.");
     return data;
   }

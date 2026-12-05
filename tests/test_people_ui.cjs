@@ -68,7 +68,7 @@ function searchHarness(responses) {
     blur() { this.blurred = true; }
     scrollIntoView(options) { this.scrollOptions = options; this.scrollCount = (this.scrollCount || 0) + 1; }
   }
-  const ids = Object.fromEntries(["poster-search", "poster-search-input", "poster-search-status", "poster-search-choices", "poster-search-result", "poster-search-notice", "poster-search-notice-message", "poster-search-notice-view", "poster-search-notice-dismiss"].map((id) => [id, new Element("div")]));
+  const ids = Object.fromEntries(["poster-search", "poster-search-input", "poster-search-status", "poster-search-choices", "poster-search-result", "poster-search-notice", "poster-search-notice-message", "poster-search-notice-view", "poster-search-notice-dismiss", "people-authorization", "people-authorization-message", "people-reauthorize"].map((id) => [id, new Element("div")]));
   ids["poster-search"].dataset.csrf = "server-token";
   const calls = [];
   const sandbox = vm.createContext({
@@ -95,6 +95,43 @@ function searchHarness(responses) {
 function descendants(element, predicate) {
   return [element, ...(element.children || []).flatMap((child) => typeof child === "object" ? descendants(child, predicate) : [])].filter(predicate);
 }
+
+test("membership diagnostics offer reauthorization without enabling claims or accepting a remote link", () => {
+  const ids = Object.fromEntries(["people-authorization", "people-authorization-message", "people-reauthorize"].map((id) => [id, { hidden: false, textContent: "", href: "/support/authorize?next=/people" }]));
+  const sandbox = vm.createContext({ document: { querySelector: (selector) => ids[selector.slice(1)] } });
+  vm.runInContext(source.slice(source.indexOf("function updatePeopleAuthorization("), source.indexOf("async function runAction(")), sandbox);
+  for (const state of ["anonymous", "verified", "reauthorization_required", "membership_denied", "service_unavailable", "credential_storage_unavailable"]) {
+    sandbox.updatePeopleAuthorization({ state, message: "<private-looking text>", reauthorize_url: "https://evil.invalid" });
+    assert.equal(ids["people-authorization"].hidden, ["anonymous", "verified"].includes(state));
+    assert.equal(ids["people-reauthorize"].hidden, state !== "reauthorization_required");
+    assert.equal(ids["people-reauthorize"].href, "/support/authorize?next=/people");
+    assert.equal(ids["people-authorization-message"].textContent, "<private-looking text>");
+  }
+});
+
+test("request-time authorization failures expose the verify link in the existing People UI", async () => {
+  const harness = searchHarness([{ people: [searchPerson("incomplete")] }, { error: "Verify your membership", authorization: { state: "reauthorization_required", message: "Sign in again" } }]);
+  await harness.search("777");
+  const button = descendants(harness.ids["poster-search-result"], (node) => node.textContent === "Request poster")[0];
+  await button.events.click();
+  assert.equal(harness.ids["people-authorization"].hidden, false);
+  assert.equal(harness.ids["people-reauthorize"].hidden, false);
+  assert.equal(button.disabled, false);
+});
+
+test("Maintainer Check and Exclude still accept successful empty 204 responses", async () => {
+  for (const action of ["check", "exclude"]) {
+    let removed = false;
+    const sandbox = vm.createContext({
+      document: { querySelector: () => ({ dataset: { csrf: "server-token" } }) },
+      gallery: { children: [1] },
+      fetch: async () => ({ ok: true, json: () => { throw new Error("204 has no JSON"); } }),
+    });
+    vm.runInContext(source.slice(source.indexOf("async function runAction("), source.indexOf("function styleAvailability(")), sandbox);
+    await sandbox.runAction({ person_key: "tmdb-777" }, action, { remove: () => { removed = true; } });
+    assert.equal(removed, true);
+  }
+});
 
 test("claim controls send only CSRF and the canonical item, and failures preserve ownership", async () => {
   const harness = searchHarness([{ owner: { name: "Owner" }, ownership_visible: true }, { error: "Already claimed" }]);
@@ -453,6 +490,7 @@ function loadingHarness(responses) {
   class TestDate extends Date { static now() { return clock.now; } }
   const sandbox = vm.createContext({
     ...ids, apiParams: new URLSearchParams("background=1&per_page=10"),
+    updatePeopleAuthorization: () => {},
     tagQuery: "", renderedPeople: "", actionsEnabled: false, stopped: false, loadingStarted: clock.now, loadingTimer: null,
     renderDynamicTagFilters: () => {},
     addPerson: (person) => ids.gallery.children.push({ person, expanded: false }),

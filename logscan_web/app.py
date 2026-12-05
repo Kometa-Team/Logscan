@@ -67,6 +67,7 @@ from .storage import (
 from .support import (
     ACCOUNT_SESSION_SECONDS,
     PeopleAuthorizationError,
+    people_authorization_status,
     create_support_blueprint,
     discord_public_user,
     discord_session_user,
@@ -2256,7 +2257,14 @@ def create_app() -> Flask:
 
     @app.errorhandler(PeopleAuthorizationError)
     def people_authorization_error(error):
-        return jsonify(error=str(error)), error.status
+        return jsonify(error=str(error), authorization=people_authorization_status()), error.status
+
+    @app.after_request
+    def private_people_responses(response):
+        if request.path == "/api/people" or request.path.startswith("/api/people/"):
+            response.headers["Cache-Control"] = "private, no-store"
+            response.vary.add("Cookie")
+        return response
 
     def optional_people_member():
         if hasattr(g, "people_optional_member"):
@@ -2327,7 +2335,7 @@ def create_app() -> Flask:
             details, status = verified_person(int(query), include_credits=True)
             if details is None:
                 return jsonify(error="TMDb is unavailable. Please try again later." if status == 503 else "Person not found on TMDb."), status
-            return jsonify(people=[poster_search_payload(details)])
+            return jsonify(people=[poster_search_payload(details)], authorization=people_authorization_status())
         matches = tmdb_get("/search/person", {"query": query, "page": 1, "include_adult": "false"})
         if not isinstance(matches, dict) or not isinstance(matches.get("results"), list):
             return jsonify(error="TMDb search is unavailable. Please try again later."), 503
@@ -2348,7 +2356,7 @@ def create_app() -> Flask:
                     "known_for": [credit.get("title") or credit.get("name") for credit in (item.get("known_for") or [])[:3] if isinstance(credit, dict)],
                 }
             )
-        return jsonify(choices=choices)
+        return jsonify(choices=choices, authorization=people_authorization_status())
 
     @app.post("/api/people/request")
     @people_service_errors
@@ -2449,6 +2457,7 @@ def create_app() -> Flask:
             per_page=per_page,
             sources=sorted(sources),
             actions_enabled=bool(member and member["maintainer"] and not (background and loading["refreshing"])),
+            authorization=people_authorization_status(),
             loading=loading,
             tag=tag_query,
             selected_tags=selected_tags,

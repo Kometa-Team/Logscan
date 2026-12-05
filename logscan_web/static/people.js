@@ -107,11 +107,25 @@ function sourceBadges(sources = [], requesters = [], metadataTags = [], provenan
   return badges;
 }
 
+function updatePeopleAuthorization(authorization) {
+  if (!authorization) return;
+  const area = document.querySelector("#people-authorization");
+  if (!area) return;
+  area.hidden = ["anonymous", "verified"].includes(authorization.state);
+  document.querySelector("#people-authorization-message").textContent = authorization.message || "";
+  // Fixed same-origin destination; never navigate to a payload-supplied URL.
+  document.querySelector("#people-reauthorize").hidden = authorization.state !== "reauthorization_required";
+}
+
 async function runAction(person, action, card) {
   const response = await fetch(`/api/people/${encodeURIComponent(person.person_key)}/${action}`, {
     method: "POST", headers: { "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf },
   });
-  if (!response.ok) return alert(`That person could not be ${action === "check" ? "marked complete" : "excluded"}.`);
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    updatePeopleAuthorization(data.authorization);
+    return alert(`That person could not be ${action === "check" ? "marked complete" : "excluded"}.`);
+  }
   card.remove();
   if (!gallery.children.length) gallery.textContent = "No people match these filters.";
 }
@@ -168,6 +182,7 @@ function ownershipControls(person) {
           method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf }, body: "{}",
         });
         const data = await response.json();
+        updatePeopleAuthorization(data.authorization);
         if (!response.ok) throw new Error(data.error || "The claim could not be saved. Refresh People and try again.");
         showOwned();
         claim.hidden = true;
@@ -361,7 +376,8 @@ let loadingStarted;
 let renderedPeople = "";
 let stopped = false;
 
-function renderPeoplePage({ people, page: currentPage, total: totalResults, total_pages: totalPages, actions_enabled: canManagePeople, available_tags: availableTags, loading }) {
+function renderPeoplePage({ people, page: currentPage, total: totalResults, total_pages: totalPages, actions_enabled: canManagePeople, available_tags: availableTags, loading, authorization }) {
+  updatePeopleAuthorization(authorization);
   const signature = JSON.stringify([people, currentPage, totalResults, totalPages, canManagePeople, availableTags, !people.length && loading?.refreshing]);
   // Keep loaded portraits and expanded cards in place during progress polling.
   if (signature === renderedPeople) return;
