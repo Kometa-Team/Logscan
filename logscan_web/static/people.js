@@ -133,15 +133,22 @@ async function runAction(person, action, card) {
 function styleAvailability(person) {
   const availability = document.createElement("details");
   availability.className = "people-variant-section people-style-availability";
-  const styleStatuses = Object.values(person.style_availability || {});
-  if (styleStatuses.length) {
+  const canonical = [
+    { key: "primary", label: "Primary JPEG (1000×1500)", repository: "People-Images-1500" },
+    { key: "transparent", label: "Transparent PNG (1000×1500)", repository: "People-Images-transparent-1500" },
+  ].map((source) => {
+    const style = person.style_availability?.[source.key];
+    return { ...source, status: ["present", "missing"].includes(style?.status) ? style.status : "unknown", reason: style?.reason };
+  });
+  if (Object.keys(person.style_availability || {}).length) {
     const summary = document.createElement("summary");
-    const missingCount = styleStatuses.filter((style) => style.required && style.status === "missing").length;
-    summary.textContent = missingCount ? `Source availability: ${missingCount} missing` : person.people_image_status === "complete" ? "Both source images available" : "Source verification pending";
+    const missingCount = canonical.filter((style) => style.status === "missing").length;
+    summary.textContent = missingCount ? `Source availability: ${missingCount} missing` : canonical.every((style) => style.status === "present") ? "Both source images available" : "Source verification pending";
     const statuses = document.createElement("ul");
-    styleStatuses.forEach((style) => {
+    canonical.forEach((style) => {
       const item = document.createElement("li");
-      item.textContent = `${style.label}: ${style.status.replaceAll("_", " ")}${style.status === "unknown" && style.reason ? ` — ${style.reason}` : ""}`;
+      item.title = style.repository;
+      item.textContent = `${style.label}: ${{ present: "Available", missing: "Missing", unknown: "Unknown" }[style.status]}${style.status === "unknown" && style.reason ? ` — ${style.reason}` : ""}`;
       statuses.append(item);
     });
     availability.append(summary, statuses);
@@ -325,7 +332,7 @@ function addPerson(person, targetGallery = gallery, searchResult = false) {
   variantSection.className = "people-variant-section";
   if (Object.keys(person.style_availability || {}).length) {
     const summary = document.createElement("summary");
-    summary.textContent = "Show source images and historical styles";
+    summary.textContent = "Show source images and optional historical styles";
     const imageSearch = googleImageSearchTile(person.name);
     imageSearch.className = "people-image-search";
     imageSearch.replaceChildren(document.createTextNode("Google Image Search"));
@@ -441,7 +448,7 @@ function updatePeopleLoading(loading, hasPeople, pendingChecks = false) {
   } else if (busy) {
     loadingDetail.textContent = `${hasPeople ? "Showing saved people while their details and posters are checked." : "Waiting for IMDb, TMDb, or Kometa poster checks."} Unavailable checks stay pending. ${elapsed >= 15 ? "Some services are responding slowly; you can keep searching while this runs." : "You can search for a person while this runs."}`;
   } else {
-    loadingDetail.textContent = loading?.phase === "failed" ? "The refresh stopped. Saved people remain available; use Check again to retry." : pendingChecks ? "People loaded. Some poster checks are unavailable and remain pending; open a person's style details for the reason." : "People loaded. Expand a person to review all seven poster styles.";
+    loadingDetail.textContent = loading?.phase === "failed" ? "The refresh stopped. Saved people remain available; use Check again to retry." : pendingChecks ? "People loaded. Some required source checks are unavailable and remain pending; open Source availability for details." : "People loaded. Expand Source availability to review the two required outputs; historical styles are optional references.";
   }
 }
 
@@ -462,7 +469,7 @@ async function loadPeoplePage(retry = false) {
     if (!response.ok) throw new Error(data.error || "Unable to load people.");
     if (stopped) return;
     renderPeoplePage(data);
-    updatePeopleLoading(data.loading, data.people.length > 0, data.people.some((person) => Object.values(person.style_availability || {}).some((style) => style.status === "unknown")));
+    updatePeopleLoading(data.loading, data.people.length > 0, data.people.some((person) => ["primary", "transparent"].some((key) => !["present", "missing"].includes(person.style_availability?.[key]?.status))));
     if (data.loading?.refreshing) {
       if (Date.now() - loadingStarted >= 180000) {
         loadingPanel.dataset.busy = "false";
