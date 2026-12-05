@@ -1,0 +1,61 @@
+"""Verify worker-proposed TMDb sources; never discover, rank or process images."""
+
+import json
+import time
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, Request, build_opener
+
+from flask import current_app
+
+from .discord_avatar import NoRedirect
+from .people_images import tmdb_image_path
+
+urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
+
+
+def verified_tmdb_source(person_id, path, expected_sha):
+    # Import locally to keep the protocol's storage module independent.
+    from .people_jobs import MAX_IMAGE_BYTES, JobError, digest, validate_image
+
+    if not isinstance(path, str) or tmdb_image_path("https://image.tmdb.org/t/p/original" + path) != path:
+        raise JobError("Only an exact TMDb profile path is accepted.", 400)
+    key = current_app.config.get("TMDB_API_KEY")
+    if not key:
+        raise JobError("TMDb source verification is unavailable.", 503)
+    metadata_url = f"https://api.themoviedb.org/3/person/{person_id}/images?" + urlencode({"api_key": key})
+    image_url = "https://image.tmdb.org/t/p/original" + path
+    try:
+        with urlopen(Request(metadata_url, headers={"Accept": "application/json"}), timeout=5) as response:
+            if response.status != 200 or response.geturl() != metadata_url or response.headers.get_content_type() != "application/json":
+                raise JobError("TMDb source identity could not be verified.", 503)
+            raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise JobError("TMDb source metadata exceeds its bound.", 503)
+            metadata = json.loads(raw)
+        if not isinstance(metadata, dict) or type(metadata.get("id")) is not int or metadata["id"] != person_id or not isinstance(metadata.get("profiles"), list):
+            raise JobError("TMDb person identity does not match this job.", 409)
+        if not any(isinstance(item, dict) and item.get("file_path") == path for item in metadata["profiles"]):
+            raise JobError("This profile is not verified for the job's TMDb person.", 409)
+        deadline = time.monotonic() + 15
+        with urlopen(Request(image_url, headers={"Accept": "image/jpeg"}), timeout=5) as response:
+            if response.status != 200 or response.geturl() != image_url or response.headers.get_content_type() != "image/jpeg":
+                raise JobError("TMDb returned an unsupported source response.", 422)
+            length = response.headers.get("Content-Length")
+            if length is not None and (not length.isascii() or not length.isdecimal() or not 0 < int(length) <= MAX_IMAGE_BYTES):
+                raise JobError("TMDb source exceeds its size bound.", 413)
+            data = bytearray()
+            while len(data) <= MAX_IMAGE_BYTES:
+                if time.monotonic() > deadline:
+                    raise JobError("TMDb source verification timed out.", 503)
+                block = response.read1(min(65536, MAX_IMAGE_BYTES + 1 - len(data)))
+                if not block:
+                    break
+                data.extend(block)
+            if length is not None and len(data) != int(length):
+                raise JobError("TMDb source length mismatch.", 422)
+        if digest(data) != expected_sha or validate_image(data)["format"] != "JPEG":
+            raise JobError("TMDb source bytes do not match the proposed hash.", 409)
+        return bytes(data)
+    except (OSError, ValueError, TypeError):
+        # No upstream exception text: URLs can contain the server's API key.
+        raise JobError("TMDb source verification is temporarily unavailable.", 503) from None

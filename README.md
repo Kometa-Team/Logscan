@@ -125,8 +125,11 @@ error. Community membership screening must be complete.
 OAuth access and refresh tokens and immutable user IDs stay in a private
 `discord_oauth` table in the existing `SCAN_STORE/dedup.sqlite3`. Cookies carry
 only an opaque, random session reference; the database stores its hash. Grants
-expire after 30 days, survive application restarts and are invalidated locally
-on logout. Concurrent refreshes are fenced across server processes; a stale
+expire after 30 days and survive application restarts. Logout invalidates the
+browser session immediately; an encrypted grant bound to queued processing may
+remain server-side until expiry so logout does not cancel previously dispatched
+work. See [the processing lifecycle](PEOPLE_WORKERS.md#admission-and-transport).
+Concurrent refreshes are fenced across server processes; a stale
 refresh cannot recreate a logged-out session. Logout does not revoke the entire
 Discord application grant. Discord avatars use an authenticated same-origin proxy
 so their CDN URLs and account IDs stay server-side. Authorization and durable requester attribution still

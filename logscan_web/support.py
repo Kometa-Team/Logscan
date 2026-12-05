@@ -17,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from flask import Blueprint, Response, abort, current_app, g, redirect, render_template, request, session, url_for
 
-from .discord_oauth import ACCOUNT_SESSION_SECONDS, DiscordOAuthStore, token_payload
+from .discord_oauth import ACCOUNT_SESSION_SECONDS, DiscordOAuthStore, OAuthSessionBusy, token_payload
 from .discord_avatar import DISCORD_USER_AGENT, GENERIC_AVATAR, AvatarError, fetch_avatar
 from .oauth_crypto import CredentialStorageError
 
@@ -167,8 +167,9 @@ def people_display_member():
     return member
 
 
-def _refresh_oauth(sid, grant):
-    lease = _oauth_store().acquire_refresh(sid, grant["access_token"])
+def _refresh_oauth(sid, grant, *, server_reference=None):
+    binding = {"server_reference": server_reference} if server_reference is not None else {}
+    lease = _oauth_store().acquire_refresh(sid, grant["access_token"], **binding)
     if not lease:
         raise PeopleAuthorizationError("Discord authorization is being refreshed. Please try again.", 503)
     try:
@@ -176,28 +177,29 @@ def _refresh_oauth(sid, grant):
         user = _discord_get("/users/@me", tokens["access_token"])
         if not isinstance(user, dict) or user.get("id") != grant["user"]["id"]:
             raise ValueError("Mismatched refreshed identity")
-        if not _oauth_store().finish_refresh(sid, lease, tokens):
+        if not _oauth_store().finish_refresh(sid, lease, tokens, **binding):
             _reauthorize()
         return {**grant, **tokens}
     except HTTPError as error:
         current_app.logger.warning("People OAuth refresh failed: Discord HTTP %s", error.code)
         if error.code in {400, 401, 403}:
-            _oauth_store().delete(sid)
+            _oauth_store().delete(sid, **binding)
             _reauthorize()
         raise
     except (ValueError, KeyError, TypeError):
-        _oauth_store().delete(sid)
+        _oauth_store().delete(sid, **binding)
         _reauthorize()
     finally:
-        _oauth_store().finish_refresh(sid, lease)
+        _oauth_store().finish_refresh(sid, lease, **binding)
 
 
-def _people_oauth_member():
-    sid = session.get("discord_oauth")
-    grant = _oauth_store().get(sid, current_app.config) if sid else None
-    user = grant["user"] if grant else discord_session_user() if not sid else None
+def _people_oauth_member(*, server_reference=None):
+    sid = session.get("discord_oauth") if server_reference is None else None
+    binding = {"server_reference": server_reference} if server_reference is not None else {}
+    grant = _oauth_store().get(sid, current_app.config, **binding) if sid or binding else None
+    user = grant["user"] if grant else discord_session_user() if not sid and not binding else None
     if not isinstance(user, dict) or not isinstance(user.get("id"), str) or not re.fullmatch(r"[0-9]{1,20}", user["id"]):
-        if sid or session.get("discord_reauthorize"):
+        if sid or binding or session.get("discord_reauthorize"):
             _reauthorize()
         raise PeopleAuthorizationError("Sign in with Discord before claiming People work.", 401, "anonymous")
     guild = current_app.config.get("DISCORD_GUILD_ID")
@@ -212,22 +214,22 @@ def _people_oauth_member():
     try:
         refreshed = grant["expires_at"] <= time.time() + 30
         if refreshed:
-            grant = _refresh_oauth(sid, grant)
+            grant = _refresh_oauth(sid, grant, **binding)
         try:
             member = _discord_get(f"/users/@me/guilds/{guild}/member", grant["access_token"])
         except HTTPError as error:
             if error.code != 401 or refreshed:
                 raise
-            grant = _refresh_oauth(sid, grant)
+            grant = _refresh_oauth(sid, grant, **binding)
             member = _discord_get(f"/users/@me/guilds/{guild}/member", grant["access_token"])
         _validate_member(member, user)
-        current = _oauth_store().get(sid, current_app.config)
+        current = _oauth_store().get(sid, current_app.config, **binding)
         if not current or current.get("access_token") != grant["access_token"] or current["refreshing"]:
             _reauthorize()
     except HTTPError as error:
         current_app.logger.warning("People guild membership failed: Discord HTTP %s", error.code)
         if error.code in {401, 403}:
-            _oauth_store().delete(sid)
+            _oauth_store().delete(sid, **binding)
             _reauthorize()
         if error.code == 404:
             raise PeopleAuthorizationError("Current Kometa Discord membership is required.", 403) from None
@@ -236,6 +238,18 @@ def _people_oauth_member():
     if not isinstance(name, str) or len(name) > 200:
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
     return {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(member["roles"]))}
+
+
+def people_job_member(reference):
+    """Fresh authority for a server-bound queue grant; never worker input."""
+    try:
+        return _people_oauth_member(server_reference=reference)
+    except PeopleAuthorizationError:
+        raise
+    except CredentialStorageError:
+        raise PeopleAuthorizationError("Discord credential storage is unavailable.", 503, "credential_storage_unavailable") from None
+    except (sqlite3.Error, OSError, HTTPException, ValueError, KeyError, TypeError):
+        raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503) from None
 
 
 def people_authorization_status(*, display=False):
@@ -386,6 +400,10 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
         current_app.logger.error("Discord credential encryption unavailable; protected access denied")
         return {"error": str(error)}, 503
 
+    @blueprint.app_errorhandler(OAuthSessionBusy)
+    def session_transition_busy(error):
+        return {"error": "Discord token refresh is in progress. Wait briefly and retry sign-in or logout; the account transition has not completed."}, 503
+
     @blueprint.record_once
     def register_oauth(state):
         state.app.extensions["discord_oauth"] = DiscordOAuthStore(store)
@@ -515,7 +533,7 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
 
     @blueprint.post("/logout")
     def logout():
-        _oauth_store().delete(session.get("discord_oauth"))
+        _oauth_store().end_session(session.get("discord_oauth"))
         session.clear()
         return redirect(url_for("index"))
 

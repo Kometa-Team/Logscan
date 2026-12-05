@@ -2791,6 +2791,9 @@ def create_app() -> Flask:
             analytics.record_rejection("too_large", "discord" if request.path == "/api/bot/scan" else "web")
         return jsonify(error="The selected file is larger than the 1 GB limit."), 413
 
+    from .people_jobs import create_people_jobs_blueprint
+
+    app.register_blueprint(create_people_jobs_blueprint(app.config["SCAN_STORE"], verified_person, poster_search_payload))
     return app
 
 
