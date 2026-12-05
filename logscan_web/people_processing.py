@@ -1,0 +1,571 @@
+"""Human processing inventory, staged sources and reviewed bounded admission.
+
+This is queue coordination only. Worker output is never human approval.
+"""
+
+import io
+import json
+import re
+import time
+import uuid
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
+
+from flask import abort, current_app, jsonify, request, send_file, session
+
+from .discord_avatar import NoRedirect
+from .people_images import tmdb_image_path
+from .people_jobs import MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
+from .support import discord_session_user
+
+MAX_BATCH = 20
+MAX_SELECTION = 100
+REVIEW_SECONDS = 600
+STAGE_SECONDS = 86400
+STATES = {"queued": "Queued", "leased": "Processing", "processed": "Completed", "requires_review": "Requires review", "dead": "Failed", "cancelled": "Cancelled"}
+urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
+
+
+def import_tmdb_profile(person):
+    """Only a profile resolved by the server's verified TMDb person lookup."""
+    path = tmdb_image_path("https://image.tmdb.org/t/p/original" + str(person.get("profile_path") or ""))
+    if not path:
+        raise JobError("No verified TMDb profile is available. Stage a JPEG or PNG instead.", 409)
+    url = "https://image.tmdb.org/t/p/original" + path
+    deadline = time.monotonic() + 15
+    try:
+        with urlopen(Request(url, headers={"Accept": "image/jpeg", "User-Agent": "Kometa-Logscan/1.0"}), timeout=5) as response:
+            if response.status != 200 or response.geturl() != url or response.headers.get_content_type() != "image/jpeg":
+                raise JobError("TMDb returned an unsupported image response.", 422)
+            length = response.headers.get("Content-Length")
+            if length is not None and (not length.isascii() or not length.isdecimal() or not 0 < int(length) <= MAX_IMAGE_BYTES):
+                raise JobError("TMDb image exceeds the staging limit.", 413)
+            data = bytearray()
+            while len(data) <= MAX_IMAGE_BYTES:
+                if time.monotonic() > deadline:
+                    raise JobError("TMDb image download timed out.", 503)
+                block = response.read1(min(65536, MAX_IMAGE_BYTES + 1 - len(data)))
+                if not block:
+                    break
+                data.extend(block)
+            if length is not None and len(data) != int(length):
+                raise JobError("TMDb image length did not match.", 422)
+        if validate_image(data)["format"] != "JPEG":
+            raise JobError("TMDb did not return a JPEG profile.", 422)
+        return bytes(data)
+    except (OSError, URLError, ValueError):
+        raise JobError("TMDb image download is unavailable. No source was staged.", 503) from None
+
+
+def canonical_inventory(availability):
+    value = {key: {field: availability.get(key, {}).get(field) for field in ("repository", "status", "revision")} for key in ("primary", "transparent")}
+    if any(item["status"] not in {"present", "missing"} for item in value.values()):
+        raise JobError("Both canonical inventories must be verified; Unknown does not mean Missing.")
+    if all(item["status"] == "present" for item in value.values()):
+        raise JobError("Both canonical outputs are already available.")
+    return value
+
+
+def register_processing_routes(blueprint, store, verify_person, inventory, human, upload):
+    # Startup only. Read endpoints never perform schema writes.
+    with store.transaction() as db:
+        for sql in (
+            "CREATE TABLE IF NOT EXISTS people_source_stages (id TEXT PRIMARY KEY, actor TEXT NOT NULL, tmdb_id INTEGER NOT NULL, sha TEXT NOT NULL, origin TEXT NOT NULL, expires REAL NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_processing_reviews (id TEXT PRIMARY KEY, actor TEXT NOT NULL, expires REAL NOT NULL, payload TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_processing_batches (id TEXT PRIMARY KEY, actor TEXT NOT NULL, review TEXT NOT NULL, created REAL NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_processing_batch_items (batch TEXT NOT NULL, tmdb_id INTEGER NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(batch,tmdb_id))",
+        ):
+            db.execute(sql)
+
+    def maintainer(*, mutate=False):
+        member = human(mutate=mutate)
+        if not member["maintainer"]:
+            abort(403)
+        return member
+
+    def payload(keys):
+        value = request.get_json(silent=True)
+        if not isinstance(value, dict) or set(value) != set(keys):
+            raise JobError("Provide only the documented processing fields.", 400)
+        return value
+
+    def person_owner(person_id, member, db=None):
+        if db is None:
+            with store.transaction(read=True) as connection:
+                return person_owner(person_id, member, connection)
+        owner = db.execute("SELECT discord_id,name FROM people_claims WHERE tmdb_id=?", (person_id,)).fetchone()
+        if not owner or (owner[0] != member["id"] and not member["maintainer"]):
+            raise JobError("This request needs a current claim and its owner or a Maintainer.", 403)
+        record = next((item for item in store.people._read() if item.get("tmdb_id") == person_id), None)
+        if record is None or record.get("manually_completed"):
+            raise JobError("The canonical request is absent or already marked complete.")
+        return {"id": owner[0], "name": owner[1]}
+
+    def verified(person_id):
+        person, status = verify_person(person_id)
+        if not person or person.get("id") != person_id:
+            raise JobError("TMDb identity could not be independently verified.", status if status >= 400 else 409)
+        availability = inventory(person)["style_availability"]
+        return person, availability, canonical_inventory(availability)
+
+    def stage(person_id, member, data, origin):
+        info = validate_image(data)
+        stage_id = uuid.uuid4().hex
+        with store.transaction() as db:
+            person_owner(person_id, member, db)
+            if db.execute("SELECT COUNT(*) FROM people_source_stages WHERE actor=? AND expires>?", (member["id"], time.time())).fetchone()[0] >= 120:
+                raise JobError("The staging limit was reached. Wait for existing stages to expire.", 429)
+            store.save_blob(data)
+            db.execute("INSERT INTO people_source_stages VALUES (?,?,?,?,?,?)", (stage_id, member["id"], person_id, info["sha256"], origin, time.time() + STAGE_SECONDS))
+            store.event(db, None, "source_staged", member["id"])
+        return stage_id
+
+    def stage_record(stage_id, person_id, member):
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT * FROM people_source_stages WHERE id=? AND actor=? AND tmdb_id=? AND expires>?", (stage_id, member["id"], person_id, time.time())).fetchone()
+        if not row:
+            raise JobError("The staged image is unavailable, expired or belongs to another submitter.")
+        store.blob(row["sha"])
+        return dict(row)
+
+    def job_summary(row, owner_name=None):
+        manifest = json.loads(row["manifest"])
+        result = json.loads(row["result"]) if row["result"] else None
+        return {
+            "id": row["id"],
+            "status": STATES[row["status"]],
+            "attempts": row["attempts"],
+            "error": row["error"],
+            "created": row["created"],
+            "input_sha256": row["input_sha"],
+            "owner_name": owner_name or row["owner_name"],
+            "submitted_by": row["submitter_name"],
+            "name": manifest["name"],
+            "tmdb_id": row["tmdb_id"],
+            "result_revision": result["revision"] if result else None,
+            "processing_mode": manifest.get("processing_policy", {}).get("mode", "legacy"),
+            "processing_outcome": result.get("outcome") if result else None,
+            "source_changed": result.get("source_changed", False) if result else False,
+            "approved": False,
+            "published": False,
+        }
+
+    @blueprint.get("/api/people/processing")
+    def processing_inventory():
+        maintainer()
+        allowed = {"q", "status", "claim", "source", "page", "select_all"}
+        if set(request.args) - allowed or any(len(request.args.getlist(key)) != 1 for key in request.args):
+            raise JobError("Unsupported processing filter.", 400)
+        query = request.args.get("q", "").strip().casefold()
+        state = request.args.get("status", "all")
+        claim = request.args.get("claim", "all")
+        source = request.args.get("source", "all")
+        if (
+            len(query) > 100
+            or state not in {"all", "Not queued", *STATES.values()}
+            or claim not in {"all", "claimed", "unclaimed"}
+            or source not in {"all", "profile", "no_profile"}
+        ):
+            raise JobError("Invalid processing filter.", 400)
+        try:
+            page = int(request.args.get("page", "1"))
+            if not 1 <= page <= 100000 or request.args.get("select_all", "0") not in {"0", "1"}:
+                raise ValueError()
+        except ValueError:
+            raise JobError("Invalid processing page.", 400) from None
+        with store.transaction(read=True) as db:
+            claims = {row["tmdb_id"]: row["name"] for row in db.execute("SELECT tmdb_id,name FROM people_claims")}
+            rows = db.execute(
+                "SELECT j.*,s.name AS submitter_name,s.owner_name FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id ORDER BY j.created DESC"
+            ).fetchall()
+            paused = bool(db.execute("SELECT paused FROM people_queue_control WHERE id=1").fetchone()[0])
+        latest = {}
+        for row in rows:
+            latest.setdefault(row["tmdb_id"], job_summary(row))
+        candidates = []
+        seen = set()
+        for person in store.people.list():
+            person_id = person.get("tmdb_id")
+            if type(person_id) is not int or person_id <= 0 or person_id in seen:
+                continue
+            seen.add(person_id)
+            owner = claims.get(person_id)
+            job = latest.get(person_id)
+            has_profile = bool(person.get("tmdb_profile_path"))
+            status = job["status"] if job else "Not queued"
+            name = person.get("name") or f"TMDb {person_id}"
+            if (
+                query not in f"{name} {person_id} {owner or ''}".casefold()
+                or (state != "all" and status != state)
+                or (claim == "claimed" and not owner)
+                or (claim == "unclaimed" and owner)
+            ):
+                continue
+            if (source == "profile" and not has_profile) or (source == "no_profile" and has_profile):
+                continue
+            candidates.append(
+                {
+                    "tmdb_id": person_id,
+                    "name": name,
+                    "claimant": owner,
+                    "source_readiness": "TMDb profile recorded; recheck required" if has_profile else "Upload or TMDb recheck required",
+                    "job": job,
+                }
+            )
+        candidates.sort(key=lambda item: (item["name"].casefold(), item["tmdb_id"]))
+        if request.args.get("select_all") == "1":
+            if len(candidates) > MAX_SELECTION:
+                raise JobError(f"Narrow the filter to at most {MAX_SELECTION} requests before selecting all.", 413)
+            return jsonify(ids=[item["tmdb_id"] for item in candidates], total=len(candidates))
+        selected = candidates[(page - 1) * 25 : page * 25]
+        # Saved inventory is not proof of current absence. Only review/admission
+        # performs the independent current checks, including cache age handling.
+        for person in selected:
+            person["canonical_inventory"] = {key: "unknown" for key in ("primary", "transparent")}
+        return jsonify(
+            people=selected, total=len(candidates), page=page, total_pages=max(1, (len(candidates) + 24) // 25), batch_limit=MAX_BATCH, selection_limit=MAX_SELECTION, paused=paused
+        )
+
+    @blueprint.post("/api/people/tmdb-<int:person_id>/processing/source")
+    def stage_source(person_id):
+        member = human(mutate=True)
+        person_owner(person_id, member)
+        person, _availability, _identity = verified(person_id)
+        if request.is_json:
+            if payload({"source"})["source"] != "tmdb":
+                raise JobError("Only server-resolved TMDb profiles may be imported.", 400)
+            data, origin = import_tmdb_profile(person), "tmdb"
+        else:
+            if set(request.files) != {"source"} or request.form or len(request.files.getlist("source")) != 1:
+                raise JobError("Stage one JPEG or PNG; URL and identity overrides are forbidden.", 400)
+            data, origin = upload("source"), "upload"
+        stage_id = stage(person_id, member, data, origin)
+        return jsonify(stage_id=stage_id, sha256=digest(data), expires_in=STAGE_SECONDS), 201
+
+    @blueprint.get("/api/people/processing/sources/<stage_id>")
+    def staged_preview(stage_id):
+        # A private preview of one's own upload grants no processing authority.
+        # Check the live encrypted account session, avoiding one Discord request
+        # per review thumbnail. All queue mutations still verify fresh roles.
+        user = discord_session_user()
+        if not user:
+            abort(401)
+        member = {"id": user["id"]}
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT tmdb_id FROM people_source_stages WHERE id=? AND actor=?", (stage_id, member["id"])).fetchone()
+        if not row:
+            abort(404)
+        info = stage_record(stage_id, row[0], member)
+        data = store.blob(info["sha"])
+        image = validate_image(data)
+        return send_file(io.BytesIO(data), mimetype="image/jpeg" if image["format"] == "JPEG" else "image/png", max_age=0)
+
+    @blueprint.post("/api/people/processing/review")
+    def review_processing():
+        member = human(mutate=True)
+        value = request.get_json(silent=True)
+        if not isinstance(value, dict) or not {"ids", "stages"} <= set(value) <= {"ids", "stages", "processing_mode"}:
+            raise JobError("Provide selected people, staged sources and an optional processing mode.", 400)
+        mode = value.get("processing_mode", "automatic_recovery")
+        if not isinstance(mode, str) or mode not in PROCESSING_MODES:
+            raise JobError("Choose automatic_recovery or strict_source.", 400)
+        ids, stages = value["ids"], value["stages"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_BATCH or any(type(key) is not int or not 0 < key < 2**31 for key in ids) or len(set(ids)) != len(ids):
+            raise JobError(f"Review between 1 and {MAX_BATCH} distinct TMDb IDs.", 400)
+        if (
+            not isinstance(stages, dict)
+            or set(stages) - {str(key) for key in ids}
+            or any(not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{32}", item) for item in stages.values())
+        ):
+            raise JobError("Provide only staged image references for the selected people.", 400)
+        with store.transaction(read=True) as db:
+            if db.execute("SELECT COUNT(*) FROM people_processing_reviews WHERE actor=? AND expires>?", (member["id"], time.time())).fetchone()[0] >= 30:
+                raise JobError("The review limit was reached. Reuse the current review or wait for expiry.", 429)
+        items, public = [], []
+        for person_id in ids:
+            try:
+                owner = person_owner(person_id, member)
+                person, availability, identity = verified(person_id)
+                with store.transaction(read=True) as db:
+                    existing = db.execute(
+                        "SELECT id,status FROM people_jobs WHERE tmdb_id=? AND status IN ('queued','leased','processed') ORDER BY created DESC LIMIT 1", (person_id,)
+                    ).fetchone()
+                if existing:
+                    raise JobError("An active or completed job already exists. Inspect it before preparing another input.")
+                stage_id = stages.get(str(person_id))
+                if not stage_id:
+                    stage_id = stage(person_id, member, import_tmdb_profile(person), "tmdb")
+                source = stage_record(stage_id, person_id, member)
+                with store.transaction(read=True) as db:
+                    quality_result = db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status='requires_review'", (person_id, source["sha"])).fetchone()
+                if quality_result:
+                    raise JobError(
+                        "This exact source already requires quality review. Inspect its evidence and stage a different photograph; infrastructure retry cannot replace that result."
+                    )
+                item = {
+                    "tmdb_id": person_id,
+                    "name": person["name"],
+                    "owner": owner["id"],
+                    "owner_name": owner["name"],
+                    "inventory": identity,
+                    "stage_id": stage_id,
+                    "sha": source["sha"],
+                    "processing_mode": mode,
+                }
+                items.append(item)
+                public.append(
+                    {
+                        "tmdb_id": person_id,
+                        "name": person["name"],
+                        "claimant": owner["name"],
+                        "eligible": True,
+                        "sha256": source["sha"],
+                        "stage_id": stage_id,
+                        "origin": source["origin"],
+                        "inventory": identity,
+                        "processing_mode": mode,
+                    }
+                )
+            except JobError as error:
+                public.append({"tmdb_id": person_id, "eligible": False, "error": str(error), "status": error.status})
+        review_id = uuid.uuid4().hex
+        with store.transaction() as db:
+            db.execute("INSERT INTO people_processing_reviews VALUES (?,?,?,?)", (review_id, member["id"], time.time() + REVIEW_SECONDS, encoded(items)))
+            store.event(db, None, "processing_reviewed", member["id"])
+        return jsonify(review_id=review_id, people=public, expires_in=REVIEW_SECONDS, approved=False, published=False)
+
+    @blueprint.post("/api/people/processing/submit")
+    def submit_processing():
+        member = human(mutate=True)
+        value = payload({"review_id", "idempotency_key"})
+        if any(not isinstance(item, str) or not re.fullmatch(r"[a-f0-9-]{32,36}", item) for item in value.values()):
+            raise JobError("Provide valid review and batch identities.", 400)
+        batch = value["idempotency_key"]
+        with store.transaction() as db:
+            previous = db.execute("SELECT actor,review FROM people_processing_batches WHERE id=?", (batch,)).fetchone()
+            if previous and (previous[0], previous[1]) != (member["id"], value["review_id"]):
+                raise JobError("This idempotency key is already bound to another submission.")
+            review = db.execute("SELECT * FROM people_processing_reviews WHERE id=? AND actor=?", (value["review_id"], member["id"])).fetchone()
+            if not review:
+                raise JobError("This review belongs to another submitter or is unavailable.")
+            recorded = db.execute("SELECT outcome FROM people_processing_batch_items WHERE batch=? ORDER BY tmdb_id", (batch,)).fetchall()
+            if previous and len(recorded) == len(json.loads(review["payload"])):
+                results = {json.loads(row[0])["tmdb_id"]: json.loads(row[0]) for row in recorded}
+                return jsonify(batch_id=batch, people=[results[item["tmdb_id"]] for item in json.loads(review["payload"])], approved=False, published=False)
+            if review["expires"] <= time.time():
+                raise JobError("This review expired or belongs to another submitter. Review again.")
+            if not previous:
+                db.execute("INSERT INTO people_processing_batches VALUES (?,?,?,?)", (batch, member["id"], value["review_id"], time.time()))
+        reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
+        if not reference:
+            raise JobError("A current OAuth authorization is required.", 401)
+        outcomes = []
+        for item in json.loads(review["payload"]):
+            person_id = item["tmdb_id"]
+            with store.transaction(read=True) as db:
+                done = db.execute("SELECT outcome FROM people_processing_batch_items WHERE batch=? AND tmdb_id=?", (batch, person_id)).fetchone()
+            if done:
+                outcomes.append(json.loads(done[0]))
+                continue
+            try:
+                person_owner(person_id, member)
+                person, availability, identity = verified(person_id)
+                if person["name"] != item["name"] or identity != item["inventory"]:
+                    raise JobError("Identity or canonical inventory changed after review. Review again.")
+                source = stage_record(item["stage_id"], person_id, member)
+                if source["sha"] != item["sha"]:
+                    raise JobError("The reviewed source identity changed.")
+                data = store.blob(source["sha"])
+                # Each person's job and outcome commit together. Other people
+                # can succeed independently; interruption resumes the same key.
+                with store.transaction() as db:
+                    done = db.execute("SELECT outcome FROM people_processing_batch_items WHERE batch=? AND tmdb_id=?", (batch, person_id)).fetchone()
+                    if done:
+                        outcomes.append(json.loads(done[0]))
+                        continue
+                    person_owner(person_id, member, db)
+                    job, created = store.admit(
+                        person,
+                        member,
+                        data,
+                        availability,
+                        grant_reference=reference,
+                        expected_owner=item["owner"],
+                        connection=db,
+                        processing_mode=item.get("processing_mode", "automatic_recovery"),
+                    )
+                    state = db.execute("SELECT status FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
+                    outcome = {"tmdb_id": person_id, "job_id": job, "created": created, "status": STATES[state]}
+                    db.execute("INSERT INTO people_processing_batch_items VALUES (?,?,?)", (batch, person_id, encoded(outcome)))
+                    store.event(db, job, "reviewed_batch_admitted", member["id"])
+            except JobError as error:
+                outcome = {"tmdb_id": person_id, "error": str(error), "status": error.status}
+                with store.transaction() as db:
+                    db.execute("INSERT OR IGNORE INTO people_processing_batch_items VALUES (?,?,?)", (batch, person_id, encoded(outcome)))
+                    outcome = json.loads(db.execute("SELECT outcome FROM people_processing_batch_items WHERE batch=? AND tmdb_id=?", (batch, person_id)).fetchone()[0])
+            outcomes.append(outcome)
+        return jsonify(batch_id=batch, people=outcomes, approved=False, published=False)
+
+    @blueprint.get("/api/people/processing/batches/<batch>")
+    def processing_batch(batch):
+        member = human()
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT actor,created,review FROM people_processing_batches WHERE id=?", (batch,)).fetchone()
+            if not row:
+                abort(404)
+            if row["actor"] != member["id"] and not member["maintainer"]:
+                abort(403)
+            results = [json.loads(item[0]) for item in db.execute("SELECT outcome FROM people_processing_batch_items WHERE batch=? ORDER BY tmdb_id", (batch,))]
+            expected = db.execute("SELECT payload FROM people_processing_reviews WHERE id=?", (row["review"],)).fetchone()
+        return jsonify(batch_id=batch, people=results, complete=bool(expected and len(results) == len(json.loads(expected[0]))), approved=False, published=False)
+
+    @blueprint.post("/api/people/jobs/<job>/retry")
+    def retry_processing(job):
+        member = human(mutate=True)
+        value = payload({"input_sha256"})
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT tmdb_id FROM people_jobs WHERE id=?", (job,)).fetchone()
+        if not row:
+            abort(404)
+        person_id = row[0]
+        owner = person_owner(person_id, member)
+        verified(person_id)
+        reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
+        with store.transaction() as db:
+            row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+            current_owner = person_owner(person_id, member, db)
+            if (
+                row["owner"] != owner["id"]
+                or row["owner"] != current_owner["id"]
+                or row["input_sha"] != value["input_sha256"]
+                or row["status"] not in {"dead", "cancelled"}
+                or row["result"]
+            ):
+                raise JobError("Only the exact failed or cancelled input can be retried by its current authority.")
+            if row["attempts"] >= MAX_ATTEMPTS:
+                raise JobError("This input exhausted its three-attempt budget. Inspect the failure and prepare a different source; attempt history cannot be reset.")
+            if db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND status IN ('queued','leased')", (person_id,)).fetchone():
+                raise JobError("Another input is already active.")
+            if db.execute("SELECT COUNT(*) FROM people_jobs WHERE status IN ('queued','leased')").fetchone()[0] >= 100:
+                raise JobError("The bounded processing queue is full.", 429)
+            for source in [json.loads(row["manifest"])["input"], *json.loads(row["manifest"]).get("alternates", [])]:
+                store.blob(source["sha256"])
+            db.execute("UPDATE people_jobs SET status='queued',token=NULL,expires=NULL,error=NULL WHERE id=?", (job,))
+            store.authorize(db, job, member, reference)
+            store.event(db, job, "human_retry", member["id"])
+        return jsonify(job_id=job, status="Queued")
+
+    @blueprint.post("/api/people/jobs/<job>/reauthorize")
+    def reauthorize_processing(job):
+        member = human(mutate=True)
+        value = payload({"input_sha256"})
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT tmdb_id FROM people_jobs WHERE id=?", (job,)).fetchone()
+        if not row:
+            abort(404)
+        person_id = row[0]
+        person_owner(person_id, member)
+        verified(person_id)
+        reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
+        with store.transaction() as db:
+            owner = person_owner(person_id, member, db)
+            row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+            if row["status"] != "queued" or row["owner"] != owner["id"] or row["input_sha"] != value["input_sha256"]:
+                raise JobError("Only the exact queued input with its unchanged claim can receive renewed dispatch authority.")
+            manifest = json.loads(row["manifest"])
+            for source in [manifest["input"], *manifest.get("alternates", [])]:
+                store.blob(source["sha256"])
+            store.authorize(db, job, member, reference)
+            store.event(db, job, "dispatch_authority_renewed", member["id"])
+        return jsonify(job_id=job, status="Queued", owner_preserved=True, original_dispatcher_preserved=True)
+
+    @blueprint.get("/api/people/jobs/<job>/outputs/<kind>")
+    def processing_output(job, kind):
+        member = human()
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT owner,result FROM people_jobs WHERE id=?", (job,)).fetchone()
+        if not row or kind not in {"original", "transparent"}:
+            abort(404)
+        if not member["maintainer"] and member["id"] != row["owner"]:
+            abort(403)
+        if not row["result"] or kind not in json.loads(row["result"])["outputs"]:
+            raise JobError("This job has no completed output.")
+        sha = json.loads(row["result"])["outputs"][kind]["sha256"]
+        data = store.blob(sha)
+        validate_image(data, kind)
+        return send_file(io.BytesIO(data), mimetype="image/jpeg" if kind == "original" else "image/png", max_age=0)
+
+    def reviewable_job(job):
+        member = human()
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+            if not row:
+                abort(404)
+            if row["owner"] != member["id"] and not member["maintainer"]:
+                abort(403)
+            sources = store.candidates(db, row)
+        return row, sources
+
+    @blueprint.get("/api/people/jobs/<job>/review")
+    def processing_result_review(job):
+        row, sources = reviewable_job(job)
+        manifest = json.loads(row["manifest"])
+        result = json.loads(row["result"]) if row["result"] else None
+        # Deliberate projection: never return account IDs, OAuth references or
+        # arbitrary worker-added evidence fields to the review interface.
+        return jsonify(
+            job_id=job,
+            tmdb_id=row["tmdb_id"],
+            processing_policy=manifest.get("processing_policy"),
+            original_source=sources[0],
+            sources=result.get("sources", sources) if result else sources,
+            selected_source_sha256=result["evidence"].get("selected_input_sha256") if result else None,
+            source_changed=result.get("source_changed", False) if result else False,
+            candidate_evaluations=result["evidence"].get("candidate_evaluations", []) if result else [],
+            outcome=result.get("outcome") if result else None,
+            outputs=result["outputs"] if result else {},
+            revision=result["revision"] if result else None,
+            approval_binding=result.get("approval_binding") if result else None,
+            approved=False,
+            published=False,
+        )
+
+    @blueprint.get("/api/people/jobs/<job>/sources/<sha>")
+    def processing_source_preview(job, sha):
+        _row, sources = reviewable_job(job)
+        if not any(source["sha256"] == sha for source in sources):
+            abort(404)
+        data = store.blob(sha)
+        info = validate_image(data)
+        return send_file(io.BytesIO(data), mimetype="image/jpeg" if info["format"] == "JPEG" else "image/png", max_age=0)
+
+    @blueprint.get("/api/people/jobs/<job>/history")
+    def processing_history(job):
+        member = human()
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT j.owner,s.actor,s.name,s.owner_name FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id WHERE j.id=?", (job,)).fetchone()
+            if not row:
+                abort(404)
+            if row["owner"] != member["id"] and not member["maintainer"]:
+                abort(403)
+            names = {worker["id"]: worker["name"] for worker in db.execute("SELECT id,name FROM people_workers")}
+            for actor in db.execute("SELECT actor,name FROM people_job_authorizations WHERE job=?", (job,)):
+                names[actor["actor"]] = actor["name"]
+            names[row["owner"]] = row["owner_name"] or "Claimant"
+            names[row["actor"]] = row["name"] or "Original dispatcher"
+            events = [
+                {"occurred": event["occurred"], "event": event["event"], "actor": names.get(event["actor"], "Verified operator")}
+                for event in db.execute("SELECT occurred,event,actor FROM people_job_events WHERE job=? ORDER BY id DESC LIMIT 100", (job,))
+            ]
+        return jsonify(events=events)
+
+    @blueprint.get("/api/people/tmdb-<int:person_id>/processing")
+    def individual_processing(person_id):
+        member = human()
+        owner = person_owner(person_id, member)
+        with store.transaction(read=True) as db:
+            rows = db.execute(
+                "SELECT j.*,s.name AS submitter_name,s.owner_name FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id WHERE j.tmdb_id=? ORDER BY j.created DESC LIMIT 50",
+                (person_id,),
+            ).fetchall()
+        return jsonify(tmdb_id=person_id, claimant=owner["name"], jobs=[job_summary(row, owner["name"]) for row in rows])

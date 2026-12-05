@@ -1,0 +1,559 @@
+"""Focused human-console tests; fake workers, no models or publication."""
+
+import io
+import json
+import sqlite3
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
+from threading import Barrier
+from urllib.error import HTTPError
+
+import pytest
+
+from logscan_web import people_processing, support
+from logscan_web.discord_oauth import token_payload
+from logscan_web.people_jobs import JobError, PeopleJobStore
+from test_people_jobs import FakeWorker, image_bytes, service as queue_service
+from test_people_candidates import evaluation
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch):
+    return queue_service.__wrapped__(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def console(service, monkeypatch):
+    app, store, availability = service
+    state = {"roles": {"999": ["54321"]}, "removed": set()}
+
+    def discord(path, *, data=None, headers=None):
+        identity = headers["Authorization"].removeprefix("Bearer access-")
+        if identity in state["removed"]:
+            raise HTTPError("https://discord.com", 404, "unavailable", {}, None)
+        return {"roles": state["roles"].get(identity, []), "user": {"id": identity, "username": "Maintainer" if identity == "999" else "Contributor"}}
+
+    monkeypatch.setattr(support, "_discord_request", discord)
+    monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda person: image_bytes())
+    return app, store, availability, state
+
+
+def login(app, identity="999"):
+    client = app.test_client()
+    sid = app.extensions["discord_oauth"].create(
+        {"id": identity, "username": "Member"},
+        app.config,
+        token_payload(
+            {"token_type": "Bearer", "access_token": "access-" + identity, "refresh_token": "refresh-" + identity, "expires_in": 3600, "scope": "identify guilds.members.read"}
+        ),
+    )
+    with client.session_transaction() as cookie:
+        cookie.update(discord_oauth=sid, people_csrf="fixture-csrf")
+    return client, {"X-CSRF-Token": "fixture-csrf"}
+
+
+def add_person(store, person_id, owner="111"):
+    store.people.upsert({"key": f"tmdb-{person_id}", "tmdb_id": person_id, "name": f"Person {person_id}", "tmdb_profile_path": "/verified.jpg"})
+    if owner:
+        store.people.claim(f"tmdb-{person_id}", {"id": owner, "name": "Claimant"})
+
+
+def review(client, headers, ids=(777,), stages=None):
+    return client.post("/api/people/processing/review", json={"ids": list(ids), "stages": stages or {}}, headers=headers)
+
+
+def submit(client, headers, reviewed, key=None):
+    return client.post("/api/people/processing/submit", json={"review_id": reviewed.json["review_id"], "idempotency_key": key or uuid.uuid4().hex}, headers=headers)
+
+
+def test_maintainer_dispatch_preserves_owner_and_records_dispatcher(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    assert reviewed.status_code == 200 and reviewed.json["people"][0]["eligible"]
+    assert not store.status(777)  # Review never queues or grants approval.
+    response = submit(client, headers, reviewed)
+    assert response.status_code == 200 and response.json["people"][0]["status"] == "Queued"
+    assert store.people.ownership([777])[777]["owner"]["id"] == "111"
+    with store.transaction(read=True) as db:
+        assert tuple(db.execute("SELECT owner,actor FROM people_jobs JOIN people_job_submitters ON people_jobs.id=job").fetchone()) == ("111", "999")
+    inventory = client.get("/api/people/processing").json
+    assert inventory["people"][0]["job"]["submitted_by"] == "Maintainer"
+    assert inventory["people"][0]["job"]["owner_name"] == "Owner"
+    assert "grant_reference" not in json.dumps(inventory) and '"999"' not in json.dumps(inventory) and '"111"' not in json.dumps(inventory)
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    assert "owner" not in lease["manifest"] and "access-" not in json.dumps(lease)
+    assert worker.result().json["approved"] is False
+    assert client.get("/api/people/processing").json["people"][0]["job"]["status"] == "Completed"
+
+
+@pytest.mark.parametrize("mode", ["automatic_recovery", "strict_source"])
+def test_review_binds_explicit_policy_and_admission_cannot_silently_change_it(console, mode):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = client.post("/api/people/processing/review", json={"ids": [777], "stages": {}, "processing_mode": mode}, headers=headers)
+    assert reviewed.status_code == 200 and reviewed.json["people"][0]["processing_mode"] == mode
+    response = submit(client, headers, reviewed)
+    assert response.status_code == 200
+    saved = store.status(777)[0]
+    assert saved["manifest"]["processing_policy"]["mode"] == mode
+    assert saved["manifest"]["processing_policy"]["max_candidates"] == (1 if mode == "strict_source" else 13)
+    assert store.people.ownership([777])[777]["owner"]["id"] == "111"
+    assert client.post("/api/people/processing/review", json={"ids": [777], "stages": {}, "processing_mode": "arbitrary"}, headers=headers).status_code == 400
+
+
+def test_source_substitution_review_binds_previews_provenance_qa_and_output_hashes(console, monkeypatch):
+    from logscan_web import people_sources
+    from logscan_web.people_jobs import digest
+
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    original_sha = lease["manifest"]["input"]["sha256"]
+    alternative = image_bytes(color="red")
+    selected_sha = digest(alternative)
+    monkeypatch.setattr(people_sources, "verified_tmdb_source", lambda *args: alternative)
+    assert (
+        worker.client.post(f"/api/people-worker/jobs/{worker.job}/candidates", json={"path": "/verified.jpg", "sha256": selected_sha}, headers=worker.attempt_headers).status_code
+        == 200
+    )
+    evaluations = [evaluation(original_sha), evaluation(selected_sha, accepted=True)]
+    result = worker.result(selected_input_sha256=selected_sha, candidate_evaluations=evaluations)
+    assert result.status_code == 200
+    data = client.get(f"/api/people/jobs/{worker.job}/review").json
+    assert data["source_changed"] and data["original_source"]["sha256"] == original_sha
+    assert data["selected_source_sha256"] == selected_sha
+    assert data["candidate_evaluations"] == evaluations
+    assert data["sources"][1]["provenance"]["path"] == "/verified.jpg"
+    assert data["approval_binding"]["output_sha256"] == {kind: info["sha256"] for kind, info in data["outputs"].items()}
+    assert data["revision"] == result.json["result"]["revision"] and not data["approved"] and not data["published"]
+    assert client.get(f"/api/people/jobs/{worker.job}/sources/{selected_sha}").data == alternative
+    assert client.get(f"/api/people/jobs/{worker.job}/sources/{'0' * 64}").status_code == 404
+    assert app.test_client().get(f"/api/people/jobs/{worker.job}/review").status_code == 401
+    outsider, _ = login(app, "222")
+    assert outsider.get(f"/api/people/jobs/{worker.job}/review").status_code == 403
+    assert outsider.get(f"/api/people/jobs/{worker.job}/sources/{selected_sha}").status_code == 403
+    assert "grant_reference" not in json.dumps(data) and '"111"' not in json.dumps(data) and '"999"' not in json.dumps(data)
+
+
+def test_exhausted_quality_has_review_evidence_no_previews_and_no_infrastructure_retry(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    manifest = lease["manifest"]
+    sha = manifest["input"]["sha256"]
+    evidence = {
+        "job_id": worker.job,
+        "attempt": 1,
+        "tmdb_id": 777,
+        "input_sha256": sha,
+        "manifest_sha256": lease["manifest_sha256"],
+        "contract": manifest["contract"],
+        "models": manifest["models"],
+        "selected_input_sha256": None,
+        "output_sha256": {},
+        "processing_outcome": "exhausted",
+        "candidate_evaluations": [evaluation(sha)],
+    }
+    result = worker.client.post(f"/api/people-worker/jobs/{worker.job}/result", data={"evidence": json.dumps(evidence)}, headers=worker.attempt_headers)
+    assert result.status_code == 200
+    summary = client.get("/api/people/processing").json["people"][0]["job"]
+    assert summary["status"] == "Requires review" and summary["attempts"] == 1
+    data = client.get(f"/api/people/jobs/{worker.job}/review").json
+    assert data["outcome"] == "exhausted" and data["outputs"] == {} and data["selected_source_sha256"] is None
+    assert client.get(f"/api/people/jobs/{worker.job}/outputs/original").status_code == 409
+    assert client.post(f"/api/people/jobs/{worker.job}/retry", json={"input_sha256": sha}, headers=headers).status_code == 409
+    assert not review(client, headers).json["people"][0]["eligible"]
+    staged = client.post("/api/people/tmdb-777/processing/source", data={"source": (io.BytesIO(image_bytes(color="red")), "new.jpg")}, headers=headers)
+    refreshed = client.post("/api/people/processing/review", json={"ids": [777], "stages": {"777": staged.json["stage_id"]}}, headers=headers)
+    assert refreshed.json["people"][0]["eligible"]
+
+
+def test_contributor_individual_work_is_own_claim_only_and_console_is_private(console):
+    app, store, _, _ = console
+    owner, headers = login(app, "111")
+    outsider, other_headers = login(app, "222")
+    assert app.test_client().get("/api/people/processing").status_code == 401
+    assert owner.get("/api/people/processing").status_code == 403
+    assert outsider.get("/api/people/tmdb-777/processing").status_code == 403
+    assert owner.get("/api/people/tmdb-777/processing").status_code == 200
+    assert not review(outsider, other_headers).json["people"][0]["eligible"]
+    assert submit(owner, headers, review(owner, headers)).json["people"][0]["status"] == "Queued"
+    assert store.status(777)[0]["status"] == "queued"
+
+
+def test_csrf_identity_spoofing_and_worker_identity_are_rejected(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    assert review(client, {}).status_code == 403
+    assert client.post("/api/people/processing/review", json={"ids": [777], "stages": {}, "maintainer": True}, headers=headers).status_code == 400
+    worker = FakeWorker(app, store)
+    assert worker.client.get("/api/people/processing", headers=worker.headers).status_code == 401
+    assert worker.client.post("/api/people/processing/submit", json={}, headers=worker.headers).status_code == 403
+
+
+@pytest.mark.parametrize("ids", [[], [777, 777], [True], ["777"], list(range(1, 22))])
+def test_batch_identity_and_size_bounds(console, ids):
+    client, headers = login(console[0])
+    assert review(client, headers, ids).status_code == 400
+
+
+def test_partial_admission_is_durable_and_same_key_never_duplicates(console):
+    app, store, _, _ = console
+    add_person(store, 778)
+    client, headers = login(app)
+    reviewed = review(client, headers, [777, 778])
+    # A real canonical-record change after review invalidates just that person.
+    store.people.delete("tmdb-778")
+    key = uuid.uuid4().hex
+    first = submit(client, headers, reviewed, key)
+    assert first.json["people"][0]["status"] == "Queued" and first.json["people"][1]["status"] == 409
+    assert submit(client, headers, reviewed, key).json == first.json
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_jobs").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM people_processing_batch_items").fetchone()[0] == 2
+    other = review(client, headers, [777])
+    assert submit(client, headers, other, key).status_code == 409
+
+
+def test_concurrent_same_batch_has_one_job_and_one_outcome(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    barrier = Barrier(2)
+    key = uuid.uuid4().hex
+    with client.session_transaction() as cookie:
+        saved = dict(cookie)
+
+    def perform(_):
+        independent = app.test_client()
+        with independent.session_transaction() as cookie:
+            cookie.update(saved)
+        barrier.wait(timeout=10)
+        return submit(independent, headers, reviewed, key)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(perform, range(2)))
+    assert responses[0].status_code == responses[1].status_code == 200
+    assert responses[0].json == responses[1].json
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_jobs").fetchone()[0] == db.execute("SELECT COUNT(*) FROM people_processing_batch_items").fetchone()[0] == 1
+
+
+def test_review_expiry_cross_account_and_owner_change_are_fenced(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    owner, owner_headers = login(app, "111")
+    assert submit(owner, owner_headers, reviewed).status_code == 409
+    with store.transaction() as db:
+        db.execute("UPDATE people_claims SET discord_id='222' WHERE tmdb_id=777")
+    result = submit(client, headers, reviewed)
+    assert result.json["people"][0]["status"] == 409 and not store.status(777)
+    with store.transaction() as db:
+        db.execute("UPDATE people_processing_reviews SET expires=0")
+    assert submit(client, headers, reviewed).status_code == 409
+
+
+@pytest.mark.parametrize("status", ["unknown", "present"])
+def test_inventory_unknown_or_complete_cannot_admit(console, status):
+    app, store, availability, _ = console
+    availability["primary"]["status"] = availability["transparent"]["status"] = status
+    client, headers = login(app)
+    checked = review(client, headers)
+    assert not checked.json["people"][0]["eligible"] and not store.status(777)
+
+
+def test_inventory_change_after_review_requires_new_review(console):
+    app, store, availability, _ = console
+    client, headers = login(app)
+    checked = review(client, headers)
+    availability["primary"]["revision"] = "changed"
+    response = submit(client, headers, checked)
+    assert response.json["people"][0]["status"] == 409 and not store.status(777)
+
+
+def test_role_revocation_and_membership_removal_block_dispatch_and_leasing(console):
+    app, store, _, state = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    state["roles"]["999"] = []
+    assert submit(client, headers, reviewed).json["people"][0]["status"] == 403
+    state["roles"]["999"] = ["54321"]
+    assert submit(client, headers, review(client, headers)).json["people"][0]["status"] == "Queued"
+    worker = FakeWorker(app, store)
+    state["roles"]["999"] = []
+    assert worker.poll().json["held"] == "dispatch_authority_denied" and store.status(777)[0]["attempts"] == 0
+    state["removed"].add("999")
+    assert worker.poll().json["held"] == "membership_denied"
+
+
+def test_different_maintainer_can_recover_revoked_dispatch_without_rewriting_audit(console):
+    app, store, _, state = console
+    client, headers = login(app)
+    submitted = submit(client, headers, review(client, headers))
+    job = submitted.json["people"][0]["job_id"]
+    sha = store.status(777)[0]["manifest"]["input"]["sha256"]
+    with client.session_transaction() as cookie:
+        sid = cookie["discord_oauth"]
+    app.extensions["discord_oauth"].delete(sid)
+    worker = FakeWorker(app, store)
+    assert worker.poll().json["held"] == "reauthorization_required"
+    state["roles"]["998"] = ["54321"]
+    replacement, replacement_headers = login(app, "998")
+    route = f"/api/people/jobs/{job}/reauthorize"
+    assert replacement.post(route, json={"input_sha256": sha}).status_code == 403
+    assert replacement.post(route, json={"input_sha256": "wrong"}, headers=replacement_headers).status_code == 409
+    assert replacement.post(route, json={"input_sha256": sha}, headers=replacement_headers).status_code == 200
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT actor FROM people_job_submitters WHERE job=?", (job,)).fetchone()[0] == "999"
+        assert db.execute("SELECT actor FROM people_job_authorizations WHERE job=?", (job,)).fetchone()[0] == "998"
+        assert db.execute("SELECT owner FROM people_jobs WHERE id=?", (job,)).fetchone()[0] == "111"
+        assert db.execute("SELECT actor FROM people_job_events WHERE job=? AND event='dispatch_authority_renewed'", (job,)).fetchone()[0] == "998"
+    with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
+        with store.transaction() as db:
+            db.execute("UPDATE people_job_submitters SET actor='998' WHERE job=?", (job,))
+    assert worker.lease()["attempt"] == 1
+    assert replacement.post(f"/api/people/jobs/{job}/cancel", json={}, headers=replacement_headers).status_code == 200
+    assert worker.result().status_code == 403
+    history = replacement.get(f"/api/people/jobs/{job}/history")
+    assert history.status_code == 200 and any(item["event"] == "dispatch_authority_renewed" for item in history.json["events"])
+    assert all(item["actor"] not in {"111", "998", "999", worker.id} for item in history.json["events"])
+
+
+def test_queue_upgrade_backfills_original_dispatcher_from_immutable_admission(console):
+    app, store, _, state = console
+    client, headers = login(app)
+    job = submit(client, headers, review(client, headers)).json["people"][0]["job_id"]
+    # Isolated fixture representing #130 before its additive console table.
+    with store.transaction() as db:
+        db.execute("DROP TABLE people_job_submitters")
+    upgraded = PeopleJobStore(store.people.transactions.root)
+    state["roles"]["998"] = ["54321"]
+    replacement, replacement_headers = login(app, "998")
+    sha = upgraded.status(777)[0]["manifest"]["input"]["sha256"]
+    assert replacement.post(f"/api/people/jobs/{job}/reauthorize", json={"input_sha256": sha}, headers=replacement_headers).status_code == 200
+    with upgraded.transaction(read=True) as db:
+        assert db.execute("SELECT actor FROM people_job_submitters WHERE job=?", (job,)).fetchone()[0] == "999"
+        assert db.execute("SELECT owner FROM people_jobs WHERE id=?", (job,)).fetchone()[0] == "111"
+
+
+def test_maintainer_logout_is_not_revocation_of_existing_dispatch(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    response = submit(client, headers, review(client, headers))
+    assert response.json["people"][0]["status"] == "Queued"
+    with client.session_transaction() as cookie:
+        sid = cookie["discord_oauth"]
+    app.extensions["discord_oauth"].end_session(sid)
+    assert client.get("/api/people/processing").status_code == 401
+    worker = FakeWorker(app, store)
+    assert worker.lease()["attempt"] == 1
+
+
+def test_decoding_concurrency_is_bounded(console):
+    from logscan_web.people_jobs import IMAGE_SLOTS, validate_image
+
+    assert IMAGE_SLOTS.acquire(blocking=False) and IMAGE_SLOTS.acquire(blocking=False)
+    try:
+        with pytest.raises(JobError, match="busy"):
+            validate_image(image_bytes())
+    finally:
+        IMAGE_SLOTS.release()
+        IMAGE_SLOTS.release()
+
+
+def test_expired_lease_is_fenced_before_dispatch_authentication_failure(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    worker = FakeWorker(app, store)
+    worker.lease()
+    with client.session_transaction() as cookie:
+        sid = cookie["discord_oauth"]
+    app.extensions["discord_oauth"].delete(sid)
+    with store.transaction() as db:
+        db.execute("UPDATE people_jobs SET expires=0")
+    assert worker.poll().json["held"] == "reauthorization_required"
+    assert store.status(777)[0]["status"] == "queued" and store.status(777)[0]["attempts"] == 1
+    assert worker.result().status_code == 403
+
+
+def test_staged_sources_are_private_bounded_and_integrity_checked(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    response = client.post("/api/people/tmdb-777/processing/source", data={"source": (io.BytesIO(image_bytes()), "../../ignored.jpg")}, headers=headers)
+    assert response.status_code == 201
+    stage_id, sha = response.json["stage_id"], response.json["sha256"]
+    route = f"/api/people/processing/sources/{stage_id}"
+    assert client.get(route).headers["Cache-Control"] == "private, no-store"
+    other, _ = login(app, "111")
+    assert other.get(route).status_code == 404
+    assert app.test_client().get(route).status_code == 401
+    assert review(other, {"X-CSRF-Token": "fixture-csrf"}, stages={"777": stage_id}).json["people"][0]["eligible"] is False
+    (store.root / sha).write_bytes(b"tampered")
+    assert client.get(route).status_code == 409
+    assert not review(client, headers, stages={"777": stage_id}).json["people"][0]["eligible"]
+
+
+def test_malformed_upload_and_url_override_are_rejected(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    path = "/api/people/tmdb-777/processing/source"
+    assert client.post(path, json={"source": "tmdb", "url": "http://127.0.0.1"}, headers=headers).status_code == 400
+    assert client.post(path, data={"source": (io.BytesIO(b"bad"), "source.png")}, headers=headers).status_code == 422
+    assert not store.status(777)
+
+
+def test_cancel_and_explicit_retry_fence_previous_lease(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    response = submit(client, headers, review(client, headers))
+    job = response.json["people"][0]["job_id"]
+    worker = FakeWorker(app, store)
+    worker.lease()
+    assert client.post(f"/api/people/jobs/{job}/cancel", json={}, headers=headers).status_code == 200
+    assert worker.result().status_code == 403
+    sha = store.status(777)[0]["manifest"]["input"]["sha256"]
+    assert client.post(f"/api/people/jobs/{job}/retry", json={"input_sha256": "wrong"}, headers=headers).status_code == 409
+    assert client.post(f"/api/people/jobs/{job}/retry", json={"input_sha256": sha}, headers=headers).status_code == 200
+    assert worker.lease()["attempt"] == 2
+    assert worker.result().status_code == 200
+    assert client.post(f"/api/people/jobs/{job}/retry", json={"input_sha256": sha}, headers=headers).status_code == 409
+    assert client.get(f"/api/people/jobs/{job}/outputs/original").status_code == 200
+    other, _ = login(app, "222")
+    assert other.get(f"/api/people/jobs/{job}/outputs/original").status_code == 403
+
+
+def test_manual_retry_cannot_reset_or_exceed_worker_attempt_budget(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    response = submit(client, headers, review(client, headers))
+    job = response.json["people"][0]["job_id"]
+    with store.transaction() as db:
+        db.execute("UPDATE people_jobs SET status='dead',attempts=3 WHERE id=?", (job,))
+    sha = store.status(777)[0]["manifest"]["input"]["sha256"]
+    result = client.post(f"/api/people/jobs/{job}/retry", json={"input_sha256": sha}, headers=headers)
+    assert result.status_code == 409 and "three-attempt" in result.json["error"]
+    assert store.status(777)[0]["attempts"] == 3
+
+
+def test_pagination_filters_and_select_all_span_filtered_pages(console):
+    app, store, _, _ = console
+    for number in range(778, 805):
+        add_person(store, number)
+    client, _ = login(app)
+    first = client.get("/api/people/processing?claim=claimed").json
+    second = client.get("/api/people/processing?claim=claimed&page=2").json
+    selected = client.get("/api/people/processing?claim=claimed&select_all=1").json
+    assert first["total"] == selected["total"] == 28 and len(first["people"]) == 25 and len(second["people"]) == 3
+    assert set(selected["ids"]) == {person["tmdb_id"] for person in first["people"] + second["people"]}
+    assert client.get("/api/people/processing?q=804").json["total"] == 1
+    assert client.get("/api/people/processing?claim=unclaimed").json["total"] == 0
+    assert client.get("/api/people/processing?status=Processing").json["total"] == 0
+    assert client.get("/api/people/processing?page=bad").status_code == 400
+    assert client.get("/api/people/processing?claim=claimed&claim=unclaimed").status_code == 400
+
+
+def test_selection_cap_is_enforced_server_side(console, monkeypatch):
+    app, store, _, _ = console
+    add_person(store, 778)
+    monkeypatch.setattr(people_processing, "MAX_SELECTION", 1)
+    client, _ = login(app)
+    assert client.get("/api/people/processing?select_all=1").status_code == 413
+
+
+def test_completed_batch_replay_and_inspection_survive_review_expiry(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    key = uuid.uuid4().hex
+    first = submit(client, headers, reviewed, key)
+    with store.transaction() as db:
+        db.execute("UPDATE people_processing_reviews SET expires=0")
+    assert submit(client, headers, reviewed, key).json == first.json
+    inspection = client.get(f"/api/people/processing/batches/{key}")
+    assert inspection.status_code == 200 and inspection.json["complete"]
+    other, _ = login(app, "222")
+    assert other.get(f"/api/people/processing/batches/{key}").status_code == 403
+
+
+def test_preview_does_not_repeat_discord_authorization_per_thumbnail(console, monkeypatch):
+    app, _, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    stage_id = reviewed.json["people"][0]["stage_id"]
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Unexpected Discord lookup for own private preview")))
+    assert client.get(f"/api/people/processing/sources/{stage_id}").status_code == 200
+
+
+def test_storage_failure_never_acknowledges_or_partially_commits_person(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    with monkeypatch.context() as context:
+        original = PeopleJobStore.event
+
+        def event(db, job, action, actor):
+            if action == "reviewed_batch_admitted":
+                raise sqlite3.OperationalError("injected fault")
+            original(db, job, action, actor)
+
+        context.setattr(PeopleJobStore, "event", staticmethod(event))
+        key = uuid.uuid4().hex
+        assert submit(client, headers, reviewed, key).status_code == 503
+    assert not store.status(777)
+    assert submit(client, headers, reviewed, key).json["people"][0]["status"] == "Queued"
+
+
+class ImageResponse:
+    status = 200
+
+    def __init__(self, data, url, content_type="image/jpeg"):
+        self.stream = io.BytesIO(data)
+        self.url = url
+        self.headers = Message()
+        self.headers["Content-Type"] = content_type
+        self.headers["Content-Length"] = str(len(data))
+
+    def geturl(self):
+        return self.url
+
+    def read1(self, maximum):
+        return self.stream.read(maximum)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
+def test_fixed_tmdb_import_rejects_paths_redirects_types_and_overflow(monkeypatch):
+    calls = []
+    url = "https://image.tmdb.org/t/p/original/verified.jpg"
+
+    def open_image(req, timeout):
+        calls.append(req.full_url)
+        return ImageResponse(image_bytes(), req.full_url)
+
+    monkeypatch.setattr(people_processing, "urlopen", open_image)
+    assert people_processing.import_tmdb_profile({"profile_path": "/verified.jpg"}) == image_bytes()
+    for path in ("http://localhost/image.jpg", "/../private.jpg", "//127.0.0.1/a.jpg", "/x.jpg?url=bad"):
+        with pytest.raises(JobError):
+            people_processing.import_tmdb_profile({"profile_path": path})
+    assert calls == [url]
+    for response in (ImageResponse(image_bytes(), "http://127.0.0.1/private"), ImageResponse(image_bytes(), url, "text/html"), ImageResponse(b"bad", url)):
+        monkeypatch.setattr(people_processing, "urlopen", lambda *a, **kw: response)
+        with pytest.raises(JobError):
+            people_processing.import_tmdb_profile({"profile_path": "/verified.jpg"})
+    monkeypatch.setattr(people_processing, "MAX_IMAGE_BYTES", 128)
+    monkeypatch.setattr(people_processing, "urlopen", open_image)
+    with pytest.raises(JobError, match="limit"):
+        people_processing.import_tmdb_profile({"profile_path": "/verified.jpg"})
