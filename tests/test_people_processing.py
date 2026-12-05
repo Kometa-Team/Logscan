@@ -15,6 +15,7 @@ from logscan_web import people_processing, support
 from logscan_web.discord_oauth import token_payload
 from logscan_web.people_jobs import JobError, PeopleJobStore
 from test_people_jobs import FakeWorker, image_bytes, service as queue_service
+from test_people_candidates import evaluation
 
 
 @pytest.fixture
@@ -86,6 +87,92 @@ def test_maintainer_dispatch_preserves_owner_and_records_dispatcher(console):
     assert "owner" not in lease["manifest"] and "access-" not in json.dumps(lease)
     assert worker.result().json["approved"] is False
     assert client.get("/api/people/processing").json["people"][0]["job"]["status"] == "Completed"
+
+
+@pytest.mark.parametrize("mode", ["automatic_recovery", "strict_source"])
+def test_review_binds_explicit_policy_and_admission_cannot_silently_change_it(console, mode):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = client.post("/api/people/processing/review", json={"ids": [777], "stages": {}, "processing_mode": mode}, headers=headers)
+    assert reviewed.status_code == 200 and reviewed.json["people"][0]["processing_mode"] == mode
+    response = submit(client, headers, reviewed)
+    assert response.status_code == 200
+    saved = store.status(777)[0]
+    assert saved["manifest"]["processing_policy"]["mode"] == mode
+    assert saved["manifest"]["processing_policy"]["max_candidates"] == (1 if mode == "strict_source" else 13)
+    assert store.people.ownership([777])[777]["owner"]["id"] == "111"
+    assert client.post("/api/people/processing/review", json={"ids": [777], "stages": {}, "processing_mode": "arbitrary"}, headers=headers).status_code == 400
+
+
+def test_source_substitution_review_binds_previews_provenance_qa_and_output_hashes(console, monkeypatch):
+    from logscan_web import people_sources
+    from logscan_web.people_jobs import digest
+
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    original_sha = lease["manifest"]["input"]["sha256"]
+    alternative = image_bytes(color="red")
+    selected_sha = digest(alternative)
+    monkeypatch.setattr(people_sources, "verified_tmdb_source", lambda *args: alternative)
+    assert (
+        worker.client.post(f"/api/people-worker/jobs/{worker.job}/candidates", json={"path": "/verified.jpg", "sha256": selected_sha}, headers=worker.attempt_headers).status_code
+        == 200
+    )
+    evaluations = [evaluation(original_sha), evaluation(selected_sha, accepted=True)]
+    result = worker.result(selected_input_sha256=selected_sha, candidate_evaluations=evaluations)
+    assert result.status_code == 200
+    data = client.get(f"/api/people/jobs/{worker.job}/review").json
+    assert data["source_changed"] and data["original_source"]["sha256"] == original_sha
+    assert data["selected_source_sha256"] == selected_sha
+    assert data["candidate_evaluations"] == evaluations
+    assert data["sources"][1]["provenance"]["path"] == "/verified.jpg"
+    assert data["approval_binding"]["output_sha256"] == {kind: info["sha256"] for kind, info in data["outputs"].items()}
+    assert data["revision"] == result.json["result"]["revision"] and not data["approved"] and not data["published"]
+    assert client.get(f"/api/people/jobs/{worker.job}/sources/{selected_sha}").data == alternative
+    assert client.get(f"/api/people/jobs/{worker.job}/sources/{'0' * 64}").status_code == 404
+    assert app.test_client().get(f"/api/people/jobs/{worker.job}/review").status_code == 401
+    outsider, _ = login(app, "222")
+    assert outsider.get(f"/api/people/jobs/{worker.job}/review").status_code == 403
+    assert outsider.get(f"/api/people/jobs/{worker.job}/sources/{selected_sha}").status_code == 403
+    assert "grant_reference" not in json.dumps(data) and '"111"' not in json.dumps(data) and '"999"' not in json.dumps(data)
+
+
+def test_exhausted_quality_has_review_evidence_no_previews_and_no_infrastructure_retry(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    manifest = lease["manifest"]
+    sha = manifest["input"]["sha256"]
+    evidence = {
+        "job_id": worker.job,
+        "attempt": 1,
+        "tmdb_id": 777,
+        "input_sha256": sha,
+        "manifest_sha256": lease["manifest_sha256"],
+        "contract": manifest["contract"],
+        "models": manifest["models"],
+        "selected_input_sha256": None,
+        "output_sha256": {},
+        "processing_outcome": "exhausted",
+        "candidate_evaluations": [evaluation(sha)],
+    }
+    result = worker.client.post(f"/api/people-worker/jobs/{worker.job}/result", data={"evidence": json.dumps(evidence)}, headers=worker.attempt_headers)
+    assert result.status_code == 200
+    summary = client.get("/api/people/processing").json["people"][0]["job"]
+    assert summary["status"] == "Requires review" and summary["attempts"] == 1
+    data = client.get(f"/api/people/jobs/{worker.job}/review").json
+    assert data["outcome"] == "exhausted" and data["outputs"] == {} and data["selected_source_sha256"] is None
+    assert client.get(f"/api/people/jobs/{worker.job}/outputs/original").status_code == 409
+    assert client.post(f"/api/people/jobs/{worker.job}/retry", json={"input_sha256": sha}, headers=headers).status_code == 409
+    assert not review(client, headers).json["people"][0]["eligible"]
+    staged = client.post("/api/people/tmdb-777/processing/source", data={"source": (io.BytesIO(image_bytes(color="red")), "new.jpg")}, headers=headers)
+    refreshed = client.post("/api/people/processing/review", json={"ids": [777], "stages": {"777": staged.json["stage_id"]}}, headers=headers)
+    assert refreshed.json["people"][0]["eligible"]
 
 
 def test_contributor_individual_work_is_own_claim_only_and_console_is_private(console):

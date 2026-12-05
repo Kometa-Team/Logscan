@@ -24,8 +24,10 @@ console diff. Existing CI filters PR bases to `main`, so qualify this branch by
 dispatching the existing CI workflow explicitly, checking its exact head SHA.
 No workflow, event policy or repository setting needs to change.
 
-The separate worker retains the exact `source-only-1000x1500-v1` manifest and
-outbound HTTPS endpoints. No inbound connection to Unraid is required. Logscan
+The separate worker retains the `source-only-1000x1500-v1` pixel outputs; new jobs
+require manifest version 2 and the candidate-recovery capability described in
+`PEOPLE_WORKERS.md`. Existing three-input workers are not compatible. Outbound
+HTTPS endpoints remain the transport; no inbound connection to Unraid is required. Logscan
 does not contain DDColor/BiRefNet, model weights or a rendering studio. Workers
 receive no Discord credentials, browser secrets or GitHub publication credentials.
 
@@ -59,6 +61,37 @@ after one day. Expiration removes eligibility, not underlying evidence or files;
 there is no new destructive cleanup. Admission rechecks current authorization,
 TMDb identity/name, both canonical inventories, claim ownership, source hash and
 existing jobs. A changed claim or inventory requires another review.
+
+The photograph policy is explicitly reviewed with the source: **Automatic
+recovery** is the default and permits the worker to evaluate up to twelve
+alternatives after the original fails required QA. **Strict source** forbids
+replacement. Changing the policy invalidates the current review. Dispatch copies
+only the server-held reviewed policy, not a client override. TMDb identity is the
+person, not a promise that the initial photograph will be selected.
+
+**Review processing evidence** shows the submitted photograph/hash, final selected
+photograph/hash, an explicit substitution explanation, every evaluated candidate
+with exact-person provenance and acceptance/rejection reasons, QA findings, final
+Original JPEG/Transparent PNG previews, immutable result revision and the exact
+source/output hash binding required for any later approval. Sources and outputs
+are private, job-scoped and hash-verified. No arbitrary URL is rendered or fetched.
+Head-chop findings refer to checks after background removal; face/crop remains the
+existing report-only diagnostic. An unavailable detector is disclosed as such.
+Model/QA testimony is untrusted evidence for the Maintainer, not attestation.
+
+If all evaluated candidates fail, **Requires review** preserves evidence without
+a selected defective photograph or output pair. This is separate from **Failed**
+infrastructure attempts. There is no infrastructure retry button for a finalized
+quality result; inspect it and stage a different source for fresh review instead.
+Candidate rejection does not consume another of the three worker attempts.
+Completed still means processed, never approved or published. These increments
+do not implement an approval/publication endpoint.
+
+The console requires the updated #130 contract. Logscan can roll out with no AI
+worker connected, but cannot be declared end-to-end ready until the separate
+Defaults-Image-Creation adapter implements v2, stops its last-defective-candidate
+fallback, discovers by immutable TMDb ID, and is qualified with real models and
+Unraid cancellation/recovery over HTTPS. Neither server PR deploys that worker.
 There are at most 120 unexpired staged sources and 30 unexpired reviews per
 submitter, alongside the existing 2 GiB shared artifact-storage budget.
 

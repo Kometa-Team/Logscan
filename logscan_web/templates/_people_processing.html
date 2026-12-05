@@ -7,7 +7,7 @@
   <form id="processing-filters" class="processing-toolbar">
     <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>
     <label>Claim<select id="processing-claim"><option value="all">All</option><option value="claimed">Claimed</option><option value="unclaimed">Unclaimed</option></select></label>
-    <label>Queue<select id="processing-status"><option value="all">All</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Failed</option><option>Cancelled</option></select></label>
+    <label>Queue<select id="processing-status"><option value="all">All</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option>Failed</option><option>Cancelled</option></select></label>
     <label>Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
     <button type="submit" class="secondary-button">Filter</button>
     <button id="processing-refresh" type="button" class="secondary-button">Refresh status</button>
@@ -22,6 +22,8 @@
   <div id="processing-rows" class="processing-rows"></div>
   <nav class="processing-toolbar" aria-label="Processing pages"><button id="processing-prev" type="button" class="secondary-button">Previous</button><output id="processing-page"></output><button id="processing-next" type="button" class="secondary-button">Next</button></nav>
   <p>Choose uploaded JPEG/PNG sources below, or review to import the current profile resolved by TMDb. Saved inventory is a hint; review and dispatch independently verify both canonical repositories. Selection is limited to 100; admission runs in batches of 20.</p>
+  <label>Photograph policy<select id="processing-mode"><option value="automatic_recovery">Automatic recovery (default)</option><option value="strict_source">Strict source — never substitute</option></select></label>
+  <p>Automatic recovery may replace the submitted photograph if quality checks fail, using up to twelve eligible TMDb alternatives for the exact person. Strict source returns a quality failure for review instead. Candidate checks share one worker execution attempt. Results show the original and selected sources, hashes and each candidate decision.</p>
   <button id="processing-review" type="button" class="secondary-button">Review selected requests</button>
   <section id="processing-review-panel" aria-labelledby="processing-review-title" hidden>
     <h3 id="processing-review-title">Review before submitting</h3>

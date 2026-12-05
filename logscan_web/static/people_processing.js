@@ -134,6 +134,43 @@
         link.target = "_blank"; link.rel = "noopener"; area.append(link);
       }
     }
+    if (["Completed", "Requires review"].includes(job.status)) {
+      const evidence = node("section", undefined, "processing-result-review");
+      area.append(button("Review processing evidence", async () => {
+        const data = await api(`/api/people/jobs/${job.id}/review`);
+        evidence.replaceChildren();
+        const explanation = data.source_changed
+          ? "The worker replaced the submitted photograph after quality rejection. Compare the original and final sources and every decision below."
+          : data.outcome === "succeeded" ? "The submitted photograph passed the required quality checks."
+            : "No photograph was accepted. Recovery exhausted or requires review; no defective output was selected.";
+        evidence.append(node("p", explanation), node("p", "Worker QA is evidence for review, never Maintainer approval or publication."));
+        function sourcePreview(label, source) {
+          if (!source) return;
+          const figure = node("figure");
+          const image = node("img"); image.src = `/api/people/jobs/${job.id}/sources/${source.sha256}`; image.alt = label; image.loading = "lazy";
+          figure.append(node("figcaption", label), image, node("code", source.sha256)); evidence.append(figure);
+        }
+        sourcePreview("Originally submitted photograph", data.original_source);
+        sourcePreview("Final selected source photograph", data.sources.find((source) => source.sha256 === data.selected_source_sha256));
+        const list = node("ol");
+        for (const item of data.candidate_evaluations) {
+          const source = data.sources.find((candidate) => candidate.sha256 === item.source_sha256);
+          const origin = source?.provenance;
+          const line = node("li");
+          line.append(node("p", `${origin?.kind || "Submitted source"} · TMDb ${origin?.tmdb_id || data.tmdb_id}${origin?.path ? ` · ${origin.path}` : ""}`), node("code", item.source_sha256), node("p", `${item.decision}: ${item.reason.replaceAll("_", " ")}`));
+          line.append(node("p", Object.entries(item.qa).map(([key, value]) => `${key === "head_chop" ? "head chop after background removal" : key === "face_crop" ? "face/crop diagnostic (report-only)" : key}: ${value}`).join(" · ")));
+          list.append(line);
+        }
+        evidence.append(node("h3", "Evaluated photographs (worker-reported QA)"), list);
+        for (const kind of ["original", "transparent"]) {
+          if (!data.outputs[kind]) continue;
+          const figure = node("figure"); const image = node("img"); image.src = `/api/people/jobs/${job.id}/outputs/${kind}`;
+          image.alt = kind === "original" ? "Final Original JPEG" : "Final Transparent PNG"; image.loading = "lazy";
+          figure.append(node("figcaption", image.alt), image, node("code", data.outputs[kind].sha256)); evidence.append(figure);
+        }
+        evidence.append(node("p", `Immutable revision: ${data.revision}`), node("p", "Any later approval must bind this revision and its exact original source, selected source and output hashes."), node("code", JSON.stringify(data.approval_binding)));
+      }), evidence);
+    }
   }
   function render() {
     const container = element("rows"); container.replaceChildren();
@@ -147,7 +184,7 @@
       }
       title.append(node("strong", `${person.name} · TMDb ${person.tmdb_id}`));
       card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"} · ${person.job?.status || "Not queued"}`), node("p", person.source_readiness || "Upload or current TMDb profile import available at review."));
-      if (person.job) card.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
+      if (person.job) card.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
       card.append(sourceUpload(person)); jobActions(card, person.job); container.append(card);
     });
     element("page").textContent = individual ? "Your claimed request" : `Page ${page} of ${totalPages}`;
@@ -177,7 +214,7 @@
     const current = generation;
     for (const group of chunks(ids)) {
       const staged = Object.fromEntries(group.filter((id) => stages.has(id)).map((id) => [id, stages.get(id)]));
-      const result = await post("/api/people/processing/review", { ids: group, stages: staged });
+      const result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery" });
       if (!member || current !== generation) throw new Error("Verification changed. Review again after verifying Discord membership.");
       reviews.push({ ...result, key: crypto.randomUUID() });
       result.people.forEach((person) => {
@@ -187,6 +224,7 @@
           const image = node("img"); image.src = `/api/people/processing/sources/${person.stage_id}`; image.alt = `Selected source for ${person.name}`; image.loading = "lazy";
           card.append(node("p", `Claimant: ${person.claimant} · Source: ${person.origin}`), image, node("code", person.sha256));
           card.append(node("p", `Original JPEG: ${person.inventory.primary.status} · Transparent PNG: ${person.inventory.transparent.status}`));
+          card.append(node("p", person.processing_mode === "strict_source" ? "Strict source: never replace this photograph." : "Automatic recovery: quality failure may select another verified TMDb photograph. Review all source changes in the result."));
         } else card.append(node("p", `Not eligible: ${person.error}`));
         container.append(card);
       });
@@ -218,6 +256,7 @@
   element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`/api/people/processing?${query}`); selected.add(data.ids); invalidate(); render(); }));
   element("clear").addEventListener("click", () => { selected.clear(); invalidate(); render(); });
   element("review").addEventListener("click", () => run(reviewSelected));
+  element("mode").addEventListener("change", () => { invalidate(); sync(); });
   element("submit").addEventListener("click", () => run(submitReviewed));
   element("back").addEventListener("click", () => { invalidate(); sync(); });
   window.PeopleProcessing = {

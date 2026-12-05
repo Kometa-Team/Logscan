@@ -143,3 +143,45 @@ test("exhausted inputs offer no retry that would exceed the preserved worker con
   assert.equal(children.some((item) => item.textContent === "Retry exact input"), false);
   assert.ok(children.some((item) => item.textContent.includes("budget exhausted")));
 });
+
+test("strict-source choice is reviewed server-side and changing it invalidates an earlier review", async () => {
+  const h = harness((path) => path.endsWith("/review") ? reviewed : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  h.get("mode").value = "strict_source";
+  await h.click("review");
+  assert.equal(JSON.parse(h.calls.at(-1).options.body).processing_mode, "strict_source");
+  h.get("mode").value = "automatic_recovery";
+  h.get("mode").events.change();
+  assert.equal(h.get("review-panel").hidden, true);
+  assert.equal(h.get("submit").disabled, true);
+});
+
+test("result review explains substitution and shows exact sources, candidate QA and output previews", async () => {
+  const original = { sha256: "a".repeat(64), provenance: { kind: "submitted", tmdb_id: 777 } };
+  const selected = { sha256: "b".repeat(64), provenance: { kind: "tmdb", tmdb_id: 777, path: "/different.jpg" } };
+  const result = { tmdb_id: 777, outcome: "succeeded", source_changed: true, original_source: original, selected_source_sha256: selected.sha256, sources: [original, selected], revision: "exact-revision", approval_binding: { selected_source_sha256: selected.sha256 }, outputs: { original: { sha256: "c".repeat(64) }, transparent: { sha256: "d".repeat(64) } }, candidate_evaluations: [{ source_sha256: original.sha256, decision: "rejected", reason: "head_chop", qa: { head_chop: "failed", face_crop: "unavailable" } }, { source_sha256: selected.sha256, decision: "accepted", reason: "qa_passed", qa: { head_chop: "passed" } }] };
+  const h = harness((path) => path.endsWith("/review") ? result : { ...listed, people: [{ ...person, job: { id: "job", status: "Completed", attempts: 1 } }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await card.children.find((item) => item.textContent === "Review processing evidence").events.click();
+  function all(element) { return [element, ...element.children.flatMap(all)]; }
+  const content = all(card);
+  assert.ok(content.some((item) => item.textContent.includes("replaced the submitted photograph")));
+  assert.ok(content.some((item) => item.textContent.includes("head chop after background removal: failed")));
+  assert.ok(content.some((item) => item.textContent.includes("report-only): unavailable")));
+  assert.ok(content.some((item) => item.textContent === original.sha256));
+  assert.ok(content.some((item) => item.textContent === selected.sha256));
+  for (const suffix of [`sources/${original.sha256}`, `sources/${selected.sha256}`, "outputs/original", "outputs/transparent"]) {
+    assert.ok(content.some((item) => item.src === `/api/people/jobs/job/${suffix}`));
+  }
+  assert.ok(content.some((item) => item.textContent.includes("Any later approval must bind")));
+  assert.equal(h.calls.some((call) => call.path.includes("approve") || call.path.includes("publish")), false);
+});
+
+test("quality exhaustion offers review evidence rather than infrastructure retry or defective output", async () => {
+  const h = harness(() => ({ ...listed, people: [{ ...person, job: { id: "job", status: "Requires review", attempts: 1 } }] }));
+  h.ui.authorization(verified); await h.click("open");
+  const children = h.get("rows").children[0].children;
+  assert.ok(children.some((item) => item.textContent === "Review processing evidence"));
+  assert.equal(children.some((item) => item.textContent === "Retry exact input" || item.textContent === "View original"), false);
+});

@@ -15,14 +15,14 @@ from flask import abort, current_app, jsonify, request, send_file, session
 
 from .discord_avatar import NoRedirect
 from .people_images import tmdb_image_path
-from .people_jobs import MAX_ATTEMPTS, MAX_IMAGE_BYTES, JobError, digest, encoded, validate_image
+from .people_jobs import MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
 from .support import discord_session_user
 
 MAX_BATCH = 20
 MAX_SELECTION = 100
 REVIEW_SECONDS = 600
 STAGE_SECONDS = 86400
-STATES = {"queued": "Queued", "leased": "Processing", "processed": "Completed", "dead": "Failed", "cancelled": "Cancelled"}
+STATES = {"queued": "Queued", "leased": "Processing", "processed": "Completed", "requires_review": "Requires review", "dead": "Failed", "cancelled": "Cancelled"}
 urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
 
 
@@ -143,6 +143,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             "name": manifest["name"],
             "tmdb_id": row["tmdb_id"],
             "result_revision": result["revision"] if result else None,
+            "processing_mode": manifest.get("processing_policy", {}).get("mode", "legacy"),
+            "processing_outcome": result.get("outcome") if result else None,
+            "source_changed": result.get("source_changed", False) if result else False,
             "approved": False,
             "published": False,
         }
@@ -260,7 +263,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     @blueprint.post("/api/people/processing/review")
     def review_processing():
         member = human(mutate=True)
-        value = payload({"ids", "stages"})
+        value = request.get_json(silent=True)
+        if not isinstance(value, dict) or not {"ids", "stages"} <= set(value) <= {"ids", "stages", "processing_mode"}:
+            raise JobError("Provide selected people, staged sources and an optional processing mode.", 400)
+        mode = value.get("processing_mode", "automatic_recovery")
+        if not isinstance(mode, str) or mode not in PROCESSING_MODES:
+            raise JobError("Choose automatic_recovery or strict_source.", 400)
         ids, stages = value["ids"], value["stages"]
         if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_BATCH or any(type(key) is not int or not 0 < key < 2**31 for key in ids) or len(set(ids)) != len(ids):
             raise JobError(f"Review between 1 and {MAX_BATCH} distinct TMDb IDs.", 400)
@@ -288,6 +296,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 if not stage_id:
                     stage_id = stage(person_id, member, import_tmdb_profile(person), "tmdb")
                 source = stage_record(stage_id, person_id, member)
+                with store.transaction(read=True) as db:
+                    quality_result = db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status='requires_review'", (person_id, source["sha"])).fetchone()
+                if quality_result:
+                    raise JobError(
+                        "This exact source already requires quality review. Inspect its evidence and stage a different photograph; infrastructure retry cannot replace that result."
+                    )
                 item = {
                     "tmdb_id": person_id,
                     "name": person["name"],
@@ -296,6 +310,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "inventory": identity,
                     "stage_id": stage_id,
                     "sha": source["sha"],
+                    "processing_mode": mode,
                 }
                 items.append(item)
                 public.append(
@@ -308,6 +323,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                         "stage_id": stage_id,
                         "origin": source["origin"],
                         "inventory": identity,
+                        "processing_mode": mode,
                     }
                 )
             except JobError as error:
@@ -368,7 +384,16 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                         outcomes.append(json.loads(done[0]))
                         continue
                     person_owner(person_id, member, db)
-                    job, created = store.admit(person, member, data, availability, grant_reference=reference, expected_owner=item["owner"], connection=db)
+                    job, created = store.admit(
+                        person,
+                        member,
+                        data,
+                        availability,
+                        grant_reference=reference,
+                        expected_owner=item["owner"],
+                        connection=db,
+                        processing_mode=item.get("processing_mode", "automatic_recovery"),
+                    )
                     state = db.execute("SELECT status FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
                     outcome = {"tmdb_id": person_id, "job_id": job, "created": created, "status": STATES[state]}
                     db.execute("INSERT INTO people_processing_batch_items VALUES (?,?,?)", (batch, person_id, encoded(outcome)))
@@ -463,12 +488,56 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             abort(404)
         if not member["maintainer"] and member["id"] != row["owner"]:
             abort(403)
-        if not row["result"]:
+        if not row["result"] or kind not in json.loads(row["result"])["outputs"]:
             raise JobError("This job has no completed output.")
         sha = json.loads(row["result"])["outputs"][kind]["sha256"]
         data = store.blob(sha)
         validate_image(data, kind)
         return send_file(io.BytesIO(data), mimetype="image/jpeg" if kind == "original" else "image/png", max_age=0)
+
+    def reviewable_job(job):
+        member = human()
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+            if not row:
+                abort(404)
+            if row["owner"] != member["id"] and not member["maintainer"]:
+                abort(403)
+            sources = store.candidates(db, row)
+        return row, sources
+
+    @blueprint.get("/api/people/jobs/<job>/review")
+    def processing_result_review(job):
+        row, sources = reviewable_job(job)
+        manifest = json.loads(row["manifest"])
+        result = json.loads(row["result"]) if row["result"] else None
+        # Deliberate projection: never return account IDs, OAuth references or
+        # arbitrary worker-added evidence fields to the review interface.
+        return jsonify(
+            job_id=job,
+            tmdb_id=row["tmdb_id"],
+            processing_policy=manifest.get("processing_policy"),
+            original_source=sources[0],
+            sources=result.get("sources", sources) if result else sources,
+            selected_source_sha256=result["evidence"].get("selected_input_sha256") if result else None,
+            source_changed=result.get("source_changed", False) if result else False,
+            candidate_evaluations=result["evidence"].get("candidate_evaluations", []) if result else [],
+            outcome=result.get("outcome") if result else None,
+            outputs=result["outputs"] if result else {},
+            revision=result["revision"] if result else None,
+            approval_binding=result.get("approval_binding") if result else None,
+            approved=False,
+            published=False,
+        )
+
+    @blueprint.get("/api/people/jobs/<job>/sources/<sha>")
+    def processing_source_preview(job, sha):
+        _row, sources = reviewable_job(job)
+        if not any(source["sha256"] == sha for source in sources):
+            abort(404)
+        data = store.blob(sha)
+        info = validate_image(data)
+        return send_file(io.BytesIO(data), mimetype="image/jpeg" if info["format"] == "JPEG" else "image/png", max_age=0)
 
     @blueprint.get("/api/people/jobs/<job>/history")
     def processing_history(job):
