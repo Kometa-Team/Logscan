@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from logscan_web.storage import PeopleStore, TMDbFindCacheStore
+from logscan_web.people_images import PEOPLE_IMAGE_STYLES
 
 
 class Response:
@@ -47,9 +48,10 @@ def service(tmp_path, monkeypatch):
         if url.hostname == "raw.githubusercontent.com":
             if state.get("posters_present"):
                 repository = url.path.split("/")[2]
-                extension = "png" if repository.endswith("-transparent") else "jpg"
+                style = next(item for item in PEOPLE_IMAGE_STYLES if item.repository == repository)
+                extension = style.extensions[0]
                 return Response(
-                    f"# Kometa People Images (1 Images)\n* [Kosuke Suzuki](https://raw.githubusercontent.com/Kometa-Team/{repository}/master/K/Images/Kosuke%20Suzuki.{extension})\n"
+                    f"# Kometa People Images (1 Images)\n* [Kosuke Suzuki](https://raw.githubusercontent.com/Kometa-Team/{repository}/{style.branch}/K/Images/Kosuke%20Suzuki{extension})\n"
                 )
             return Response("# Kometa People Images (0 Images)\n")
         assert url.hostname == "api.themoviedb.org", request.full_url

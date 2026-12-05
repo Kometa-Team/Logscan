@@ -200,9 +200,9 @@ startup and hourly thereafter.
 The `/people` page combines missing People Posters found in uploaded logs with
 IMDb StarMeter and TMDb trending people. Each person carries `missing`, `trending`,
 or both source tags and is de-duplicated by TMDb person ID, with a normalized-name
-fallback for unresolved identities. A confirmed missing image in any supported
-style keeps the person actionable, even when their primary image exists. The
-missing obligation completes only when every applicable style is verified present;
+fallback for unresolved identities. A confirmed missing image in either canonical
+source repository keeps the person actionable. The
+missing obligation completes only when both canonical source images are verified present;
 independent trending sources remain available. Filters and exports use the same union.
 Set `TMDB_API_KEY` so the service can resolve people and load profile images.
 
@@ -210,26 +210,47 @@ Search by a person's name or exact numeric TMDb ID, including people outside
 the current queue. Name searches offer up to 20 TMDb identities before selection.
 Search results reuse the People card: the TMDb image is visible, and the seven
 Kometa styles are collapsed with previews, original-image links, and explicit
-missing or unavailable states. Select **Request poster** when at least one style
+missing or unavailable states. Select **Request poster** when at least one canonical source
 is verified missing and usable TMDb profile artwork is verified. If TMDb has no
 suitable image, the card links to Google Image Search and the person's TMDb
 profile-image page so a visitor can find and submit a portrait before requesting
-a poster. Failed verification also prevents a new request. **Already requested**
-applies to everyone once a manual request exists for that TMDb ID. Signing in or
-changing Discord accounts does not create another request or change the original
-attribution. Existing requester and discovery history is retained.
+a poster. Failed verification also prevents a new request. **Add my request**
+records another submission for an existing canonical TMDb item. Every accepted
+submission has its own durable event, even from the same account or anonymously.
+The first requester's attribution and all existing discovery history are retained.
 
 Requests join the existing `people.json` records and preserve discovery history.
 Anonymous requests show **Manually Added**; authenticated requests also show
 **Manually Added by** the Discord display name. Discord IDs come from the signed
 OAuth session. Request timestamps and durable requester IDs remain after all
-styles become available. Requests never trigger rendering or publication.
+source images become available. Requests never trigger rendering or publication.
+
+Verified members of `DISCORD_GUILD_ID` are People Contributors and can claim
+unclaimed work. A direct authenticated submission automatically claims an unclaimed
+item; duplicate requests never replace its owner. Anonymous requests, log discoveries
+(including signed-in uploaders) and automated discoveries remain unclaimed.
+Cards show the owner separately from submitters. Claims use immutable Discord user
+IDs, not display names. There is no release or reassignment endpoint in this increment;
+even Maintainers cannot overwrite another claim. Ownership is not artwork approval.
+Public API responses expose owner/requester display names and a submission count,
+not Discord IDs, ownership histories, per-request timestamps or submission events.
+The original IDs and event details remain server-side for authorization and audit.
+
+People mutations require a fresh guild-member lookup using the existing
+`DISCORD_BOT_TOKEN`, plus a signed OAuth identity and session CSRF token.
+Configure the real guild and existing Masters/Support IDs in
+`DISCORD_SUPPORT_ROLE_IDS`; no roles are assigned by Logscan. Those configured roles
+retain People maintenance controls. Missing bot configuration, expired sessions,
+departed/pending members, malformed responses and failed Discord requests deny the
+operation. Cached support access and browser fields cannot authorize People changes.
+The existing support-console authentication remains compatible. Public browsing
+and anonymous direct submission do not require Discord membership.
 
 For processing, select **TMDb Ready** alone and use the existing download button.
 The same `tmdbid|name` export includes qualifying trending, uploaded-log, and manual
 requests once each. Readiness requires verified TMDb artwork and at least one
-verified missing Kometa style. Unknown inventories do not establish readiness or
-completion. Once refreshed inventories verify all seven styles, the person leaves
+verified missing canonical source. Unknown inventories do not establish absence or
+completion. Once refreshed inventories verify both source images, the person leaves
 this processing export automatically; historical request information is retained.
 
 Processing exports also require a name supported by all poster label fonts.
@@ -238,9 +259,31 @@ unsupported names remain visible on the People page for review. Character covera
 comes from the poster fonts recorded in `logscan_web/poster_label_glyphs.json`;
 refresh that data when the renderer's fonts change.
 
-No migration or additional service is required. New request fields are optional
-in existing records. Writes reuse the scan store's SQLite transaction lock and
-atomic JSON replacement. A throttle table is created automatically in the existing
+No additional service is required. Existing records remain readable and are not
+retroactively claimed. Claims, append-only ownership history and submission events
+are initialized at PeopleStore startup in the existing `dedup.sqlite3`. Ordinary
+ownership and backlog reads use read-only connections without schema writes or
+`BEGIN IMMEDIATE`. SQLite `BEGIN IMMEDIATE` and a
+unique TMDb claim key serialize claims across processes. Claims survive backlog
+deletion and rediscovery. Existing JSON attribution is retained rather than fabricated
+into retrospective submission events. Submission metadata, the event and any
+auto-claim commit in one SQLite transaction. A `people_json_pending` row holds
+the committed JSON projection until its atomic, fsynced replacement succeeds.
+Failed database commits change neither JSON nor ownership. Failed JSON writes
+return an error, retaining the committed projection for replay at startup or the
+next backlog access before further metadata changes. Retrying an unacknowledged
+submission may record another event; it cannot steal ownership or lose the first.
+Claims and requests return success only after durable commits and projection.
+Back up **both** `people.json` and `dedup.sqlite3`
+together while the service is stopped. To roll back, stop mutations first and preserve
+the database: older code cannot enforce ownership and must not accept new ownership
+operations. Before downgrading, let the current version finish any pending JSON
+projection and verify `people_json_pending` is empty; if storage recovery fails,
+keep writes disabled and repair storage before reverting. Do not delete the new
+tables or histories during rollback. A pre-upgrade backup restoration is a separate,
+explicit data-loss decision, never an automatic application rollback.
+
+A throttle table is created automatically in the existing
 `dedup.sqlite3`: searches allow 30 per minute; requests allow 10 per ten minutes
 per anonymous address or 30 per authenticated Discord identity. Only hashed
 throttle identities are stored, and expired entries are removed. The request route
@@ -258,12 +301,14 @@ Source and requester tags filter the unified queue. Export keeps one
 existing effect, including the temporary check on trending people.
 
 The authoritative registry is `logscan_web/people_images.py`. It includes
-`People-Images` (primary), `People-Images-bw`, `People-Images-diiivoy`,
+`People-Images-1500` (primary, `main`, JPEG) and
+`People-Images-transparent-1500` (transparent, `main`, PNG) as the only required
+source pair. It also retains historical `People-Images-bw`, `People-Images-diiivoy`,
 `People-Images-diiivoycolor`, `People-Images-rainier`, `People-Images-signature`,
-and `People-Images-transparent`. Their public repository listings were checked
-for the `master` branch and letter/`Images` filename paths; the transparent
-style uses PNG assets and the other styles use JPG assets. Legacy root image
-URLs remain recognized. No person-specific applicability exclusions are
+on `master`. These five styles do not determine source completeness. Old
+`People-Images` and `People-Images-transparent` log URLs remain recognized,
+but cannot satisfy the new source pair. Legacy root image URLs remain recognized.
+No person-specific applicability exclusions are
 currently declared. Compact card details show each style's availability.
 
 The service downloads the seven full repository READMEs concurrently and

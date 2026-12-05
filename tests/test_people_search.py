@@ -40,7 +40,7 @@ def service(tmp_path, monkeypatch):
         module = importlib.import_module("logscan_web.app")
     state = {
         "name": "Lupita Nyong'o",
-        "missing": {"bw"},
+        "missing": {"primary"},
         "unavailable": set(),
         "calls": [],
         "profile": "/profile.jpg",
@@ -60,7 +60,8 @@ def service(tmp_path, monkeypatch):
             if style.key in state["unavailable"]:
                 raise URLError("offline")
             names = ["Trending Person"] + ([] if style.key in state["missing"] else [state["name"]])
-            return Response({"sha": "verified", "truncated": False, "tree": [{"type": "blob", "path": f"P/Images/{name}.jpg"} for name in names]})
+            extension = "png" if style.key == "transparent" else "jpg"
+            return Response({"sha": "verified", "truncated": False, "tree": [{"type": "blob", "path": f"P/Images/{name}.{extension}"} for name in names]})
         if "raw.githubusercontent.com" in url:
             raise URLError("offline")
         if state["tmdb_offline"]:
@@ -79,10 +80,19 @@ def service(tmp_path, monkeypatch):
 
     monkeypatch.setattr(module, "urlopen", urlopen)
 
+    from flask import session
+    from logscan_web import support
+
+    def guild_member(path, **kwargs):
+        user = session.get("discord_user") or session.get("support_user")
+        return {"user": {"id": path.rsplit("/", 1)[1], "username": user["username"]}, "roles": []}
+
+    monkeypatch.setattr(support, "_discord_request", guild_member)
+
     def create():
         with patch("logscan_web.app.threading.Thread"):
             app = module.create_app()
-        app.config.update(TESTING=True)
+        app.config.update(TESTING=True, DISCORD_GUILD_ID="12345", DISCORD_BOT_TOKEN="test-only-token", DISCORD_SUPPORT_ROLE_IDS={"54321"})
         return app
 
     return state, create, tmp_path, module
@@ -121,23 +131,24 @@ def test_selected_search_match_resolves_original_log_record(service, status):
             "provenance_tags": ["Log Upload"],
         }
     )
-    client, headers = visitor(create(), {"id": "requester", "username": "Requester"})
+    client, headers = visitor(create(), {"id": "103", "username": "Requester"})
     # Searching and inspecting a candidate never changes the original identity.
     assert client.get("/api/people/search?q=Lupita+Nyongo").json["choices"]
     assert client.get("/api/people/search?q=777").json["people"][0]["can_add"]
     assert store.get("name-original") == original
-    assert submit(client, headers, source_key="name-original").status_code == 201
+    assert submit(client, headers, source_key="name-original").status_code == 200
     record = store.list()[0]
     assert len(store.list()) == 1 and record["tmdb_id"] == 777 and record["key"] == "tmdb-777"
     assert record["name"] == "Lupita Nyong'o" and record["original_name"] == original["original_name"]
     assert record["tmdb_lookup"]["status"] == "matched" and not record["identity_ambiguous"]
     for field in ("created_at", "log_url", "log_provenance", "source_styles", "detection_reasons"):
         assert record[field] == original[field]
-    assert record["requested_by"] == original["requested_by"] + [{"id": "requester", "name": "Requester"}]
+    assert record["requested_by"] == original["requested_by"] + [{"id": "103", "name": "Requester"}]
     assert record["provenance_tags"] == ["Log Upload", "Manually Added"]
-    assert record["style_availability"]["bw"]["status"] == "missing"
+    assert record["style_availability"]["primary"]["status"] == "missing"
     assert submit(client, headers, source_key="name-original").status_code == 200
-    assert store.list()[0] == record
+    assert store.list()[0]["manual_requests"] == record["manual_requests"]
+    assert len(store.ownership([777])[777]["submission_events"]) == 2
     assert client.get("/api/people?tags=TMDb+verification+pending").json["people"] == []
     assert [item["tmdb_id"] for item in client.get("/api/people?tags=TMDb+Ready").json["people"]] == [777]
 
@@ -145,7 +156,7 @@ def test_selected_search_match_resolves_original_log_record(service, status):
 def test_selected_existing_request_merges_log_history_without_rewriting_requester(service):
     _, create, root, _ = service
     app = create()
-    first, headers = visitor(app, {"id": "first", "username": "First requester"})
+    first, headers = visitor(app, {"id": "101", "username": "First requester"})
     assert submit(first, headers).status_code == 201
     store = PeopleStore(root)
     request = store.list()[0]
@@ -159,12 +170,13 @@ def test_selected_existing_request_merges_log_history_without_rewriting_requeste
             "requested_by": [{"id": "uploader", "name": "Uploader"}],
         }
     )
-    second, headers = visitor(app, {"id": "second", "username": "Second requester"})
+    second, headers = visitor(app, {"id": "102", "username": "Second requester"})
     response = submit(second, headers, source_key=original["key"])
     assert response.status_code == 200 and response.json["already_added"]
     record = store.list()[0]
-    assert len(store.list()) == 1 and record["manual_requests"] == request["manual_requests"]
-    assert record["requested_by"] == request["requested_by"] + original["requested_by"]
+    assert len(store.list()) == 1 and record["manual_requests"][:1] == request["manual_requests"]
+    assert record["manual_requests"][1]["id"] == "102"
+    assert record["requested_by"] == request["requested_by"] + original["requested_by"] + [{"id": "102", "name": "Second requester"}]
     assert record["log_provenance"] == original["log_provenance"]
     assert set(record["provenance_tags"]) == {"Manually Added", "Log Upload"}
 
@@ -219,7 +231,7 @@ def test_concurrent_selections_resolve_source_once(service, same_identity):
 
     with patch.object(PeopleStore, "upsert_with_status", new=concurrent_upsert), ThreadPoolExecutor(max_workers=2) as executor:
         codes = list(executor.map(choose, [777, 777 if same_identity else 778]))
-    assert sorted(codes) == ([200, 201] if same_identity else [201, 409])
+    assert sorted(codes) == ([200, 200] if same_identity else [200, 409])
     assert len(store.list()) == 1 and len(store.list()[0]["manual_requests"]) == 1
 
 
@@ -231,7 +243,7 @@ def test_search_request_ready_export_and_publication_end_to_end(service):
     person = client.get("/api/people/search?q=777").get_json()["people"][0]
     assert person["tmdb_id"] == 777 and person["can_add"]
     assert len(person["style_availability"]) == 7
-    assert person["style_availability"]["bw"]["status"] == "missing"
+    assert person["style_availability"]["primary"]["status"] == "missing"
     assert submit(client, headers).status_code == 201
     ready = client.get("/api/people?tags=TMDb+Ready").get_json()["people"]
     assert [person["tmdb_id"] for person in ready] == [777]
@@ -302,8 +314,8 @@ def test_seven_styles_preview_download_sources_and_request_eligibility(service, 
         item = person["style_availability"][style.key]
         assert item["status"] == ("missing" if style.key in missing else "present")
         if style.key not in missing:
-            assert item["image_url"].startswith(f"https://raw.githubusercontent.com/Kometa-Team/{style.repository}/master/")
-    assert submit(client, headers).status_code == (201 if missing else 409)
+            assert item["image_url"].startswith(f"https://raw.githubusercontent.com/Kometa-Team/{style.repository}/{style.branch}/")
+    assert submit(client, headers).status_code == (201 if missing & {"primary", "transparent"} else 409)
 
 
 def test_unavailable_inventory_never_means_missing_or_complete(service):
@@ -331,7 +343,7 @@ def test_anonymous_duplicate_and_existing_discovery_history(service):
         }
     )
     client, headers = visitor(create())
-    assert submit(client, headers).status_code == 201
+    assert submit(client, headers).status_code == 200
     first = store.list()[0]
     assert submit(client, headers).get_json()["already_added"]
     record = store.list()[0]
@@ -351,8 +363,9 @@ def test_discord_request_stays_requested_for_other_accounts_and_changed_names(se
         response = submit(client, headers)
         assert response.status_code == (201 if name == "First user" else 200)
     record = PeopleStore(root).list()[0]
-    assert len(record["manual_requests"]) == 1 and record["requested_by"] == [{"id": "111", "name": "First user"}]
+    assert len(record["manual_requests"]) == 2 and record["requested_by"] == [{"id": "111", "name": "First user"}, {"id": "222", "name": "Second user"}]
     assert record["manual_requests"][0]["name"] == "First user"
+    assert len(PeopleStore(root).ownership([777])[777]["submission_events"]) == 3
     ready = client.get("/api/people?tags=TMDb+Ready").get_json()["people"][0]
     assert "Manually Added by First user" in ready["provenance_tags"]
     assert client.get("/api/people/export?tags=TMDb+Ready").get_data(as_text=True).splitlines() == ["777|Lupita Nyong'o"]
@@ -365,18 +378,18 @@ def test_anonymous_2011_request_then_discord_login_keeps_original_request(servic
     assert not client.get("/api/people/search?q=2011").get_json()["people"][0]["already_added"]
     response = client.post("/api/people/request", json={"tmdb_id": 2011}, headers=headers)
     assert response.status_code == 201
-    original = (root / "people.json").read_bytes()
+    original = PeopleStore(root).list()[0]["manual_requests"][0]
     with client.session_transaction() as session:
         session.update(discord_user={"id": "111", "username": "Signed in user"}, support_authorized_at=time.time())
     assert client.get("/api/people/search?q=2011").get_json()["people"][0]["already_added"]
     response = client.post("/api/people/request", json={"tmdb_id": 2011}, headers=headers)
-    assert response.status_code == 200 and response.get_json()["message"] == "Already requested"
-    assert (root / "people.json").read_bytes() == original
+    assert response.status_code == 200 and response.get_json()["message"] == "Request recorded"
     record = PeopleStore(root).list()[0]
-    assert record["manual_requests"][0]["id"] is None and not record.get("requested_by")
+    assert record["manual_requests"][0] == original and record["manual_requests"][0]["id"] is None
+    assert record["requested_by"] == [{"id": "111", "name": "Signed in user"}]
     ready = client.get("/api/people?tags=TMDb+Ready").get_json()["people"][0]
     assert "Manually Added" in ready["provenance_tags"]
-    assert not any(tag.startswith("Manually Added by ") for tag in ready["provenance_tags"])
+    assert "Manually Added by Signed in user" in ready["provenance_tags"]
     assert client.get("/api/people/export?tags=TMDb+Ready").get_data(as_text=True).splitlines() == ["2011|Lupita Nyong'o"]
 
 
@@ -395,12 +408,13 @@ def test_existing_requester_history_is_not_rewritten_by_another_manual_request(s
                 "log_url": "/scan/original",
             }
         )
-    original = (root / "people.json").read_bytes()
+    original = store.list()[0]
     client, headers = visitor(create(), {"id": "333", "username": "Other user"})
     assert client.get("/api/people/search?q=777").get_json()["people"][0]["already_added"]
     assert submit(client, headers).status_code == 200
-    assert (root / "people.json").read_bytes() == original
-    assert len(store.list()[0]["manual_requests"]) == 2
+    assert store.list()[0]["manual_requests"][:2] == original["manual_requests"]
+    assert store.list()[0]["requested_by"][:2] == original["requested_by"]
+    assert len(store.list()[0]["manual_requests"]) == 3
 
 
 def test_discord_request_stays_requested_after_logout_and_when_services_are_offline(service):
@@ -412,7 +426,7 @@ def test_discord_request_stays_requested_after_logout_and_when_services_are_offl
     anonymous, anonymous_headers = visitor(create())
     assert anonymous.get("/api/people/search?q=777").get_json()["people"][0]["already_added"]
     state["tmdb_offline"] = True
-    assert submit(anonymous, anonymous_headers).get_json()["already_added"]
+    assert submit(anonymous, anonymous_headers).status_code == 503
     assert (root / "people.json").read_bytes() == original
 
 
@@ -450,8 +464,8 @@ def test_csrf_and_expired_discord_session(service):
     assert submit(client, {"X-CSRF-Token": "é"}).status_code == 403
     with client.session_transaction() as session:
         session["support_authorized_at"] = 0
-    assert submit(client, headers).status_code == 201
-    assert PeopleStore(root).list()[0]["manual_requests"][0]["id"] is None
+    assert submit(client, headers).status_code == 401
+    assert PeopleStore(root).list() == []
 
 
 def test_tmdb_unavailable_and_unknown_id(service):
@@ -529,7 +543,7 @@ def test_legacy_requests_without_artwork_stay_requested_and_join_ready_when_artw
     client, headers = visitor(create())
     person = client.get("/api/people/search?q=777").get_json()["people"][0]
     assert person["already_added"] and not person["can_add"]
-    assert submit(client, headers).get_json()["message"] == "Already requested"
+    assert submit(client, headers).status_code == 409
     assert (root / "people.json").read_bytes() == original
     assert client.get("/api/people/export?tags=TMDb+Ready").data == b""
     state["profile"] = "/new-artwork.jpg"
@@ -681,5 +695,8 @@ def test_concurrent_http_requests_preserve_the_first_person_request(service, aut
         codes = list(executor.map(request, range(6)))
     assert codes.count(201) == 1 and codes.count(200) == 5
     records = PeopleStore(root).list()
-    assert len(records) == 1 and len(records[0]["manual_requests"]) == 1
-    assert len(records[0].get("requested_by", [])) == (1 if authenticated else 0)
+    assert len(records) == 1 and len(records[0]["manual_requests"]) == (6 if authenticated else 1)
+    assert len(records[0].get("requested_by", [])) == (6 if authenticated else 0)
+    state = PeopleStore(root).ownership([777])[777]
+    assert len(state["submission_events"]) == 6
+    assert len(state["ownership_history"]) == (1 if authenticated else 0)
