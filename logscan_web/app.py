@@ -1649,7 +1649,10 @@ def create_app() -> Flask:
             stats["tracking_since"] = started.strftime("%B %d, %Y").replace(" 0", " ")
         except (KeyError, TypeError, ValueError):
             stats["tracking_since"] = "tracking began"
-        support_access = support_session_authorized()
+        # Public People HTML must not block on Discord before its independent
+        # verifier can start. This hint only renders navigation/help; all live
+        # controls and protected routes still obtain current server authority.
+        support_access = support_session_role_hint() if request.endpoint == "people_page" else support_session_authorized()
         support_menu_access = support_access or support_session_role_hint()
         support_refresh_url = None
         if support_menu_access and support_role_refresh_required():
@@ -2276,17 +2279,18 @@ def create_app() -> Flask:
             g.people_optional_member = None
         return g.people_optional_member
 
-    def annotate_ownership(people):
-        member = optional_people_member()
+    def annotate_ownership(people, *, include=True):
+        member = optional_people_member() if include else None
         ownership = people_store.ownership(person.get("tmdb_id") for person in people)
-        stored_ids = {person.get("tmdb_id") for person in people_store.list()} if member else set()
+        stored_ids = {person["tmdb_id"] for person in people_store.list() if valid_person_id(person.get("tmdb_id"))} if member else set()
         for person in people:
             state = ownership.get(person.get("tmdb_id"), {"owner": None, "ownership_history": [], "submission_events": []})
             for key in ("owner", "ownership_visible", "can_claim", "is_owner"):
                 person.pop(key, None)
-            person.update(public_ownership(state, member=member))
+            known_identity = valid_person_id(person.get("tmdb_id"))
+            person.update(public_ownership(state, member=member if known_identity else None))
             person["requested_by"] = [{"name": item["name"]} for item in person.get("requested_by", []) if item.get("name")]
-            if member:
+            if member and known_identity:
                 person["can_claim"] = person.get("tmdb_id") in stored_ids and state["owner"] is None
                 person["is_owner"] = bool(state["owner"] and state["owner"]["id"] == member["id"])
 
@@ -2302,6 +2306,34 @@ def create_app() -> Flask:
         token = session.get("people_csrf", "")
         if not token or not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), token.encode()):
             abort(403)
+
+    def filter_people_ownership(candidates):
+        selection = request.args.get("ownership", "all")
+        if selection not in {"all", "unclaimed", "mine", "others"}:
+            abort(400, description="Choose a supported Ownership filter.")
+        if selection == "all":
+            return candidates
+        member = people_display_member()  # Display-only cache; never mutation authority.
+        states = people_store.ownership(person.get("tmdb_id") for person in candidates)
+
+        def matches(person):
+            if not valid_person_id(person.get("tmdb_id")):
+                return False  # An unresolved identity is not verified unclaimed.
+            owner = states.get(person.get("tmdb_id"), {}).get("owner")
+            return owner is None if selection == "unclaimed" else bool(owner and ((owner["id"] == member["id"]) == (selection == "mine")))
+
+        return [person for person in candidates if matches(person)]
+
+    @app.get("/api/people/ownership")
+    def people_ownership():
+        raw = request.args.get("ids", "")
+        if raw and not re.fullmatch(r"[1-9][0-9]{0,9}(?:,[1-9][0-9]{0,9}){0,24}", raw):
+            return jsonify(error="Provide up to 25 TMDb person IDs."), 400
+        people = [{"tmdb_id": int(value)} for value in dict.fromkeys(raw.split(",")) if value]
+        if any(not valid_person_id(person["tmdb_id"]) for person in people):
+            return jsonify(error="Provide valid TMDb person IDs."), 400
+        annotate_ownership(people)
+        return jsonify(people=people, authorization=people_authorization_status(display=True))
 
     @app.post("/api/people/<person_key>/claim")
     def claim_people_work(person_key):
@@ -2417,10 +2449,19 @@ def create_app() -> Flask:
             analytics.record_people_submitted(1)
         people_loader.invalidate()
         ownership = people_store.ownership([details["id"]])[details["id"]]
-        return jsonify(tmdb_id=details["id"], already_added=not created, message="Request recorded", **public_ownership(ownership, member=user)), 201 if created else 200
+        return jsonify(
+            tmdb_id=details["id"],
+            already_added=not created,
+            message="Request recorded",
+            **public_ownership(ownership, member=user),
+            **({"is_owner": bool(ownership["owner"] and ownership["owner"]["id"] == user["id"])} if user else {}),
+        ), (201 if created else 200)
 
     @app.get("/api/people")
     def people():
+        # Reject invalid filter input before starting expensive discovery work.
+        if request.args.get("ownership", "all") not in {"all", "unclaimed", "mine", "others"}:
+            return jsonify(error="Choose a supported Ownership filter."), 400
         sources = selected_people_sources()
         page = request.args.get("page", default=1, type=int)
         per_page = request.args.get("per_page", default=POPULAR_PEOPLE_PAGE_SIZE, type=int)
@@ -2438,6 +2479,7 @@ def create_app() -> Flask:
             loading["github_authentication"] = github_inventory_cache.authentication_status(bool(app.config["GITHUB_TOKEN"]))
         else:
             base_candidates = people_union(sources)
+        base_candidates = filter_people_ownership(base_candidates)
         available_tags = available_people_tags(base_candidates)
         candidates = filter_people_by_tag(base_candidates, tag_query)
         candidates = filter_people_by_selected_tags(candidates, selected_tags, available_tags)
@@ -2448,8 +2490,9 @@ def create_app() -> Flask:
             return jsonify(error=f"Page must be between 1 and {total_pages}."), 400
         first_index = (page - 1) * per_page
         selected_people = [dict(person) for person in candidates[first_index : first_index + per_page]]
-        annotate_ownership(selected_people)
-        member = optional_people_member()
+        include_ownership = request.args.get("ownership_details") != "omit"
+        annotate_ownership(selected_people, include=include_ownership)
+        member = optional_people_member() if include_ownership else None
         return jsonify(
             people=selected_people,
             page=page,
@@ -2458,16 +2501,17 @@ def create_app() -> Flask:
             per_page=per_page,
             sources=sorted(sources),
             actions_enabled=bool(member and member["maintainer"] and not (background and loading["refreshing"])),
-            authorization=people_authorization_status(display=background),
+            authorization=people_authorization_status(display=background) if include_ownership else None,
             loading=loading,
             tag=tag_query,
             selected_tags=selected_tags,
             available_tags=available_tags,
+            ownership_filter=request.args.get("ownership", "all"),
         )
 
     @app.get("/api/people/export")
     def export_people():
-        base_candidates = people_union(selected_people_sources())
+        base_candidates = filter_people_ownership(people_union(selected_people_sources()))
         available_tags = available_people_tags(base_candidates)
         candidates = filter_people_by_tag(base_candidates, request.args.get("tag", ""))
         candidates = filter_people_by_selected_tags(candidates, request.args.getlist("tags"), available_tags)

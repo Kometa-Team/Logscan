@@ -52,9 +52,10 @@
           }));
           add.textContent = "Request recorded";
           const owner = card.querySelector?.(".people-ownership span");
-          if (owner && data.owner) owner.textContent = `Claimed by ${data.owner.name}`;
+          if (owner && data.owner) owner.textContent = data.is_owner ? "Your claim" : `Claimed by ${data.owner.name}`;
           const claim = card.querySelector?.(".people-ownership button");
           if (claim && data.owner) claim.hidden = true;
+          window.PeopleOwnership?.retry();
           showStatus(data.message, "View result");
           if (sourcePerson) window.location.reload();
         } catch (error) {
