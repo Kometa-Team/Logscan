@@ -25,7 +25,7 @@ authorization transition. This demonstrates the failure mechanism; it does
 completion-specific rule revoking Contributor eligibility. Poster refresh and
 guild verification were unnecessarily coupled by one Discord call per poll.
 
-Only `GET /api/people?background=1` now reuses a successful membership preview
+Read-only People polling and `GET /api/people/ownership` reuse successful verification
 for at most 60 seconds per application process (bounded to 128 sessions).
 Every request still authenticates/decrypts the live grant. The preview is bound
 to the opaque session, access-token fingerprint, OAuth application, guild and
@@ -38,13 +38,44 @@ no client parameter can enable this display cache for a mutation. Membership
 or role removal can remain visible for up to 60 seconds on read-only polling,
 but never authorizes a claim or maintenance action.
 
-When verification temporarily fails, the browser retains only clearly marked
-last-verified ownership details for the same displayed TMDb item. Claim and
-maintenance controls are paused, and no absent ownership field is interpreted
-as an ownership change. Successful re-verification replaces those details with
-current data; anonymous, reauthorization-required and membership-denied states
-clear them. This preview is in page memory only and never supplies mutation
-authority. Guild/refresh HTTP failures log only their stage and numeric status
+The public People HTML no longer waits for a Discord lookup: its existing
+account hint supplies navigation only. The browser requests poster progress
+with `ownership_details=omit`, and independently requests ownership for up to
+25 public TMDb IDs. Existing API callers retain the default annotated response.
+Initial load, Check again and completion use the same independent verifier.
+The old combined request had a 15-second browser deadline while an expired
+token could require several sequential Discord calls with 10-second timeouts.
+A slow/failed initial combined response stopped polling until a manual retry;
+isolated tests reproduce the dependency without attributing it to rate limits.
+Ownership now shows Verifying while pending, retries transient errors without
+restarting poster work, and offers explicit verification/consent actions.
+
+The server reports the preview's **remaining** `valid_for_seconds`; the browser
+deducts the entire request duration and pauses controls when that time expires.
+Poster polls cannot renew it. A fresh check on another user's session cannot
+invalidate this user's preview, while same-session denials still fence late
+responses. Unresolved TMDb identities never become claimable or appear in an
+Unclaimed filter merely because their stored ID is null.
+
+Ownership filters accept only `all`, `unclaimed`, `mine` and `others`; they
+require verified membership and run on the full dataset before tags and
+pagination. Export applies the same filter. Account IDs stay server-side;
+query parameters contain no claimant identity. Bad membership, decryption and
+service failures return no private filtered dataset. The compact verified-only
+badges are Unclaimed, Your claim and Claimed by the display name. Requested by
+continues to describe submission attribution, independently of ownership.
+
+The default image gallery now contains exactly Original (1000×1500 JPEG) and
+Transparent (1000×1500 PNG) under Show source images. Google Image Search is
+separate. Historical inventory/identity metadata stays in the compatible backend
+payload, but historical tiles no longer appear in the default People UI.
+
+When verification expires or fails, ownership details and controls are hidden,
+including prior owner names, and the explicit status remains visible. Unknown
+ownership is never rendered as Unclaimed. Successful re-verification restores
+current details; anonymous, reauthorization-required and membership-denied states
+cannot reuse old receipt fields. This preview is in page memory only and never
+supplies mutation authority. Guild/refresh HTTP failures log only stage and numeric status
 (for example `People guild membership failed: Discord HTTP 429`), allowing
 operators to distinguish observed rate limiting from other causes without
 logging credentials, user IDs or upstream response bodies.
@@ -63,6 +94,7 @@ upstream response bodies or encryption configuration:
 | State | Meaning and next action |
 | --- | --- |
 | `anonymous` | Public browsing and anonymous requests remain available. |
+| `verifying` | Browser is waiting for current ownership verification; claims are paused, and poster checks continue independently. |
 | `verified` | Verified guild member; Contributor is true. Polls identify recent versus current verification. Maintainer reflects configured roles, independently of claim eligibility; mutations always check current roles. |
 | `reauthorization_required` | Missing/expired grant, old identity-only session, revoked credentials or missing consent. Use **Verify Discord membership**, complete consent and retry. |
 | `membership_denied` | Discord reports no current Kometa guild membership, or membership screening is incomplete. Join/complete screening before retrying. |
@@ -77,6 +109,18 @@ not established until the operator checks this safe diagnostic state. A missing
 bot token is irrelevant to this OAuth authorization path.
 
 ## Avatar security and caching
+
+An identity-free live probe of Discord's public default-avatar PNG returned
+HTTP 403 using the previous urllib User-Agent, and HTTP 200 using Logscan's
+application User-Agent (PNG, 256×256, 1268 bytes). The CDN request now sends that
+fixed application header. This confirms a transport defect; it does not prove
+every production fallback has that cause. The authenticated response's private
+`X-Avatar-Status` reports fixed codes such as `available`, `no_custom_avatar`,
+`identity_metadata_missing`, `cdn_http_403`, `invalid_png_header`,
+`image_decode_failed`, `refresh_in_progress` or `credential_storage_unavailable`.
+Failure logs contain only the fixed code, never IDs, CDN URLs, tokens or
+upstream bodies. Missing identity metadata is distinct from a genuinely null
+custom avatar; a legitimate absence still receives the generic PNG.
 
 The header retains its existing layout and uses the same-origin
 `/support/avatar` URL. The endpoint accepts no parameters or account selector,
@@ -107,7 +151,7 @@ or new consent solely to obtain an avatar.
 ## Deployment verification and rollback
 
 No database migration, new OAuth scope, environment variable or encryption key
-is introduced. The application adds the pinned Pillow dependency; rebuild the
+is introduced. The existing pinned Pillow dependency remains unchanged; rebuild the
 normal application image. Keep the existing keyring separate from the persistent
 `/opt/logscan/data` directory and backups as documented in
 [OAUTH_CREDENTIALS.md](OAUTH_CREDENTIALS.md). The operator-confirmed production
@@ -131,6 +175,11 @@ After an operator-approved deployment:
 5. A failed membership lookup must show an explanation and deny mutations.
    Confirm no Discord IDs or CDN URLs appear in HTML, public JSON or avatar
    response headers. Sign out and confirm the avatar is no longer accessible.
+6. Check Ownership All/Unclaimed/Claimed by me/Claimed by others together with
+   tag filters and multiple pages. A Contributor must gain Claim work after
+   initial verification without pressing Check again. Check again must refresh
+   poster data without renewing ownership verification. Compare only safe
+   `authorization.state` and `X-Avatar-Status` codes when reporting problems.
 
 Rollback means restoring the previous application image while retaining the
 same database, volume, OAuth application and keyring. No data rollback is needed:

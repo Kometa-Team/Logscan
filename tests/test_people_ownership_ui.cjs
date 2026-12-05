@@ -1,0 +1,130 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { test } = require("node:test");
+const vm = require("node:vm");
+
+function harness(responses) {
+  const renders = [], calls = [], states = [], timers = new Map(), events = {};
+  let nextTimer = 0;
+  const clock = { now: 0 };
+  class TestDate extends Date { static now() { return clock.now; } }
+  const retry = { addEventListener(name, callback) { this[name] = callback; } };
+  let reloads = 0;
+  const sandbox = vm.createContext({
+    document: { querySelector: () => retry },
+    window: { addEventListener(name, callback) { events[name] = callback; } },
+    renderPeoplePage: (data) => renders.push(data), updatePeopleAuthorization: (state) => states.push(state),
+    loadPeoplePage: () => { reloads += 1; },
+    URLSearchParams, AbortController, Date: TestDate,
+    setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
+    clearTimeout: (id) => timers.delete(id),
+    fetch: async (url, options) => {
+      calls.push({ url, options });
+      const next = responses.shift();
+      const value = await Promise.race([Promise.resolve(next), new Promise((resolve, reject) => options.signal.addEventListener("abort", () => reject(new Error("aborted"))))]);
+      if (value instanceof Error) throw value;
+      return { ok: true, json: async () => value };
+    },
+  });
+  vm.runInContext(readFileSync("logscan_web/static/people_ownership.js", "utf8"), sandbox);
+  return { renders, calls, states, timers, events, clock, retry,
+    show: (data) => sandbox.window.PeopleOwnership.show(data),
+    failure: (state) => sandbox.window.PeopleOwnership.failure(state),
+    settle: () => new Promise(setImmediate),
+    latest: () => renders.at(-1),
+    reloads: () => reloads,
+    async tick(delay) {
+      const [id, entry] = [...timers].find(([, timer]) => timer.delay === delay);
+      timers.delete(id); clock.now += delay; entry.callback(); await new Promise(setImmediate);
+    },
+  };
+}
+
+const page = (overrides = {}) => ({ people: [{ tmdb_id: 703, name: "Person" }], loading: { refreshing: true }, ...overrides });
+const verified = (seconds = 59) => ({ people: [{ tmdb_id: 703, ownership_visible: true, owner: null, can_claim: true }], authorization: { state: "verified", contributor: true, maintainer: false, valid_for_seconds: seconds } });
+
+test("initial ownership verifies without Check again and is independent of every inventory poll", async () => {
+  const h = harness([verified()]);
+  h.show(page());
+  assert.equal(h.latest().authorization.state, "verifying");
+  await h.settle();
+  assert.equal(h.latest().people[0].can_claim, true);
+  assert.equal(h.latest().actions_enabled, false); // Contributor, not Maintainer.
+  for (const refreshing of [true, true, false]) h.show(page({ loading: { refreshing } }));
+  assert.equal(h.calls.length, 1);
+  assert.match(h.calls[0].url, /^\/api\/people\/ownership\?ids=703$/);
+  assert.equal(h.latest().people[0].can_claim, true);
+});
+
+test("slow authorization leaves inventory responsive, then reveals claims without a manual poster refresh", async () => {
+  let resolve;
+  const h = harness([new Promise((done) => { resolve = done; })]);
+  h.show(page()); h.show(page({ loading: { refreshing: false } }));
+  assert.equal(h.latest().authorization.state, "verifying");
+  assert.equal(h.calls.length, 1);
+  resolve(verified()); await h.settle();
+  assert.equal(h.latest().people[0].can_claim, true);
+});
+
+test("verification expiry pauses claims and an intermittent failure retries independently", async () => {
+  const h = harness([verified(2), new Error("offline"), verified()]);
+  h.show(page()); await h.settle();
+  await h.tick(2000);
+  assert.equal(h.latest().authorization.state, "service_unavailable");
+  assert.equal(h.latest().people[0].can_claim, undefined);
+  assert.equal(h.timers.size, 1);
+  await h.tick(10000);
+  assert.equal(h.latest().authorization.state, "verified");
+  assert.equal(h.calls.length, 3);
+});
+
+test("round-trip delay is deducted from the server lifetime and polling never renews it", async () => {
+  let resolve;
+  const h = harness([new Promise((done) => { resolve = done; }), verified()]);
+  h.show(page()); h.clock.now = 10000; resolve(verified(20)); await h.settle();
+  assert([...h.timers.values()].some((entry) => entry.delay === 10000));
+  h.clock.now = 20001; h.show(page()); await h.settle();
+  assert.equal(h.calls.length, 2);
+});
+
+for (const state of ["anonymous", "reauthorization_required", "membership_denied", "credential_storage_unavailable"]) {
+  test(`authorization transition ${state} is explicit and cannot become unclaimed`, async () => {
+    const h = harness([verified(1), { people: [{ tmdb_id: 703 }], authorization: { state } }]);
+    h.show(page()); await h.settle(); await h.tick(1000);
+    assert.equal(h.latest().authorization.state, state);
+    assert.equal(h.latest().people[0].can_claim, undefined);
+    assert.equal(h.latest().people[0].ownership_visible, undefined);
+  });
+}
+
+test("out-of-order responses and page exit cannot restore stale authority", async () => {
+  let resolve;
+  const h = harness([new Promise((done) => { resolve = done; }), { people: [], authorization: { state: "membership_denied" } }]);
+  h.show(page()); h.show(page({ people: [{ tmdb_id: 704 }] })); await h.settle();
+  resolve(verified()); await h.settle();
+  assert.equal(h.latest().authorization.state, "membership_denied");
+  h.events.pagehide();
+  assert.equal(h.timers.size, 0);
+});
+
+test("membership recovery can retry an initially denied private-filter list", async () => {
+  const h = harness([verified()]);
+  await h.retry.click();
+  assert.equal(h.reloads(), 1);
+});
+
+test("a zero-lifetime reply never enables claims even before the first verified render", async () => {
+  const h = harness([verified(0)]);
+  h.show(page()); await h.settle();
+  assert.equal(h.latest().authorization.state, "verifying");
+  assert.equal(h.latest().people[0].can_claim, undefined);
+});
+
+test("a private filter denial erases receipt fields and never reuses its previous subset", async () => {
+  const h = harness([verified()]);
+  h.show(page({ ownership_filter: "unclaimed" })); await h.settle();
+  h.failure({ state: "membership_denied" });
+  assert.equal(h.latest().people.length, 0);
+  h.failure({ state: "service_unavailable" });
+  assert.equal(h.latest().people.length, 0);
+});
