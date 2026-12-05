@@ -138,13 +138,28 @@ function styleAvailability(person) {
 function ownershipControls(person) {
   const area = document.createElement("div");
   area.className = "people-ownership";
+  if (!person.ownership_visible || (!person.owner && !person.can_claim)) {
+    area.hidden = true;
+    return area;
+  }
   const label = document.createElement("span");
-  label.textContent = person.owner ? person.is_owner ? "You own this work" : `Claimed by ${person.owner.name}` : "Unclaimed";
+  label.className = "people-owner-label";
+  label.hidden = !person.owner;
+  function showOwned() {
+    label.hidden = false;
+    label.textContent = "You own this request";
+    const check = document.createElement("i");
+    check.className = "fa-solid fa-check";
+    check.setAttribute("aria-hidden", "true");
+    label.append(check);
+  }
+  if (person.is_owner) showOwned();
+  else if (person.owner) label.textContent = `Claimed by ${person.owner.name}`;
   area.append(label);
   if (person.can_claim) {
     const claim = document.createElement("button");
     claim.type = "button";
-    claim.className = "secondary-button";
+    claim.className = "secondary-button people-claim-button";
     claim.textContent = "Claim work";
     claim.addEventListener("click", async () => {
       claim.disabled = true;
@@ -154,7 +169,7 @@ function ownershipControls(person) {
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || "The claim could not be saved. Refresh People and try again.");
-        label.textContent = "You own this work";
+        showOwned();
         claim.hidden = true;
       } catch (error) {
         alert(error.message);

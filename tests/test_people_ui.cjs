@@ -97,25 +97,64 @@ function descendants(element, predicate) {
 }
 
 test("claim controls send only CSRF and the canonical item, and failures preserve ownership", async () => {
-  const harness = searchHarness([{ owner: { id: "111", name: "Owner" } }, { error: "Already claimed" }]);
+  const harness = searchHarness([{ owner: { name: "Owner" }, ownership_visible: true }, { error: "Already claimed" }]);
   const alerts = [];
   harness.sandbox.alert = (message) => alerts.push(message);
-  const controls = harness.sandbox.ownershipControls({ tmdb_id: 777, can_claim: true });
+  const controls = harness.sandbox.ownershipControls({ tmdb_id: 777, ownership_visible: true, can_claim: true });
   const button = controls.children[1];
   await button.events.click();
-  assert.equal(controls.children[0].textContent, "You own this work");
+  assert.equal(controls.children[0].textContent, "You own this request");
+  assert.equal(controls.children[0].children[0].attributes["aria-hidden"], "true");
   assert.equal(button.hidden, true);
   assert.equal(harness.calls[0][0], "/api/people/tmdb-777/claim");
   assert.equal(harness.calls[0][1].body, "{}");
   assert.equal(harness.calls[0][1].headers["X-CSRF-Token"], "server-token");
-  const racing = harness.sandbox.ownershipControls({ tmdb_id: 777, can_claim: true });
+  const racing = harness.sandbox.ownershipControls({ tmdb_id: 777, ownership_visible: true, can_claim: true });
   await racing.children[1].events.click();
-  assert.equal(racing.children[0].textContent, "Unclaimed");
+  assert.equal(racing.children[0].hidden, true);
   assert.equal(racing.children[1].disabled, false);
   assert.deepEqual(alerts, ["Already claimed"]);
-  const owned = harness.sandbox.ownershipControls({ owner: { id: "222", name: "<script>Other</script>" } });
+  const owned = harness.sandbox.ownershipControls({ ownership_visible: true, owner: { name: "<script>Other</script>" } });
   assert.equal(owned.children.length, 1);
   assert.equal(owned.children[0].textContent, "Claimed by <script>Other</script>");
+});
+
+test("anonymous and unverified cards hide all ownership even with stale claim fields", () => {
+  const harness = searchHarness([]);
+  for (const person of [{}, { ownership_visible: false }, { can_claim: true, owner: { name: "Private owner" }, is_owner: true }]) {
+    const area = harness.sandbox.ownershipControls(person);
+    assert.equal(area.hidden, true);
+    assert.equal(area.children.length, 0);
+  }
+});
+
+for (const role of ["Contributor", "Maintainer"]) {
+  test(`verified ${role} sees one compact claim button without an Unclaimed line`, () => {
+    const harness = searchHarness([]);
+    const area = harness.sandbox.ownershipControls({ ownership_visible: true, can_claim: true });
+    assert.equal(area.children[0].hidden, true);
+    const button = area.children[1];
+    assert.equal(button.textContent, "Claim work");
+    assert.match(button.className, /people-claim-button/);
+    assert.equal(descendants(area, (node) => node.textContent === "Unclaimed").length, 0);
+  });
+}
+
+test("verified owner sees request ownership and a subtle decorative check", () => {
+  const harness = searchHarness([]);
+  const area = harness.sandbox.ownershipControls({ ownership_visible: true, owner: { name: "Owner" }, is_owner: true });
+  assert.equal(area.children.length, 1);
+  assert.equal(area.children[0].textContent, "You own this request");
+  assert.equal(area.children[0].children[0].className, "fa-solid fa-check");
+  assert.equal(area.children[0].children[0].attributes["aria-hidden"], "true");
+});
+
+test("verified nonowner sees only the claimant display name without claim controls", () => {
+  const harness = searchHarness([]);
+  const area = harness.sandbox.ownershipControls({ ownership_visible: true, owner: { name: "Another member" }, is_owner: false });
+  assert.equal(area.children.length, 1);
+  assert.equal(area.children[0].textContent, "Claimed by Another member");
+  assert.equal(descendants(area, (node) => node.tag === "button").length, 0);
 });
 
 function searchPerson(status = "incomplete", alreadyAdded = false) {

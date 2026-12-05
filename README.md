@@ -229,11 +229,16 @@ Verified members of `DISCORD_GUILD_ID` are People Contributors and can claim
 unclaimed work. A direct authenticated submission automatically claims an unclaimed
 item; duplicate requests never replace its owner. Anonymous requests, log discoveries
 (including signed-in uploaders) and automated discoveries remain unclaimed.
-Cards show the owner separately from submitters. Claims use immutable Discord user
+Cards show ownership only to currently verified guild members: eligible unclaimed
+records offer **Claim work**, the owner sees **You own this request**, and other
+members see **Claimed by** the display name. Anonymous visitors and failed or
+unavailable membership checks see no ownership section or claim controls.
+Claims use immutable Discord user
 IDs, not display names. There is no release or reassignment endpoint in this increment;
 even Maintainers cannot overwrite another claim. Ownership is not artwork approval.
-Public API responses expose owner/requester display names and a submission count,
-not Discord IDs, ownership histories, per-request timestamps or submission events.
+Public API responses expose requester display names and a submission count;
+owner display names and claim eligibility require current guild verification.
+Responses never expose Discord IDs, ownership histories, per-request timestamps or submission events.
 The original IDs and event details remain server-side for authorization and audit.
 
 People mutations require a fresh guild-member lookup using the existing
