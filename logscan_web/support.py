@@ -53,6 +53,12 @@ def people_session_member() -> dict:
     if hasattr(g, "people_member"):
         return g.people_member
     user = discord_session_user()
+    g.people_member = people_guild_member(user)
+    return g.people_member
+
+
+def people_guild_member(user: dict | None) -> dict:
+    """Independently verify a stored owner as well as a signed-in contributor."""
     if not isinstance(user, dict) or not isinstance(user.get("id"), str) or not re.fullmatch(r"[0-9]{1,20}", user["id"]):
         raise PeopleAuthorizationError("Sign in with Discord before claiming People work.", 401)
     guild = current_app.config.get("DISCORD_GUILD_ID")
@@ -77,8 +83,7 @@ def people_session_member() -> dict:
     name = member["user"].get("global_name") or member["user"].get("username") or user.get("username") or "Discord member"
     if not isinstance(name, str) or len(name) > 200:
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
-    g.people_member = {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(roles))}
-    return g.people_member
+    return {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(roles))}
 
 
 def support_session_role_hint() -> bool:
