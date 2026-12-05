@@ -268,6 +268,10 @@ class SchemaAnchorTests(unittest.TestCase):
         self.assertEqual(failures[0]["config_line"], 2)
         self.assertEqual(failures[0]["config_column"], 12)
 
+    def test_valid_first_anchor_is_not_overridden_by_invalid_later_anchor(self):
+        config = "first: &first {timeout: 60}\nsecond: &second {timeout: true}\nlibraries:\n  Movies:\n    settings:\n      <<: [*first, *second]"
+        self.assertEqual(validate_config(config), [])
+
 
 if __name__ == "__main__":
     unittest.main()
