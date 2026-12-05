@@ -39,8 +39,8 @@
       const add = document.createElement("button");
       add.type = "button";
       add.className = "secondary-button";
-      add.textContent = person.already_added ? sourcePerson && person.can_add ? "Use this person" : "Already requested" : "Request poster";
-      add.disabled = person.already_added && !(sourcePerson && person.can_add);
+      add.textContent = person.already_added ? person.can_add ? sourcePerson ? "Use this person" : "Add my request" : "Already requested" : "Request poster";
+      add.disabled = !person.can_add;
       add.addEventListener("click", async () => {
         add.disabled = true;
         try {
@@ -49,7 +49,11 @@
             headers: { "Content-Type": "application/json", "X-CSRF-Token": form.dataset.csrf },
             body: JSON.stringify({ tmdb_id: person.tmdb_id, ...(sourcePerson ? { source_key: sourcePerson.person_key } : {}) }),
           }));
-          add.textContent = "Already requested";
+          add.textContent = "Request recorded";
+          const owner = card.querySelector?.(".people-ownership span");
+          if (owner && data.owner) owner.textContent = `Claimed by ${data.owner.name}`;
+          const claim = card.querySelector?.(".people-ownership button");
+          if (claim && data.owner) claim.hidden = true;
           showStatus(data.message, "View result");
           if (sourcePerson) window.location.reload();
         } catch (error) {

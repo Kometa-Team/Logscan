@@ -22,8 +22,8 @@ HEADER = "[kometa.py:1] [INFO] | Version: 2.5.3 |\n"
 
 
 def poster_error(style="bw", name="Bruce Langley", extension="jpg"):
-    repository = next(item.repository for item in PEOPLE_IMAGE_STYLES if item.key == style)
-    return f"Metadata: url_poster failed to update poster to [URL] https://raw.githubusercontent.com/Kometa-Team/{repository}/master/B/Images/{quote(name)}.{extension}"
+    source = next(item for item in PEOPLE_IMAGE_STYLES if item.key == style)
+    return f"Metadata: url_poster failed to update poster to [URL] https://raw.githubusercontent.com/Kometa-Team/{source.repository}/{source.branch}/B/Images/{quote(name)}.{extension}"
 
 
 class Response:
@@ -54,7 +54,15 @@ def service(tmp_path, monkeypatch):
     (tmp_path / "popular_people_cache.json").write_text(
         json.dumps({"updated_at": datetime.now(UTC).isoformat(), "people": [{"id": 909, "name": "Bruce Langley", "profile_path": "/bruce.jpg"}]}), encoding="utf-8"
     )
-    state = {"missing": {"bw"}, "unavailable": set(), "truncated": set(), "stale": set(), "calls": [], "notifications": [], "matches": [{"id": 909, "name": "Bruce Langley"}]}
+    state = {
+        "missing": {"primary", "bw"},
+        "unavailable": set(),
+        "truncated": set(),
+        "stale": set(),
+        "calls": [],
+        "notifications": [],
+        "matches": [{"id": 909, "name": "Bruce Langley"}],
+    }
     state.update(
         index_available=set(),
         http_errors={},
@@ -90,9 +98,9 @@ def service(tmp_path, monkeypatch):
             style = next(item for item in PEOPLE_IMAGE_STYLES if item.repository == urlsplit(url).path.split("/")[3])
             if style.key in state["split_styles"]:
                 revision = state.get("split_revision", "a" * 40)
-                if url.endswith("/master?recursive=1"):
+                if url.endswith(f"/{style.branch}?recursive=1"):
                     raise HTTPError(url, 500, "Recursive tree too large", {}, None)
-                if url.endswith("/master"):
+                if url.endswith(f"/{style.branch}"):
                     directories = [{"type": "tree", "path": "B", "sha": revision}]
                     if state["split_failure"] == "other_directory":
                         directories.append({"type": "tree", "path": "C", "sha": "b" * 40})
@@ -127,7 +135,8 @@ def service(tmp_path, monkeypatch):
             if style.key not in state["index_available"]:
                 raise URLError("index offline")
             count = 0 if style.key in state["missing"] else 1
-            entry = f"* [Bruce Langley](https://raw.githubusercontent.com/Kometa-Team/{style.repository}/master/B/Images/Bruce%20Langley.jpg)\n" if count else ""
+            extension = "png" if style.key == "transparent" else "jpg"
+            entry = f"* [Bruce Langley](https://raw.githubusercontent.com/Kometa-Team/{style.repository}/{style.branch}/B/Images/Bruce%20Langley.{extension})\n" if count else ""
             return Response(f"# Kometa People Images ({count} Images)\n" + entry)
         if "/search/person?" in url:
             if state.get("search_error"):
@@ -271,14 +280,14 @@ def test_repeated_people_evidence_is_capped_without_losing_occurrence_count():
 @pytest.mark.parametrize("malformation", ["truncated", "host", "repository"])
 def test_fallback_inventory_rejects_incomplete_or_untrusted_indexes(malformation):
     style = PEOPLE_IMAGE_STYLES[0]
-    readme = "# Kometa People Images (1 Images)\n* [Hikaru Kondô](https://raw.githubusercontent.com/Kometa-Team/People-Images/master/H/Images/Hikaru%20Kond%C3%B4.jpg)\n"
+    readme = "# Kometa People Images (1 Images)\n* [Hikaru Kondô](https://raw.githubusercontent.com/Kometa-Team/People-Images-1500/main/H/Images/Hikaru%20Kond%C3%B4.jpg)\n"
     assert "hikaru kondo" in parse_people_readme(style, readme)
     if malformation == "truncated":
         readme = readme.replace("(1 Images)", "(2 Images)")
     elif malformation == "host":
         readme = readme.replace("raw.githubusercontent.com", "example.test")
     else:
-        readme = readme.replace("People-Images/master", "People-Images-bw/master")
+        readme = readme.replace("People-Images-1500/main", "People-Images-bw/master")
     assert parse_people_readme(style, readme) is None
 
 
@@ -483,7 +492,7 @@ def test_unsuccessful_raw_image_checks_keep_person_pending_and_cache_retry(servi
     initial_calls = len(state["head_calls"])
     app.test_client().get("/api/people")
     assert len(state["head_calls"]) == initial_calls
-    assert initial_calls == (4 if failure == 404 else 1)
+    assert initial_calls == (2 if failure == 404 else 1)
     assert not state["notifications"]
 
 
@@ -555,13 +564,13 @@ def test_failed_checks_explain_cause_and_retry_only_failed_styles(service, monke
     import time
 
     state, create, _root = service
-    state["http_errors"] = {"bw": 500}
-    state["missing"] = {"bw"} if index_available else set()
-    state["index_available"] = {"bw"} if index_available else set()
+    state["http_errors"] = {"primary": 500}
+    state["missing"] = {"primary"} if index_available else set()
+    state["index_available"] = {"primary"} if index_available else set()
     app = create()
     result = upload(app)
     if index_available:
-        assert PeopleStore(_root).list()[0]["style_availability"]["bw"]["status"] == "missing"
+        assert PeopleStore(_root).list()[0]["style_availability"]["primary"]["status"] == "missing"
         assert any(item["id"] == "missing_people_images_pending" for item in result["recommendations"])
     else:
         finding = next(item for item in result["recommendations"] if item["id"] == "missing_people_images_unverified")
@@ -573,7 +582,7 @@ def test_failed_checks_explain_cause_and_retry_only_failed_styles(service, monke
     app.test_client().get("/api/people")
     github_requests = [url for url in state["calls"][initial_calls:] if "api.github.com" in url]
     assert len(github_requests) == (0 if index_available else 1)
-    assert all("People-Images-bw/" in url for url in github_requests)
+    assert all("People-Images-1500/" in url for url in github_requests)
 
 
 def test_unresolved_person_still_shows_trusted_image_from_log(service):
@@ -627,9 +636,16 @@ def test_tmdb_lookup_failure_keeps_saved_preview_and_does_not_claim_image_missin
 
 @pytest.mark.parametrize("missing", [{"bw"}, {"primary"}, {"bw", "rainier"}, {style.key for style in PEOPLE_IMAGE_STYLES}, set()])
 def test_cross_style_assessment(missing):
-    inventories = {style.label: {} if style.key in missing else {"bruce langley": "image"} for style in PEOPLE_IMAGE_STYLES}
+    inventories = {
+        style.label: (
+            {}
+            if style.key in missing
+            else {"bruce langley": f"https://raw.githubusercontent.com/Kometa-Team/{style.repository}/{style.branch}/B/Images/Bruce%20Langley{style.extensions[0]}"}
+        )
+        for style in PEOPLE_IMAGE_STYLES
+    }
     result = assess_people_images({"name": "BRUCE LANGLEY"}, inventories)
-    assert result["people_image_status"] == ("incomplete" if missing else "complete")
+    assert result["people_image_status"] == ("incomplete" if missing & {"primary", "transparent"} else "complete")
     assert {key for key, value in result["style_availability"].items() if value["status"] == "missing"} == missing
 
 
@@ -637,7 +653,7 @@ def test_unknown_and_not_applicable(monkeypatch):
     from dataclasses import replace
 
     primary = replace(PEOPLE_IMAGE_STYLES[0], excluded_names=frozenset({"bruce langley"}))
-    monkeypatch.setattr("logscan_web.people_images.PEOPLE_IMAGE_STYLES", (primary, PEOPLE_IMAGE_STYLES[1]))
+    monkeypatch.setattr("logscan_web.people_images.PEOPLE_IMAGE_STYLES", (primary, PEOPLE_IMAGE_STYLES[-1]))
     result = assess_people_images({"name": "Bruce Langley"}, {})
     assert result["style_availability"]["primary"]["status"] == "not_applicable"
     assert result["people_image_status"] == "pending_verification"
@@ -666,7 +682,7 @@ def test_existing_person_multiple_uploads_styles_notifications_and_export(servic
     assert len(records) == 1
     assert records[0]["source_styles"] == ["bw", "primary"]
     assert len(records[0]["log_provenance"]) == 2
-    assert records[0]["style_availability"]["primary"]["status"] == "present"
+    assert records[0]["style_availability"]["primary"]["status"] == "missing"
     assert records[0]["style_availability"]["bw"]["status"] == "missing"
     assert len(state["notifications"]) == 1
     assert sum("/search/person?" in url for url in state["calls"]) == 1
@@ -694,7 +710,7 @@ def test_all_present_is_diagnostic_without_false_queue_entry(service):
 def test_inconclusive_inventory_retains_pending_person(service, failure):
     state, create, root = service
     state["missing"] = set()
-    state[failure] = {"bw"}
+    state[failure] = {"primary"}
     app = create()
     result = upload(app)
     assert PeopleStore(root).list()[0]["people_image_status"] == "pending_verification"
@@ -708,11 +724,11 @@ def test_inconclusive_inventory_retains_pending_person(service, failure):
 def test_reconciliation_retains_gap_then_completes_only_missing_source(service):
     state, create, root = service
     upload(create())
-    state["missing"] = {"signature"}
+    state["missing"] = {"transparent"}
     app = create()
     person = app.test_client().get("/api/people").json["people"][0]
     assert person["sources"] == ["missing", "trending"]
-    assert person["style_availability"]["signature"]["status"] == "missing"
+    assert person["style_availability"]["transparent"]["status"] == "missing"
     state["missing"] = set()
     app = create()
     assert app.test_client().get("/api/people").json["people"][0]["sources"] == ["trending"]
@@ -901,15 +917,23 @@ def test_distinct_style_path_conventions(monkeypatch):
 
 
 @pytest.mark.parametrize("action", ["check", "exclude"])
-def test_manual_completion_and_exclusion_survive_later_upload_and_backfill(service, action):
+def test_manual_completion_and_exclusion_survive_later_upload_and_backfill(service, action, monkeypatch):
     _state, create, root = service
     app = create()
     first = upload(app)
     client = app.test_client()
+    client.get("/people")
+    app.config.update(DISCORD_CLIENT_ID="client", DISCORD_CLIENT_SECRET="secret", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"})
+    monkeypatch.setattr("logscan_web.support._discord_request", lambda *args, **kwargs: {"user": {"id": "42"}, "roles": ["54321"]})
     with client.session_transaction() as session:
         session["support_authorized_at"] = 9999999999
-        session["support_user"] = {"id": "42", "username": "Support Person"}
-    assert client.post(f"/api/people/tmdb-909/{action}").status_code == 204
+        session["discord_oauth"] = app.extensions["discord_oauth"].create(
+            {"id": "42", "username": "Support Person"},
+            app.config,
+            {"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": datetime.now(UTC).timestamp() + 3600},
+        )
+        csrf = session["people_csrf"]
+    assert client.post(f"/api/people/tmdb-909/{action}", headers={"X-CSRF-Token": csrf}).status_code == 204
     upload(app, poster_error("signature"))
     ScanStore(root).update_metadata(first["id"], analysis_version=8)
     app.extensions["backfill_scan_analysis"]()

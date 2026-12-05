@@ -108,7 +108,9 @@ function sourceBadges(sources = [], requesters = [], metadataTags = [], provenan
 }
 
 async function runAction(person, action, card) {
-  const response = await fetch(`/api/people/${encodeURIComponent(person.person_key)}/${action}`, { method: "POST" });
+  const response = await fetch(`/api/people/${encodeURIComponent(person.person_key)}/${action}`, {
+    method: "POST", headers: { "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf },
+  });
   if (!response.ok) return alert(`That person could not be ${action === "check" ? "marked complete" : "excluded"}.`);
   card.remove();
   if (!gallery.children.length) gallery.textContent = "No people match these filters.";
@@ -120,8 +122,8 @@ function styleAvailability(person) {
   const styleStatuses = Object.values(person.style_availability || {});
   if (styleStatuses.length) {
     const summary = document.createElement("summary");
-    const missingCount = styleStatuses.filter((style) => style.status === "missing").length;
-    summary.textContent = missingCount ? `Style availability: ${missingCount} missing` : person.people_image_status === "complete" ? "All styles available" : "Style verification pending";
+    const missingCount = styleStatuses.filter((style) => style.required && style.status === "missing").length;
+    summary.textContent = missingCount ? `Source availability: ${missingCount} missing` : person.people_image_status === "complete" ? "Both source images available" : "Source verification pending";
     const statuses = document.createElement("ul");
     styleStatuses.forEach((style) => {
       const item = document.createElement("li");
@@ -131,6 +133,52 @@ function styleAvailability(person) {
     availability.append(summary, statuses);
   } else availability.hidden = true;
   return availability;
+}
+
+function ownershipControls(person) {
+  const area = document.createElement("div");
+  area.className = "people-ownership";
+  if (!person.ownership_visible || (!person.owner && !person.can_claim)) {
+    area.hidden = true;
+    return area;
+  }
+  const label = document.createElement("span");
+  label.className = "people-owner-label";
+  label.hidden = !person.owner;
+  function showOwned() {
+    label.hidden = false;
+    label.textContent = "You own this request";
+    const check = document.createElement("i");
+    check.className = "fa-solid fa-check";
+    check.setAttribute("aria-hidden", "true");
+    label.append(check);
+  }
+  if (person.is_owner) showOwned();
+  else if (person.owner) label.textContent = `Claimed by ${person.owner.name}`;
+  area.append(label);
+  if (person.can_claim) {
+    const claim = document.createElement("button");
+    claim.type = "button";
+    claim.className = "secondary-button people-claim-button";
+    claim.textContent = "Claim work";
+    claim.addEventListener("click", async () => {
+      claim.disabled = true;
+      try {
+        const response = await fetch(`/api/people/tmdb-${person.tmdb_id}/claim`, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf }, body: "{}",
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "The claim could not be saved. Refresh People and try again.");
+        showOwned();
+        claim.hidden = true;
+      } catch (error) {
+        alert(error.message);
+        claim.disabled = false;
+      }
+    });
+    area.append(claim);
+  }
+  return area;
 }
 
 function addTmdbImage(images, person) {
@@ -166,7 +214,7 @@ function addPerson(person, targetGallery = gallery, searchResult = false) {
     const reason = await window.FlagDialog.show(person.name);
     if (!reason) return;
     const response = await fetch(`/api/people/${encodeURIComponent(person.person_key)}/flag`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }),
+      method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf }, body: JSON.stringify({ reason }),
     });
     if (!response.ok) return alert("That person could not be flagged.");
     navigate(1);
@@ -258,7 +306,7 @@ function addPerson(person, targetGallery = gallery, searchResult = false) {
   variantSection.className = "people-variant-section";
   if (Object.keys(person.style_availability || {}).length) {
     const summary = document.createElement("summary");
-    summary.textContent = "Show all seven Kometa poster styles";
+    summary.textContent = "Show source images and historical styles";
     const imageSearch = googleImageSearchTile(person.name);
     imageSearch.className = "people-image-search";
     imageSearch.replaceChildren(document.createTextNode("Google Image Search"));
@@ -271,7 +319,7 @@ function addPerson(person, targetGallery = gallery, searchResult = false) {
     const label = document.createElement("strong"); label.textContent = "Flag Reason";
     flagReason.append(label, document.createTextNode(person.flag_reason));
   } else flagReason.hidden = true;
-  card.append(controls, identity, detail, knownFor, guidance, flagReason, images, styleAvailability(person), variantSection);
+  card.append(controls, identity, detail, knownFor, guidance, flagReason, ownershipControls(person), images, styleAvailability(person), variantSection);
   targetGallery.append(card);
   return card;
 }

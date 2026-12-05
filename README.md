@@ -93,7 +93,8 @@ development. Real process environment variables take precedence.
 
 - `LOGSCAN_API_KEY` authenticates automated log uploads. Generate a long random value.
 - `DISCORD_CLIENT_ID` and `DISCORD_CLIENT_SECRET` identify a Discord application used for account sign-in.
-- `DISCORD_BOT_TOKEN` enables live support-role revalidation on privileged requests. The bot must belong to the configured guild and its token must remain secret.
+- People and support authorization use Discord OAuth; no bot installation or `DISCORD_BOT_TOKEN` is required. Unrelated bot uploads and webhooks retain their existing configuration.
+- `DISCORD_OAUTH_KEYRING_FILE` supplies the separate AES-256-GCM deployment keyring. See [OAuth credential security](OAUTH_CREDENTIALS.md) for generation, Compose secrets, backup and rotation. There is no generated startup key or plaintext fallback.
 - `DISCORD_REDIRECT_URI` must exactly match the application's OAuth redirect; production uses `https://logscan.kometa.team/support/callback`.
 - `DISCORD_GUILD_ID` is the Kometa Discord server ID.
 - `DISCORD_SUPPORT_ROLE_IDS` is a comma-separated allowlist of support or administrator role IDs. Holding any listed role grants access.
@@ -101,7 +102,7 @@ development. Real process environment variables take precedence.
 - `LOGSCAN_SECURE_COOKIES=true` restricts support sessions to HTTPS in production.
 - `TMDB_API_KEY` enables TMDb identity resolution, profile images, and trending people.
 - `DISCORD_PEOPLE_WEBHOOK_URL` optionally announces newly discovered missing people.
-- `SCAN_STORE` selects persistent storage. For local testing, `./data/scans` keeps data inside the checkout; containers use `/data/scans`.
+- `SCAN_STORE` selects persistent storage. For local testing, `./data/scans` keeps data inside the checkout; the repository container example sets `/data/scans`. Verify the actual deployment value.
 
 The unified People page is available at <http://127.0.0.1:5000/people> when
 using Flask, or the equivalent path on the selected Waitress port.
@@ -110,13 +111,70 @@ using Flask, or the equivalent path on the selected Waitress port.
 The protected support inventory is available at `/support/logs`. In the Discord
 Developer Portal, register the configured callback under OAuth2 Redirects.
 Enable Discord Developer Mode to copy the server and role IDs. Sign-in requests
-only `identify` and `guilds.members.read` and store no Discord OAuth access token.
-Account sessions persist for 30 days. When `DISCORD_BOT_TOKEN` is configured,
-support membership is revalidated against Discord on each request (including users
-who gained a support role after signing in), and access is denied if validation
-fails; repeated checks within one request share a single lookup. Without a bot
-token, the role assertion expires after eight hours and requires a fresh OAuth
-sign-in.
+only `identify` and `guilds.members.read`. These scopes were already requested;
+Logscan now retains the grant server-side so it can use Discord's
+[`GET /users/@me/guilds/{guild.id}/member`](https://docs.discord.com/developers/resources/user#get-current-user-guild-member)
+for fresh membership and roles on every People or support-authorized request.
+Repeated checks share a lookup only within that HTTP request. There is no cached
+role fallback when Discord is unavailable. Access tokens refresh before expiry;
+an unexpected 401 permits one refresh and retry. Revoked grants, insufficient
+scopes, mismatched identities and invalid refresh responses require sign-in again.
+Rate limits, network failures and Discord outages deny mutations with a retryable
+error. Community membership screening must be complete.
+
+OAuth access and refresh tokens and immutable user IDs stay in a private
+`discord_oauth` table in the existing `SCAN_STORE/dedup.sqlite3`. Cookies carry
+only an opaque, random session reference; the database stores its hash. Grants
+expire after 30 days, survive application restarts and are invalidated locally
+on logout. Concurrent refreshes are fenced across server processes; a stale
+refresh cannot recreate a logged-out session. Logout does not revoke the entire
+Discord application grant. Discord avatars are omitted because their CDN URLs
+contain user IDs. Server authorization and durable requester attribution still
+use the original immutable IDs internally.
+
+OAuth grants are encrypted at rest using AES-256-GCM through PyCA cryptography,
+with a separate 256-bit deployment key and a fresh 96-bit random nonce for each
+write. Associated data binds each encrypted grant to its record, purpose and
+expiry. Key IDs support rotation. Missing keys, wrong keys or tampering produce
+a storage error; Logscan preserves the grant and never falls back to plaintext.
+Restrict volume and backup access and keep encryption keys outside both. This
+protects credentials in a stolen database, not a compromised running server.
+Keep `LOGSCAN_SECRET_KEY` stable and enable secure cookies over HTTPS. Follow
+[OAuth credential security](OAUTH_CREDENTIALS.md) before upgrading or rotating keys.
+
+### OAuth deployment, existing sessions and rollback
+
+This change is independently deployable; it does not require the worker queue
+PR. Startup creates one additive table automatically; no People records, claims,
+history or attribution are rewritten. Back up the complete scan volume before
+upgrading. Existing signed-in sessions have no retained tokens: their identity is
+moved server-side and they see **Verify Discord membership**. Reauthorization
+preserves their CSRF token and other session state; failed or cancelled consent
+leaves the existing session intact. Claims and authenticated requests remain
+blocked until consent succeeds. Anonymous submission is unchanged.
+
+Use the existing Client ID/Secret, guild, roles and exact registered callback;
+configure the required separate encryption keyring. No bot invite is necessary. After deployment, with
+the bot token unset, verify member login and Claim work, Maintainer Check/Exclude/
+Flag controls, missing CSRF rejection, reauthorization from an old session, and
+anonymous requests. Confirm role removal and leaving the guild deny the next
+protected operation, and a Discord outage cannot grant access. Exercise expiry
+and refresh in staging without logging token responses or copying production
+credentials. Public API payloads, HTML, browser cookies and application logs must contain
+no OAuth tokens or immutable account IDs. Actual Discord consent/refresh needs
+operator verification; automated tests use isolated API fixtures.
+The separately authenticated bot-upload API keeps its existing private requester
+attribution response for integration compatibility; public scan pages omit IDs.
+
+Rollback the application image and keep the additive database table and complete
+People data intact. Older code cannot consume opaque OAuth sessions, so users
+must sign in again. Never roll back to a plaintext-writing PR #133 candidate.
+Keep the encryption keyring for recovery. Earlier releases require the bot for People operations:
+keep those operations unavailable during rollback unless the prior required
+configuration is deliberately restored. Do not restore an older database over
+new ownership history. To invalidate all retained OAuth sessions, stop all app
+processes and delete only `discord_oauth` rows, then restart; users reauthorize.
+Deleting local grants is not Discord-side consent revocation.
 
 ## Production
 
@@ -200,9 +258,9 @@ startup and hourly thereafter.
 The `/people` page combines missing People Posters found in uploaded logs with
 IMDb StarMeter and TMDb trending people. Each person carries `missing`, `trending`,
 or both source tags and is de-duplicated by TMDb person ID, with a normalized-name
-fallback for unresolved identities. A confirmed missing image in any supported
-style keeps the person actionable, even when their primary image exists. The
-missing obligation completes only when every applicable style is verified present;
+fallback for unresolved identities. A confirmed missing image in either canonical
+source repository keeps the person actionable. The
+missing obligation completes only when both canonical source images are verified present;
 independent trending sources remain available. Filters and exports use the same union.
 Set `TMDB_API_KEY` so the service can resolve people and load profile images.
 
@@ -210,26 +268,54 @@ Search by a person's name or exact numeric TMDb ID, including people outside
 the current queue. Name searches offer up to 20 TMDb identities before selection.
 Search results reuse the People card: the TMDb image is visible, and the seven
 Kometa styles are collapsed with previews, original-image links, and explicit
-missing or unavailable states. Select **Request poster** when at least one style
+missing or unavailable states. Select **Request poster** when at least one canonical source
 is verified missing and usable TMDb profile artwork is verified. If TMDb has no
 suitable image, the card links to Google Image Search and the person's TMDb
 profile-image page so a visitor can find and submit a portrait before requesting
-a poster. Failed verification also prevents a new request. **Already requested**
-applies to everyone once a manual request exists for that TMDb ID. Signing in or
-changing Discord accounts does not create another request or change the original
-attribution. Existing requester and discovery history is retained.
+a poster. Failed verification also prevents a new request. **Add my request**
+records another submission for an existing canonical TMDb item. Every accepted
+submission has its own durable event, even from the same account or anonymously.
+The first requester's attribution and all existing discovery history are retained.
 
 Requests join the existing `people.json` records and preserve discovery history.
 Anonymous requests show **Manually Added**; authenticated requests also show
 **Manually Added by** the Discord display name. Discord IDs come from the signed
 OAuth session. Request timestamps and durable requester IDs remain after all
-styles become available. Requests never trigger rendering or publication.
+source images become available. Requests never trigger rendering or publication.
+
+Verified members of `DISCORD_GUILD_ID` are People Contributors and can claim
+unclaimed work. A direct authenticated submission automatically claims an unclaimed
+item; duplicate requests never replace its owner. Anonymous requests, log discoveries
+(including signed-in uploaders) and automated discoveries remain unclaimed.
+Cards show ownership only to currently verified guild members: eligible unclaimed
+records offer **Claim work**, the owner sees **You own this request**, and other
+members see **Claimed by** the display name. Anonymous visitors and failed or
+unavailable membership checks see no ownership section or claim controls.
+Claims use immutable Discord user
+IDs, not display names. There is no release or reassignment endpoint in this increment;
+even Maintainers cannot overwrite another claim. Ownership is not artwork approval.
+Public API responses expose requester display names and a submission count;
+owner display names and claim eligibility require current guild verification.
+Responses never expose Discord IDs, ownership histories, per-request timestamps or submission events.
+The original IDs and event details remain server-side for authorization and audit.
+
+People mutations require a fresh OAuth guild-member lookup, a retained scoped
+grant and a session CSRF token; a bot token is neither used nor required.
+Configure the real guild and existing Masters/Support IDs in
+`DISCORD_SUPPORT_ROLE_IDS`; no roles are assigned by Logscan. Those configured roles
+retain People maintenance controls. Missing OAuth authorization, expired sessions,
+departed/pending members, malformed responses and failed Discord requests deny the
+operation. Cached support access and browser fields cannot authorize People changes.
+Support privileges use the same current OAuth roles; legacy cached roles cannot
+authorize operations. Personal upload identity remains available while an old
+session reauthorizes. Public browsing
+and anonymous direct submission do not require Discord membership.
 
 For processing, select **TMDb Ready** alone and use the existing download button.
 The same `tmdbid|name` export includes qualifying trending, uploaded-log, and manual
 requests once each. Readiness requires verified TMDb artwork and at least one
-verified missing Kometa style. Unknown inventories do not establish readiness or
-completion. Once refreshed inventories verify all seven styles, the person leaves
+verified missing canonical source. Unknown inventories do not establish absence or
+completion. Once refreshed inventories verify both source images, the person leaves
 this processing export automatically; historical request information is retained.
 
 Processing exports also require a name supported by all poster label fonts.
@@ -238,9 +324,31 @@ unsupported names remain visible on the People page for review. Character covera
 comes from the poster fonts recorded in `logscan_web/poster_label_glyphs.json`;
 refresh that data when the renderer's fonts change.
 
-No migration or additional service is required. New request fields are optional
-in existing records. Writes reuse the scan store's SQLite transaction lock and
-atomic JSON replacement. A throttle table is created automatically in the existing
+No additional service is required. Existing records remain readable and are not
+retroactively claimed. Claims, append-only ownership history and submission events
+are initialized at PeopleStore startup in the existing `dedup.sqlite3`. Ordinary
+ownership and backlog reads use read-only connections without schema writes or
+`BEGIN IMMEDIATE`. SQLite `BEGIN IMMEDIATE` and a
+unique TMDb claim key serialize claims across processes. Claims survive backlog
+deletion and rediscovery. Existing JSON attribution is retained rather than fabricated
+into retrospective submission events. Submission metadata, the event and any
+auto-claim commit in one SQLite transaction. A `people_json_pending` row holds
+the committed JSON projection until its atomic, fsynced replacement succeeds.
+Failed database commits change neither JSON nor ownership. Failed JSON writes
+return an error, retaining the committed projection for replay at startup or the
+next backlog access before further metadata changes. Retrying an unacknowledged
+submission may record another event; it cannot steal ownership or lose the first.
+Claims and requests return success only after durable commits and projection.
+Back up **both** `people.json` and `dedup.sqlite3`
+together while the service is stopped. To roll back, stop mutations first and preserve
+the database: older code cannot enforce ownership and must not accept new ownership
+operations. Before downgrading, let the current version finish any pending JSON
+projection and verify `people_json_pending` is empty; if storage recovery fails,
+keep writes disabled and repair storage before reverting. Do not delete the new
+tables or histories during rollback. A pre-upgrade backup restoration is a separate,
+explicit data-loss decision, never an automatic application rollback.
+
+A throttle table is created automatically in the existing
 `dedup.sqlite3`: searches allow 30 per minute; requests allow 10 per ten minutes
 per anonymous address or 30 per authenticated Discord identity. Only hashed
 throttle identities are stored, and expired entries are removed. The request route
@@ -258,12 +366,14 @@ Source and requester tags filter the unified queue. Export keeps one
 existing effect, including the temporary check on trending people.
 
 The authoritative registry is `logscan_web/people_images.py`. It includes
-`People-Images` (primary), `People-Images-bw`, `People-Images-diiivoy`,
+`People-Images-1500` (primary, `main`, JPEG) and
+`People-Images-transparent-1500` (transparent, `main`, PNG) as the only required
+source pair. It also retains historical `People-Images-bw`, `People-Images-diiivoy`,
 `People-Images-diiivoycolor`, `People-Images-rainier`, `People-Images-signature`,
-and `People-Images-transparent`. Their public repository listings were checked
-for the `master` branch and letter/`Images` filename paths; the transparent
-style uses PNG assets and the other styles use JPG assets. Legacy root image
-URLs remain recognized. No person-specific applicability exclusions are
+on `master`. These five styles do not determine source completeness. Old
+`People-Images` and `People-Images-transparent` log URLs remain recognized,
+but cannot satisfy the new source pair. Legacy root image URLs remain recognized.
+No person-specific applicability exclusions are
 currently declared. Compact card details show each style's availability.
 
 The service downloads the seven full repository READMEs concurrently and
