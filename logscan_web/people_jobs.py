@@ -225,8 +225,13 @@ class PeopleJobStore:
             self.event(db, None, "credential_rotated", worker_id)
         return token
 
-    def admit(self, person, member, data, availability):
+    def admit(self, person, member, data, availability, alternates=()):
         image = validate_image(data)
+        if len(alternates) > 2:
+            raise JobError("At most two owner-selected recovery sources are allowed.", 400)
+        alternate_images = [validate_image(value) for value in alternates]
+        if len({image["sha256"], *(value["sha256"] for value in alternate_images)}) != 1 + len(alternate_images):
+            raise JobError("Recovery sources must contain different exact bytes.", 400)
         if any(availability.get(key, {}).get("status") not in {"present", "missing"} for key in ("primary", "transparent")):
             raise JobError("Verify both canonical inventories before preparing artwork.")
         sha = digest(data)
@@ -236,9 +241,13 @@ class PeopleJobStore:
                 raise JobError("Only the current human owner can prepare artwork.", 403)
             if not any(item.get("tmdb_id") == person["id"] for item in self.people._read()):
                 raise JobError("The canonical People item is unavailable.")
-            previous = db.execute("SELECT id FROM people_jobs WHERE tmdb_id=? AND input_sha=?", (person["id"], sha)).fetchone()
+            previous = db.execute("SELECT id,manifest FROM people_jobs WHERE tmdb_id=? AND input_sha=?", (person["id"], sha)).fetchone()
             if previous:
+                if json.loads(previous["manifest"]).get("alternates", []) != alternate_images:
+                    raise JobError("An existing input's immutable recovery sources cannot be changed.")
                 self.save_blob(data)  # Safe same-hash recovery of a missing blob.
+                for alternate in alternates:
+                    self.save_blob(alternate)
                 return previous[0], False
             if db.execute("SELECT COUNT(*) FROM people_jobs WHERE status IN ('queued','leased')").fetchone()[0] >= 100:
                 raise JobError("The bounded processing queue is full.", 429)
@@ -255,11 +264,14 @@ class PeopleJobStore:
                 "contract": CONTRACT,
                 "models": MODELS,
                 "input": image,
+                "alternates": alternate_images,
                 "targets": {"original": "Kometa-Team/People-Images-1500", "transparent": "Kometa-Team/People-Images-transparent-1500"},
                 "inventory": {key: availability[key] for key in ("primary", "transparent")},
                 "required_capabilities": ["cpu", "high-memory", "people-source-only"],
             }
             self.save_blob(data)
+            for alternate in alternates:
+                self.save_blob(alternate)
             db.execute(
                 "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status) VALUES (?,?,?,?,?,?,'queued')",
                 (job, person["id"], member["id"], encoded(manifest), sha, time.time()),
@@ -333,9 +345,14 @@ class PeopleJobStore:
                 raise JobError("Unsupported attempt transition.", 400)
             self.event(db, job, action, row["worker"])
 
-    def input(self, job, credential, token):
+    def input(self, job, credential, token, index=0):
         with self.transaction(read=True) as db:
-            sha = self.leased(db, job, credential, token)["input_sha"]
+            row = self.leased(db, job, credential, token)
+            manifest = json.loads(row["manifest"])
+            inputs = [manifest["input"], *manifest.get("alternates", [])]
+            if type(index) is not int or not 0 <= index < len(inputs):
+                raise JobError("Unknown immutable source index.", 404)
+            sha = inputs[index]["sha256"]
         return self.blob(sha)
 
     def complete(self, job, credential, token, original, transparent, evidence):
@@ -351,6 +368,9 @@ class PeopleJobStore:
                 or evidence.get("tmdb_id") != row["tmdb_id"]
                 or evidence.get("input_sha256") != row["input_sha"]
                 or evidence.get("contract") != CONTRACT
+                or evidence.get("manifest_sha256") != digest(row["manifest"].encode())
+                or evidence.get("selected_input_sha256")
+                not in {value["sha256"] for value in [json.loads(row["manifest"])["input"], *json.loads(row["manifest"]).get("alternates", [])]}
                 or evidence.get("models") != MODELS
                 or evidence.get("output_sha256") != {key: value["sha256"] for key, value in outputs.items()}
             ):
@@ -442,9 +462,10 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
 
     @blueprint.before_request
     def bound_request():
-        if request.content_length is not None and request.content_length > 2 * MAX_IMAGE_BYTES + 100000:
+        maximum = (3 if request.endpoint == "people_jobs.submit_job" else 2) * MAX_IMAGE_BYTES + 100000
+        if request.content_length is not None and request.content_length > maximum:
             raise JobError("Processing upload exceeds the request limit.", 413)
-        request.max_content_length = 2 * MAX_IMAGE_BYTES + 100000
+        request.max_content_length = maximum
 
     @blueprint.after_request
     def private_responses(response):
@@ -458,13 +479,13 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         owner = store.people.ownership([person_id]).get(person_id, {}).get("owner")
         if not owner or owner["id"] != member["id"]:
             raise JobError("Only the current human owner can prepare artwork.", 403)
-        if set(request.files) != {"source"} or request.form:
-            raise JobError("Upload one source image without identity or URL overrides.", 400)
+        if not {"source"} <= set(request.files) <= {"source", "alternate1", "alternate2"} or request.form or any(len(request.files.getlist(key)) != 1 for key in request.files):
+            raise JobError("Upload a source and at most two recovery images, without identity or URL overrides.", 400)
         person, status = verify_person(person_id)
         if person is None:
             raise JobError("TMDb identity could not be independently verified.", status)
         assessed = inventory(person)
-        job, created = store.admit(person, member, upload("source"), assessed["style_availability"])
+        job, created = store.admit(person, member, upload("source"), assessed["style_availability"], [upload(key) for key in ("alternate1", "alternate2") if key in request.files])
         return jsonify(job_id=job, created=created), 201 if created else 200
 
     @blueprint.get("/api/people/tmdb-<int:person_id>/jobs")
@@ -503,6 +524,10 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
     @blueprint.get("/api/people-worker/jobs/<job>/input")
     def input_artifact(job):
         return send_file(io.BytesIO(store.input(job, credential(), lease_token())), mimetype="application/octet-stream", max_age=0)
+
+    @blueprint.get("/api/people-worker/jobs/<job>/inputs/<int:index>")
+    def recovery_input(job, index):
+        return send_file(io.BytesIO(store.input(job, credential(), lease_token(), index)), mimetype="application/octet-stream", max_age=0)
 
     @blueprint.post("/api/people-worker/jobs/<job>/failure")
     def failure(job):

@@ -88,6 +88,8 @@ class FakeWorker:
             "attempt": self.current["attempt"],
             "tmdb_id": manifest["tmdb_id"],
             "input_sha256": manifest["input"]["sha256"],
+            "manifest_sha256": self.current["manifest_sha256"],
+            "selected_input_sha256": manifest["input"]["sha256"],
             "contract": CONTRACT,
             "models": manifest["models"],
             "output_sha256": {key: digest(image_bytes(key)) for key in ("original", "transparent")},
@@ -295,7 +297,9 @@ def test_worker_credential_is_not_a_human_identity_in_existing_app(existing_app)
     assert store.people.ownership([777])[777]["owner"] is None
 
 
-@pytest.mark.parametrize("override", [{"tmdb_id": 778}, {"models": {}}, {"attempt": 9}, {"output_sha256": {}}, {"contract": "other"}])
+@pytest.mark.parametrize(
+    "override", [{"tmdb_id": 778}, {"models": {}}, {"attempt": 9}, {"output_sha256": {}}, {"contract": "other"}, {"manifest_sha256": "0" * 64}, {"selected_input_sha256": "0" * 64}]
+)
 def test_result_evidence_cannot_change_identity_or_processing_contract(service, override):
     app, store, _ = service
     admit(service)
@@ -406,3 +410,34 @@ def test_heartbeat_cannot_extend_an_attempt_forever(service):
         connection.execute("UPDATE people_jobs SET started=? WHERE id=?", (time.time() - 1801, worker.job))
     assert worker.client.post(f"/api/people-worker/jobs/{worker.job}/heartbeat", headers=worker.attempt_headers).status_code == 409
     assert worker.result().status_code == 409
+
+
+def test_recovery_sources_are_immutable_owner_selected_and_fenced(service):
+    app, store, _ = service
+    client, headers = human(app)
+
+    def upload(alternate):
+        return client.post(
+            "/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes()), "source.jpg"), "alternate1": (io.BytesIO(alternate), "ignored.jpg")}, headers=headers
+        )
+
+    alternative = image_bytes(color="red")
+    assert upload(alternative).status_code == 201
+    assert upload(alternative).status_code == 200
+    assert upload(image_bytes(color="green")).status_code == 409
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    assert lease["manifest"]["alternates"][0]["sha256"] == digest(alternative)
+    route = f"/api/people-worker/jobs/{worker.job}/inputs"
+    assert worker.client.get(f"{route}/1", headers=worker.attempt_headers).data == alternative
+    assert worker.client.get(f"{route}/2", headers=worker.attempt_headers).status_code == 404
+    assert worker.result(selected_input_sha256=digest(alternative)).status_code == 200
+
+
+def test_duplicate_recovery_sources_and_extra_files_are_rejected(service):
+    app, store, _ = service
+    client, headers = human(app)
+    data = {"source": (io.BytesIO(image_bytes()), "source.jpg"), "alternate1": (io.BytesIO(image_bytes()), "same.jpg")}
+    assert client.post("/api/people/tmdb-777/jobs", data=data, headers=headers).status_code == 400
+    assert not store.status(777)
+    assert not list(store.root.iterdir())

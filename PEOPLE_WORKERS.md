@@ -56,14 +56,18 @@ high-memory and People source processing capabilities.
 
 ## Admission and transport
 
-The owner sends one bounded JPEG/PNG `source` multipart file to
+The owner sends a bounded JPEG/PNG `source` multipart file, with optional distinct
+`alternate1` and `alternate2` recovery images, to
 `POST /api/people/tmdb-ID/jobs`, with their signed Discord session and
 `X-CSRF-Token`. The server re-verifies membership, TMDb identity, ownership and both
 canonical inventories. Unknown inventory is rejected; historical style absence
 does not authorize a new canonical input. No source URL, owner ID, target path,
 shell command or processing configuration is accepted from the client. Filenames
 are ignored. A duplicate input returns its original job without adding an attempt.
-One active input per person, 100 queued/leased jobs globally and 20 new inputs per
+Recovery images are bound to the same immutable manifest; workers may not fetch
+arbitrary alternate URLs or substitute an unlisted source. The primary input's
+recovery list cannot be edited after admission. One active input per person,
+100 queued/leased jobs globally and 20 new inputs per
 owner per day bound admission. Owner or Maintainer can explicitly cancel an active
 job; cancellation fences outstanding uploads. Cancellation never reassigns ownership.
 
@@ -79,6 +83,7 @@ Workers use their own bearer credential and outbound HTTPS only:
 |---|---|
 | `POST /lease` with `{}` | Atomically lease eligible work, or return a bounded polling delay |
 | `GET /jobs/JOB/input` | Read that attempt's authenticated source bytes |
+| `GET /jobs/JOB/inputs/INDEX` | Read a numbered source from its immutable recovery list |
 | `POST /jobs/JOB/heartbeat` | Renew within the finite attempt deadline |
 | `POST /jobs/JOB/failure` | Record a bounded failure outcome |
 | `POST /jobs/JOB/result` | Upload both image files and JSON processing evidence |
@@ -97,7 +102,8 @@ invalid output and failure outcomes stop in `dead` state. Dead inputs are retain
 for inspection, not automatically requeued. A new source can be prepared after
 terminal failure. This is at-least-once processing with fenced, idempotent results.
 
-Result uploads bind job/attempt, TMDb ID, input hash, contract, expected model hashes
+Result uploads bind job/attempt, TMDb ID, full manifest hash, primary and selected
+recovery input hashes, contract, expected model hashes
 and exact output hashes. Logscan independently decodes the uploaded files, verifies
 dimensions/formats and the production meaningful-alpha thresholds, and computes
 its own hashes. A changed completed result is rejected. Model/source evidence is
