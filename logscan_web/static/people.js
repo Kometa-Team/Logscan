@@ -11,11 +11,13 @@ const query = new URLSearchParams(location.search);
 let tagQuery = query.get("tag") || "";
 const selectedTags = new Set(query.getAll("tags"));
 let actionsEnabled = false;
+let ownershipFilter = query.get("ownership") || "all";
 const page = Number(query.get("page")) || 1;
 
 function filteredParams(nextPage) {
   const params = new URLSearchParams();
   if (tagQuery) params.set("tag", tagQuery);
+  if (ownershipFilter !== "all") params.set("ownership", ownershipFilter);
   [...selectedTags].sort().forEach((tag) => params.append("tags", tag));
   if (nextPage > 1) params.set("page", nextPage);
   return params;
@@ -42,6 +44,9 @@ function applyTagSearch() {
 tagSearch.addEventListener("submit", (event) => { event.preventDefault(); applyTagSearch(); });
 tagInput.addEventListener("input", () => { tagClear.hidden = !tagInput.value; });
 tagClear.addEventListener("click", () => { tagInput.value = ""; applyTagSearch(); });
+const ownershipSelect = document.querySelector("#ownership-filter");
+ownershipSelect.value = ownershipFilter;
+ownershipSelect.addEventListener("change", () => { ownershipFilter = ownershipSelect.value; navigate(); });
 
 function renderDynamicTagFilters(availableTags) {
   dynamicTagFilters.replaceChildren();
@@ -112,9 +117,13 @@ function updatePeopleAuthorization(authorization) {
   const area = document.querySelector("#people-authorization");
   if (!area) return;
   area.hidden = ["anonymous", "verified"].includes(authorization.state);
-  document.querySelector("#people-authorization-message").textContent = (authorization.message || "") + (authorization.state === "service_unavailable" ? " A verification failure does not change ownership. Claims are paused; any last verified ownership shown may be out of date." : "");
+  document.querySelector("#people-authorization-message").textContent = (authorization.message || "") + (authorization.state === "service_unavailable" ? " A verification failure does not change ownership. Claims are paused; verify again to see ownership." : "");
   // Fixed same-origin destination; never navigate to a payload-supplied URL.
   document.querySelector("#people-reauthorize").hidden = authorization.state !== "reauthorization_required";
+  const retry = document.querySelector("#people-verify-retry");
+  if (retry) retry.hidden = ["anonymous", "verified", "verifying", "reauthorization_required"].includes(authorization.state);
+  const filter = document.querySelector("#ownership-filter");
+  if (filter) [...filter.options].forEach((option) => { option.disabled = option.value !== "all" && authorization.state !== "verified"; });
 }
 
 async function runAction(person, action, card) {
@@ -134,7 +143,7 @@ function styleAvailability(person) {
   const availability = document.createElement("details");
   availability.className = "people-variant-section people-style-availability";
   const canonical = [
-    { key: "primary", label: "Primary JPEG (1000×1500)", repository: "People-Images-1500" },
+    { key: "primary", label: "Original JPEG (1000×1500)", repository: "People-Images-1500" },
     { key: "transparent", label: "Transparent PNG (1000×1500)", repository: "People-Images-transparent-1500" },
   ].map((source) => {
     const style = person.style_availability?.[source.key];
@@ -159,16 +168,17 @@ function styleAvailability(person) {
 function ownershipControls(person) {
   const area = document.createElement("div");
   area.className = "people-ownership";
-  if (!person.ownership_visible || (!person.owner && !person.can_claim && !person.ownership_stale)) {
+  if (!person.ownership_visible) {
     area.hidden = true;
     return area;
   }
   const label = document.createElement("span");
-  label.className = "people-owner-label";
-  label.hidden = !person.owner;
+  label.className = "people-owner-label ownership-badge";
+  label.hidden = false;
+  label.textContent = "Unclaimed";
   function showOwned() {
     label.hidden = false;
-    label.textContent = "You own this request";
+    label.textContent = "Your claim";
     const check = document.createElement("i");
     check.className = "fa-solid fa-check";
     check.setAttribute("aria-hidden", "true");
@@ -176,10 +186,6 @@ function ownershipControls(person) {
   }
   if (person.is_owner) showOwned();
   else if (person.owner) label.textContent = `Claimed by ${person.owner.name}`;
-  if (person.ownership_stale) {
-    label.hidden = false;
-    label.textContent = person.owner ? `Last verified: ${label.textContent}. Verification unavailable.` : "Claim verification temporarily unavailable";
-  }
   area.append(label);
   if (person.can_claim) {
     const claim = document.createElement("button");
@@ -194,9 +200,14 @@ function ownershipControls(person) {
         });
         const data = await response.json();
         updatePeopleAuthorization(data.authorization);
-        if (!response.ok) throw new Error(data.error || "The claim could not be saved. Refresh People and try again.");
+        if (!response.ok) {
+          label.textContent = "Ownership verification required";
+          window.PeopleOwnership?.retry();
+          throw new Error(data.error || "The claim could not be saved. Refresh People and try again.");
+        }
         showOwned();
         claim.hidden = true;
+        window.PeopleOwnership?.retry();
       } catch (error) {
         alert(error.message);
         claim.disabled = false;
@@ -330,13 +341,13 @@ function addPerson(person, targetGallery = gallery, searchResult = false) {
   addTmdbImage(images, person);
   const variantSection = document.createElement("details");
   variantSection.className = "people-variant-section";
+  const imageSearch = googleImageSearchTile(person.name);
+  imageSearch.className = "people-image-search";
+  imageSearch.replaceChildren(document.createTextNode("Google Image Search"));
   if (Object.keys(person.style_availability || {}).length) {
     const summary = document.createElement("summary");
-    summary.textContent = "Show source images and optional historical styles";
-    const imageSearch = googleImageSearchTile(person.name);
-    imageSearch.className = "people-image-search";
-    imageSearch.replaceChildren(document.createTextNode("Google Image Search"));
-    variantSection.append(summary, window.PeopleImages.styleGallery(person), imageSearch);
+    summary.textContent = "Show source images";
+    variantSection.append(summary, window.PeopleImages.styleGallery(person));
   } else variantSection.hidden = true;
 
   const flagReason = document.createElement("aside");
@@ -346,6 +357,7 @@ function addPerson(person, targetGallery = gallery, searchResult = false) {
     flagReason.append(label, document.createTextNode(person.flag_reason));
   } else flagReason.hidden = true;
   card.append(controls, identity, detail, knownFor, guidance, flagReason, ownershipControls(person), images, styleAvailability(person), variantSection);
+  card.append(imageSearch);
   targetGallery.append(card);
   return card;
 }
@@ -375,6 +387,7 @@ updateControls();
 const apiParams = filteredParams(page);
 apiParams.set("per_page", matchMedia("(max-width: 760px)").matches ? "10" : "25");
 apiParams.set("background", "1");
+apiParams.set("ownership_details", "omit");
 const loadingPanel = document.querySelector("#people-loading");
 const loadingTitle = document.querySelector("#people-loading-title");
 const loadingDetail = document.querySelector("#people-loading-detail");
@@ -386,23 +399,17 @@ let loadingTimer;
 let loadingStarted;
 let renderedPeople = "";
 let stopped = false;
-let ownershipPreview = new Map();
-
 function renderPeoplePage({ people, page: currentPage, total: totalResults, total_pages: totalPages, actions_enabled: canManagePeople, available_tags: availableTags, loading, authorization }) {
   updatePeopleAuthorization(authorization);
-  if (authorization?.state === "verified") {
-    ownershipPreview = new Map(people.filter((person) => person.ownership_visible && person.tmdb_id).map((person) => [person.tmdb_id, {
-      ownership_visible: true, owner: person.owner, is_owner: person.is_owner,
-    }]));
-  } else if (authorization?.state === "service_unavailable") {
-    // An absent field is not an ownership transition. Keep only clearly marked
-    // last-verified display details; NEVER retain claim eligibility.
-    people = people.map((person) => ownershipPreview.has(person.tmdb_id) ? {
-      ...person, ...ownershipPreview.get(person.tmdb_id), can_claim: false, ownership_stale: true,
-    } : person);
+  if (authorization && authorization.state !== "verified") {
+    // Unknown authorization is neither Unclaimed nor permission to disclose a
+    // previous owner's name. Only the status message remains visible.
+    people = people.map((person) => {
+      const publicPerson = { ...person };
+      ["owner", "ownership_visible", "is_owner", "can_claim", "ownership_stale"].forEach((key) => { delete publicPerson[key]; });
+      return publicPerson;
+    });
     canManagePeople = false;
-  } else if (authorization) {
-    ownershipPreview.clear();
   }
   const signature = JSON.stringify([people, currentPage, totalResults, totalPages, canManagePeople, availableTags, !people.length && loading?.refreshing]);
   // Keep loaded portraits and expanded cards in place during progress polling.
@@ -448,7 +455,7 @@ function updatePeopleLoading(loading, hasPeople, pendingChecks = false) {
   } else if (busy) {
     loadingDetail.textContent = `${hasPeople ? "Showing saved people while their details and posters are checked." : "Waiting for IMDb, TMDb, or Kometa poster checks."} Unavailable checks stay pending. ${elapsed >= 15 ? "Some services are responding slowly; you can keep searching while this runs." : "You can search for a person while this runs."}`;
   } else {
-    loadingDetail.textContent = loading?.phase === "failed" ? "The refresh stopped. Saved people remain available; use Check again to retry." : pendingChecks ? "People loaded. Some required source checks are unavailable and remain pending; open Source availability for details." : "People loaded. Expand Source availability to review the two required outputs; historical styles are optional references.";
+    loadingDetail.textContent = loading?.phase === "failed" ? "The refresh stopped. Saved people remain available; use Check again to retry." : pendingChecks ? "People loaded. Some required source checks are unavailable and remain pending; open Source availability for details." : "People loaded. Expand Show source images to review Original and Transparent.";
   }
 }
 
@@ -466,9 +473,14 @@ async function loadPeoplePage(retry = false) {
     if (retry) params.set("retry", "1");
     const response = await fetch(`/api/people?${params}`, { signal: controller.signal, cache: "no-store" });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Unable to load people.");
+    if (!response.ok) {
+      updatePeopleAuthorization(data.authorization);
+      window.PeopleOwnership?.failure(data.authorization);
+      throw new Error(data.error || "Unable to load people.");
+    }
     if (stopped) return;
-    renderPeoplePage(data);
+    if (window.PeopleOwnership) window.PeopleOwnership.show(data);
+    else renderPeoplePage(data);
     updatePeopleLoading(data.loading, data.people.length > 0, data.people.some((person) => ["primary", "transparent"].some((key) => !["present", "missing"].includes(person.style_availability?.[key]?.status))));
     if (data.loading?.refreshing) {
       if (Date.now() - loadingStarted >= 180000) {

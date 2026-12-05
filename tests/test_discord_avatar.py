@@ -62,6 +62,8 @@ def test_avatar_is_private_current_account_only_and_sanitized(avatar):
     request, timeout = calls[0]
     assert request.full_url == f"https://cdn.discordapp.com/avatars/{state['user']['id']}/a_{'a' * 32}.png?size=128"
     assert request.get_header("Authorization") is None and timeout == 3
+    assert request.get_header("User-agent") == support.DISCORD_USER_AGENT
+    assert response.headers["X-Avatar-Status"] == "available"
     assert [path for path, *_ in api_calls] == ["/users/@me"]  # No guild authority needed for one's own avatar.
     assert client.get("/support/avatar").data == response.data
     assert len(calls) == len(api_calls) == 1
@@ -180,7 +182,9 @@ def test_avatar_enforces_stream_byte_and_time_limits(avatar, monkeypatch):
 def test_avatar_has_generic_fallback_for_no_custom_image(avatar):
     (_, client, _, _, state, _), calls = avatar
     state["user"]["avatar"] = None
-    assert client.get("/support/avatar").data == discord_avatar.GENERIC_AVATAR
+    response = client.get("/support/avatar")
+    assert response.data == discord_avatar.GENERIC_AVATAR
+    assert response.headers["X-Avatar-Status"] == "no_custom_avatar"
     assert not calls
 
 
@@ -194,3 +198,32 @@ def test_avatar_cache_cannot_be_read_by_another_authenticated_account(avatar):
         cookie["discord_oauth"] = sid
     assert other.get("/support/avatar").data == discord_avatar.GENERIC_AVATAR
     assert len(calls) == 1
+
+
+def test_cdn_user_agent_rejection_is_fixed_and_failures_have_safe_reason_codes(avatar, monkeypatch, caplog):
+    (_, client, _, _, state, _), calls = avatar
+
+    def cdn(request, timeout):
+        if request.get_header("User-agent") != support.DISCORD_USER_AGENT:
+            raise HTTPError(request.full_url, 403, "private-upstream-token", {}, None)
+        return CDNResponse(png(), request.full_url)
+
+    monkeypatch.setattr(discord_avatar, "urlopen", cdn)
+    assert client.get("/support/avatar").headers["X-Avatar-Status"] == "available"
+    # A distinct opaque session avoids the successful image's private cache.
+    app = client.application
+    second = app.test_client()
+    sid = app.extensions["discord_oauth"].create(state["user"], app.config, {"access_token": "private-access", "refresh_token": "private-refresh", "expires_at": 9999999999})
+    with second.session_transaction() as cookie:
+        cookie["discord_oauth"] = sid
+    monkeypatch.setattr(discord_avatar, "urlopen", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://cdn.discordapp.com", 403, "private-upstream-token", {}, None)))
+    response = second.get("/support/avatar")
+    assert response.data == discord_avatar.GENERIC_AVATAR and response.headers["X-Avatar-Status"] == "cdn_http_403"
+    assert "cdn_http_403" in caplog.text
+    assert all(private not in caplog.text + str(response.headers) for private in [state["user"]["id"], "private-upstream-token", "private-access", "cdn.discordapp.com"])
+
+
+def test_missing_identity_metadata_is_not_misreported_as_no_custom_avatar(avatar):
+    (_, client, _, _, state, _), _ = avatar
+    del state["user"]["avatar"]
+    assert client.get("/support/avatar").headers["X-Avatar-Status"] == "identity_metadata_missing"

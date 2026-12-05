@@ -18,12 +18,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from flask import Blueprint, Response, abort, current_app, g, redirect, render_template, request, session, url_for
 
 from .discord_oauth import ACCOUNT_SESSION_SECONDS, DiscordOAuthStore, token_payload
-from .discord_avatar import GENERIC_AVATAR, fetch_avatar
+from .discord_avatar import DISCORD_USER_AGENT, GENERIC_AVATAR, AvatarError, fetch_avatar
 from .oauth_crypto import CredentialStorageError
 
 DISCORD_API_URL = "https://discord.com/api/v10"
 DISCORD_AUTHORIZE_URL = "https://discord.com/oauth2/authorize"
-DISCORD_USER_AGENT = "Kometa-Logscan/1.0 (+https://github.com/Kometa-Team/Logscan)"
 
 
 class _NoDiscordRedirect(HTTPRedirectHandler):
@@ -86,6 +85,11 @@ def people_session_member() -> dict:
     with preview["lock"]:
         if reference:
             preview["revision"] += 1
+            preview["revisions"][reference] = preview["revision"]
+            preview["revisions"].move_to_end(reference)
+            while len(preview["revisions"]) > 128:
+                expired, _ = preview["revisions"].popitem(last=False)
+                preview["entries"].pop(expired, None)
         g.people_preview_revision = preview["revision"]
         preview["entries"].pop(reference, None)
     try:
@@ -117,7 +121,7 @@ def _reauthorize():
 
 def people_display_member():
     """Short-lived display authority for repository polls, NEVER mutations."""
-    if request.method != "GET" or request.endpoint != "people" or request.args.get("background") != "1":
+    if request.method != "GET" or not (request.endpoint == "people_ownership" or (request.endpoint == "people" and request.args.get("background") == "1")):
         return people_session_member()
     if hasattr(g, "people_display_member"):
         return g.people_display_member
@@ -125,8 +129,14 @@ def people_display_member():
         grant = _oauth_store().get(session.get("discord_oauth"), current_app.config)
     except (CredentialStorageError, sqlite3.Error, OSError, ValueError, KeyError, TypeError):
         return people_session_member()  # Existing typed, fail-closed diagnostics.
-    if not grant or grant["refreshing"] or grant.get("expires_at", 0) <= time.time() + 30:
+    if not grant or grant["refreshing"]:
         return people_session_member()
+    member = None
+    if grant.get("expires_at", 0) <= time.time() + 30:
+        member = people_session_member()
+        grant = _oauth_store().get(session.get("discord_oauth"), current_app.config)
+        if not grant:
+            _reauthorize()
     reference = _oauth_store().reference(session.get("discord_oauth"))
     identity = (
         hashlib.sha256(grant.get("access_token", "").encode()).digest(),
@@ -137,17 +147,19 @@ def people_display_member():
     preview = current_app.extensions["people_membership_preview"]
     with preview["lock"]:
         cached = preview["entries"].get(reference)
-        if cached and cached[0] > time.monotonic() and cached[1] == identity:
+        if member is None and cached and cached[0] > time.monotonic() and cached[1] == identity:
             g.people_display_member = cached[2]
             g.people_display_cached = True
+            g.people_display_deadline = cached[0]
             return cached[2]
-    member = people_session_member()
+    member = member or people_session_member()
     # Only successful verification is cached. Fresh checks invalidate the old
     # entry first, so a denial cannot leave a previously authorized preview.
     with preview["lock"]:
         # A slower read cannot restore a preview after a newer fresh denial.
-        if preview["revision"] == g.people_preview_revision:
-            preview["entries"][reference] = (time.monotonic() + min(60, grant["expires_at"] - time.time() - 30), identity, member)
+        if preview["revisions"].get(reference) == g.people_preview_revision:
+            g.people_display_deadline = time.monotonic() + min(60, grant["expires_at"] - time.time() - 30)
+            preview["entries"][reference] = (g.people_display_deadline, identity, member)
             preview["entries"].move_to_end(reference)
             while len(preview["entries"]) > 128:
                 preview["entries"].popitem(last=False)
@@ -233,6 +245,7 @@ def people_authorization_status(*, display=False):
         result = {"state": "verified", "contributor": True, "maintainer": member["maintainer"]}
         if display:
             result["verification"] = "recent" if getattr(g, "people_display_cached", False) else "current"
+            result["valid_for_seconds"] = max(0, min(60, int(getattr(g, "people_display_deadline", time.monotonic()) - time.monotonic())))
         return result
     except PeopleAuthorizationError as error:
         result = {"state": error.code, "message": str(error)}
@@ -290,15 +303,19 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
     @blueprint.get("/avatar")
     def avatar():
         # No user IDs, URLs or selectors are accepted, even for signed-in users.
-        image, status = GENERIC_AVATAR, 200
+        image, status, reason, stage = GENERIC_AVATAR, 200, "reauthorization_required", "identity"
         sid = session.get("discord_oauth")
         try:
             if request.args or request.headers.get("Sec-Fetch-Site") == "cross-site":
                 status = 400
+                reason = "invalid_request"
             else:
                 grant = _oauth_store().get(sid, current_app.config) if sid else None
                 if not grant:
                     status = 401
+                    reason = "authentication_required"
+                elif grant["refreshing"]:
+                    reason = "refresh_in_progress"
                 elif grant.get("access_token") and grant.get("refresh_token") and not grant["refreshing"] and avatar_slots.acquire(blocking=False):
                     try:
                         if grant["expires_at"] <= time.time() + 30:
@@ -310,6 +327,7 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
                             cached = avatar_cache.get(key)
                         if cached and cached[0] > time.monotonic():
                             image = cached[1]
+                            reason = cached[2]
                         else:
                             try:
                                 user = _discord_get("/users/@me", grant["access_token"])
@@ -319,23 +337,46 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
                                 grant = _refresh_oauth(sid, grant)
                                 user = _discord_get("/users/@me", grant["access_token"])
                             if not isinstance(user, dict) or user.get("id") != grant["user"]["id"]:
-                                raise ValueError("Mismatched avatar identity")
+                                raise AvatarError("identity_mismatch")
+                            if "avatar" not in user:
+                                raise AvatarError("identity_metadata_missing")
+                            stage = "cdn"
                             image = fetch_avatar(user)
+                            reason = "no_custom_avatar" if user.get("avatar") is None else "available"
                             with avatar_lock:
-                                avatar_cache[key] = (time.monotonic() + 60, image)
+                                avatar_cache[key] = (time.monotonic() + 60, image, reason)
                                 avatar_cache.move_to_end(key)
                                 while len(avatar_cache) > 128:
                                     avatar_cache.popitem(last=False)
                         current = _oauth_store().get(sid, current_app.config)
                         if not current or current.get("access_token") != grant["access_token"] or current["refreshing"]:
                             image = GENERIC_AVATAR
+                            reason = "session_changed"
                     finally:
                         avatar_slots.release()
-        except (CredentialStorageError, PeopleAuthorizationError, OSError, HTTPException, sqlite3.Error, ValueError, KeyError, TypeError):
+                else:
+                    reason = "avatar_busy" if grant.get("access_token") and grant.get("refresh_token") else "reauthorization_required"
+        except AvatarError as error:
+            reason = str(error)
+            image = GENERIC_AVATAR
+        except HTTPError as error:
+            reason = f"{stage}_http_{error.code}"
+            image = GENERIC_AVATAR
+        except CredentialStorageError:
+            reason = "credential_storage_unavailable"
+            image = GENERIC_AVATAR
+        except PeopleAuthorizationError as error:
+            reason = error.code
+            image = GENERIC_AVATAR
+        except (OSError, HTTPException, sqlite3.Error, ValueError, KeyError, TypeError):
             # Upstream URLs contain IDs. Never log exceptions or response bodies.
             image = GENERIC_AVATAR
+            reason = f"{stage}_unavailable"
+        if sid and reason not in {"available", "no_custom_avatar"}:
+            current_app.logger.warning("Discord avatar fallback: %s", reason)
         response = Response(image, status=status, mimetype="image/png")
         response.headers.update({"Cache-Control": "private, no-store", "Vary": "Cookie", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'"})
+        response.headers["X-Avatar-Status"] = reason
         return response
 
     @blueprint.app_errorhandler(CredentialStorageError)
@@ -348,7 +389,7 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
     @blueprint.record_once
     def register_oauth(state):
         state.app.extensions["discord_oauth"] = DiscordOAuthStore(store)
-        state.app.extensions["people_membership_preview"] = {"entries": OrderedDict(), "lock": Lock(), "revision": 0}
+        state.app.extensions["people_membership_preview"] = {"entries": OrderedDict(), "revisions": OrderedDict(), "lock": Lock(), "revision": 0}
 
     @blueprint.before_app_request
     def migrate_legacy_identity():
