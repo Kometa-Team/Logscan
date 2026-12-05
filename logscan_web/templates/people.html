@@ -7,14 +7,16 @@
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css', v='20261205-ownership-visibility') }}">
-  <script src="{{ url_for('static', filename='people_images.js', v='20261026-1') }}" defer></script><script src="{{ url_for('static', filename='confirm_dialog.js') }}" defer></script><script src="{{ url_for('static', filename='people.js', v='20261205-ownership-visibility') }}" defer></script>
-  <script src="{{ url_for('static', filename='people_search.js', v='20261204-requests') }}" defer></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css', v='20261205-people-ownership') }}">
+  <script src="{{ url_for('static', filename='people_images.js', v='20261205-canonical-pair') }}" defer></script><script src="{{ url_for('static', filename='confirm_dialog.js') }}" defer></script><script src="{{ url_for('static', filename='people.js', v='20261205-people-ownership') }}" defer></script>
+  <script src="{{ url_for('static', filename='people_ownership.js', v='20261205-1') }}" defer></script>
+  <script src="{{ url_for('static', filename='people_search.js', v='20261205-membership-status') }}" defer></script>
 </head>
 <body>
   {% set active_page = 'people' %}{% include '_site_header.html' %}
   <main class="shell people-shell">
     <p class="ownership-help">Requests may be anonymous. Sign in with Discord to claim unclaimed work; submitting while signed in claims it only if nobody owns it yet. Ownership does not approve artwork.</p>
+    <p id="people-authorization" class="ownership-help" role="status" aria-live="polite"><span id="people-authorization-message">Verifying Discord membership for People ownership…</span> <a id="people-reauthorize" href="{{ url_for('support.authorize', next='/people') }}" hidden>Verify Discord membership</a> <button id="people-verify-retry" class="secondary-button" type="button" hidden>Retry verification</button></p>
     <section class="hero"><p class="eyebrow">People Posters</p><h1><a class="page-heading-link" href="{{ request.full_path if request.query_string else request.path }}" title="Refresh this page">People</a></h1><p class="hero-copy">One queue for poster requests, people discovered in logs, and people currently trending across IMDb and TMDb. IMDb StarMeter people appear first, topped up to 250 from TMDb Popular People, with current TMDb profile images and matching Kometa People Images.</p>
       <dl class="usage-stats" aria-label="Service activity since tracking began">
         <div><dt>Logs processed</dt><dd>{{ "{:,}".format(usage_stats.logs_submitted) }}</dd></div>
@@ -43,6 +45,7 @@
           <button id="tag-search-clear" type="button" title="Clear tag filter" aria-label="Clear tag filter"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
         </form>
         <output id="tag-search-count" class="tag-search-count" aria-live="polite" hidden></output>
+        <label class="ownership-filter">Ownership<select id="ownership-filter" aria-label="Ownership filter"><option value="all">All</option><option value="unclaimed" disabled>Unclaimed</option><option value="mine" disabled>Claimed by me</option><option value="others" disabled>Claimed by others</option></select></label>
         <a id="people-export" class="secondary-button icon-button" href="/api/people/export" title="Export filtered processing list as a tmdbid|name text file" aria-label="Export filtered processing list as a tmdbid|name text file"><i class="fa-solid fa-file-lines" aria-hidden="true"></i></a>
       </div>
     </div>

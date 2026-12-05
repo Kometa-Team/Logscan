@@ -1,5 +1,5 @@
 /* TMDb identity selection and manual requests share the existing People dataset. */
-/* global addPerson */
+/* global addPerson, updatePeopleAuthorization */
 (() => {
   const form = document.querySelector("#poster-search");
   const input = document.querySelector("#poster-search-input");
@@ -28,6 +28,7 @@
 
   async function readResponse(response) {
     const data = await response.json();
+    updatePeopleAuthorization(data.authorization);
     if (!response.ok) throw new Error(data.error || "Unable to complete the request. Please try again.");
     return data;
   }
@@ -51,9 +52,10 @@
           }));
           add.textContent = "Request recorded";
           const owner = card.querySelector?.(".people-ownership span");
-          if (owner && data.owner) owner.textContent = `Claimed by ${data.owner.name}`;
+          if (owner && data.owner) owner.textContent = data.is_owner ? "Your claim" : `Claimed by ${data.owner.name}`;
           const claim = card.querySelector?.(".people-ownership button");
           if (claim && data.owner) claim.hidden = true;
+          window.PeopleOwnership?.retry();
           showStatus(data.message, "View result");
           if (sourcePerson) window.location.reload();
         } catch (error) {

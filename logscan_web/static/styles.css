@@ -249,6 +249,10 @@ h1 { margin: 0; max-width: 740px; font-size: clamp(2.5rem, 6vw, 4.35rem); line-h
 .source-dot.trending { background: #22d3ee; }
 .person-identity { display: flex; min-width: 0; align-items: center; flex-wrap: wrap; gap: 12px; }
 .people-ownership:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ownership-badge { padding: 4px 9px; border: 1px solid var(--border); border-radius: 8px; font-size: .85rem; }
+.ownership-filter { display: grid; gap: 3px; color: var(--muted); font-size: .75rem; min-width: 0; }
+.ownership-filter select { max-width: 100%; min-height: 40px; padding: 5px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; }
+.people-toolbar-actions { flex-wrap: wrap; }
 .people-owner-label { align-items: center; gap: 6px; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
 .people-owner-label:not([hidden]) { display: inline-flex; }
 .people-owner-label .fa-check { color: var(--accent-bright); font-size: .72rem; }
