@@ -93,7 +93,7 @@ development. Real process environment variables take precedence.
 
 - `LOGSCAN_API_KEY` authenticates automated log uploads. Generate a long random value.
 - `DISCORD_CLIENT_ID` and `DISCORD_CLIENT_SECRET` identify a Discord application used for account sign-in.
-- `DISCORD_BOT_TOKEN` enables live support-role revalidation on privileged requests. The bot must belong to the configured guild and its token must remain secret.
+- `DISCORD_BOT_TOKEN` is required for authenticated People requests, claims and fresh guild authorization. It also enables live support-role revalidation. The bot must belong to the configured guild and its token must remain secret. OAuth sign-in can succeed without this separate bot token; a successful Maintainer login does not establish People authorization readiness.
 - `DISCORD_REDIRECT_URI` must exactly match the application's OAuth redirect; production uses `https://logscan.kometa.team/support/callback`.
 - `DISCORD_GUILD_ID` is the Kometa Discord server ID.
 - `DISCORD_SUPPORT_ROLE_IDS` is a comma-separated allowlist of support or administrator role IDs. Holding any listed role grants access.
@@ -117,6 +117,17 @@ who gained a support role after signing in), and access is denied if validation
 fails; repeated checks within one request share a single lookup. Without a bot
 token, the role assertion expires after eight hours and requires a fresh OAuth
 sign-in.
+
+If People reports that Discord membership verification is unavailable, check that
+the **running container** has both `DISCORD_BOT_TOKEN` and `DISCORD_GUILD_ID`,
+and that the configured bot belongs to that guild. Changing a host `.env` alone
+does not update an existing container's environment; an authorized operator must
+apply the environment change through the normal deployment process. Do not paste
+tokens or full environment dumps into support messages. People verification logs
+distinguish missing configuration, Discord HTTP status, network failure and invalid
+responses without logging tokens or response bodies. A signed-in search hides
+request eligibility when verification fails; direct requests still fail closed.
+Anonymous submissions retain their existing behavior and do not grant ownership.
 
 ## Production
 

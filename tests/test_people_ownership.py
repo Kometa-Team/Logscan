@@ -293,6 +293,66 @@ def test_anonymous_duplicate_submission_does_not_disclose_existing_owner(service
     assert state["owner"]["id"] == "111" and len(state["submission_events"]) == 2
 
 
+@pytest.mark.parametrize("failure", ["missing_token", "missing_guild", 401, 403, 429, 503, "network", "malformed"])
+def test_signed_in_search_does_not_offer_request_when_guild_verification_fails(service, monkeypatch, caplog, failure):
+    _, create, root, _ = service
+    app = create()
+    client, headers = visitor(app, {"id": "111", "username": "Maintainer"})
+    with client.session_transaction() as session:
+        session.update(support_access=True, support_role_verified_at=time.time())
+    if failure == "missing_token":
+        app.config["DISCORD_BOT_TOKEN"] = ""
+    elif failure == "missing_guild":
+        app.config["DISCORD_GUILD_ID"] = ""
+
+    def lookup(*args, **kwargs):
+        if type(failure) is int:
+            raise HTTPError("https://discord.com/private", failure, "PRIVATE_FIXTURE_DETAIL", {}, None)
+        if failure == "network":
+            raise URLError("PRIVATE_FIXTURE_DETAIL")
+        if failure == "malformed":
+            return {"user": {"id": "wrong"}, "roles": ["54321"]}
+        pytest.fail("Missing configuration should not call Discord")
+
+    monkeypatch.setattr(support, "_discord_request", lookup)
+    person = client.get("/api/people/search?q=777").json["people"][0]
+    assert person["people_image_status"] == "incomplete" and person["tmdb_image_status"] == "available"
+    assert not person["can_add"] and "Discord membership verification is unavailable" in person["request_unavailable_reason"]
+    assert not {"owner", "can_claim", "ownership_visible"} & person.keys()
+    response = submit(client, headers)
+    assert response.status_code == 503 and response.json["error"] == person["request_unavailable_reason"]
+    assert not PeopleStore(root).list()  # Never downgrade a signed-in request to anonymous.
+    assert "PRIVATE_FIXTURE_DETAIL" not in caplog.text and "test-only-token" not in caplog.text
+    expected = (
+        "DISCORD_BOT_TOKEN"
+        if failure == "missing_token"
+        else "DISCORD_GUILD_ID" if failure == "missing_guild" else str(failure) if type(failure) is int else "network_error" if failure == "network" else "invalid_response"
+    )
+    assert expected in caplog.text
+
+
+def test_missing_bot_does_not_block_anonymous_request_or_grant_ownership(service):
+    _, create, root, _ = service
+    app = create()
+    app.config["DISCORD_BOT_TOKEN"] = ""
+    client, headers = visitor(app)
+    assert client.get("/api/people/search?q=777").json["people"][0]["can_add"]
+    assert submit(client, headers).status_code == 201
+    state = PeopleStore(root).ownership([777])[777]
+    assert state["owner"] is None and len(state["submission_events"]) == 1
+
+
+def test_verified_maintainer_keeps_request_and_auto_claim_behavior(service, monkeypatch):
+    _, create, root, _ = service
+    app = create()
+    client, headers = visitor(app, {"id": "111", "username": "Maintainer"})
+    monkeypatch.setattr(support, "_discord_request", lambda *args, **kwargs: {"user": {"id": "111", "username": "Maintainer"}, "roles": ["54321"]})
+    assert client.get("/api/people/search?q=777").json["people"][0]["can_add"]
+    assert submit(client, headers).status_code == 201
+    assert PeopleStore(root).ownership([777])[777]["owner"]["id"] == "111"
+    assert client.get("/api/people").json["actions_enabled"]
+
+
 def test_ordinary_store_reads_need_no_schema_or_writer_lock(service):
     _, _, root, _ = service
     store = discovered(root)

@@ -58,7 +58,9 @@ def people_session_member() -> dict:
     guild = current_app.config.get("DISCORD_GUILD_ID")
     token = current_app.config.get("DISCORD_BOT_TOKEN")
     if not guild or not token:
-        raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
+        missing = [key for key in ("DISCORD_GUILD_ID", "DISCORD_BOT_TOKEN") if not current_app.config.get(key)]
+        current_app.logger.warning("People Discord membership verification unavailable: missing configuration: %s", ", ".join(missing))
+        raise PeopleAuthorizationError("Discord membership verification is unavailable. Ask a Logscan administrator to configure People membership checks.", 503)
     try:
         member = _discord_request(f"/guilds/{guild}/members/{user['id']}", headers={"Authorization": f"Bot {token}"})
         if not isinstance(member, dict) or not isinstance(member.get("user"), dict) or member["user"].get("id") != user["id"]:
@@ -71,11 +73,15 @@ def people_session_member() -> dict:
     except HTTPError as error:
         if error.code == 404:
             raise PeopleAuthorizationError("Current Kometa Discord membership is required.", 403) from None
+        current_app.logger.warning("People Discord membership verification unavailable: Discord HTTP %s", error.code)
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503) from None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        reason = "network_error" if isinstance(error, OSError) else "invalid_response"
+        current_app.logger.warning("People Discord membership verification unavailable: %s", reason)
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503) from None
     name = member["user"].get("global_name") or member["user"].get("username") or user.get("username") or "Discord member"
     if not isinstance(name, str) or len(name) > 200:
+        current_app.logger.warning("People Discord membership verification unavailable: invalid_display_name")
         raise PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
     g.people_member = {"id": user["id"], "name": name, "maintainer": bool(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set()).intersection(roles))}
     return g.people_member

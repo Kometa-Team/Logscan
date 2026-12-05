@@ -2243,6 +2243,9 @@ def create_app() -> Flask:
             reason = "Repository verification is unavailable. Please try again later."
         person["request_unavailable_reason"] = reason
         annotate_ownership([person])
+        if person["can_add"] and (session.get("discord_user") or session.get("support_user")) and not optional_people_member():
+            person["can_add"] = False
+            person["request_unavailable_reason"] = g.people_optional_message
         return person
 
     @app.errorhandler(PeopleAuthorizationError)
@@ -2254,8 +2257,9 @@ def create_app() -> Flask:
             return g.people_optional_member
         try:
             g.people_optional_member = people_session_member()
-        except PeopleAuthorizationError:
+        except PeopleAuthorizationError as error:
             g.people_optional_member = None
+            g.people_optional_message = str(error)
         return g.people_optional_member
 
     def annotate_ownership(people):

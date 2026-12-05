@@ -157,6 +157,17 @@ test("verified nonowner sees only the claimant display name without claim contro
   assert.equal(descendants(area, (node) => node.tag === "button").length, 0);
 });
 
+test("a failed guild check explains unavailable requests without offering Request poster", async () => {
+  const person = { ...searchPerson(), can_add: false, request_unavailable_reason: "Discord membership verification is unavailable. Please try again later." };
+  const harness = searchHarness([{ people: [person] }]);
+  await harness.search("777");
+  const result = harness.ids["poster-search-result"];
+  assert.equal(descendants(result, (node) => node.textContent === "Request poster").length, 0);
+  assert.equal(descendants(result, (node) => node.textContent === person.request_unavailable_reason).length, 1);
+  assert.equal(descendants(result, (node) => node.className === "people-ownership")[0].hidden, true);
+  assert.equal(harness.calls.length, 1);
+});
+
 function searchPerson(status = "incomplete", alreadyAdded = false) {
   return {
     tmdb_id: 777, name: "张子枫 <script>", sources: [], tmdb_person_url: "https://www.themoviedb.org/person/777",
