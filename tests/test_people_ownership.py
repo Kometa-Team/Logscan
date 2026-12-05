@@ -2,10 +2,12 @@
 
 import sqlite3
 import time
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from urllib.error import HTTPError, URLError
+from unittest.mock import patch
 
 import pytest
 
@@ -32,10 +34,10 @@ def test_direct_submissions_preserve_events_and_never_steal(service):
     assert submit(anonymous, headers).json["owner"] is None
     first, headers = visitor(app, {"id": "111", "username": "Same name"})
     result = submit(first, headers)
-    assert result.json["owner"]["id"] == "111"
-    original = result.json["submission_events"][:]
+    assert result.json["owner"] == {"name": "Same name"}
+    original = PeopleStore(root).ownership([777])[777]["submission_events"][:]
     second, headers = visitor(app, {"id": "222", "username": "Same name"})
-    assert submit(second, headers).json["owner"]["id"] == "111"
+    assert submit(second, headers).json["owner"] == {"name": "Same name"}
     assert claim(second, headers).status_code == 409
     restarted = PeopleStore(root).ownership([777])[777]
     assert restarted["submission_events"][:2] == original
@@ -50,7 +52,7 @@ def test_claim_is_explicit_for_log_and_automated_discovery(service):
     assert store.ownership([777])[777]["owner"] is None
     client, headers = visitor(create(), {"id": "222", "username": "Contributor"})
     result = claim(client, headers)
-    assert result.status_code == 200 and result.json["owner"]["id"] == "222"
+    assert result.status_code == 200 and result.json["owner"] == {"name": "Contributor"}
     assert claim(client, headers).json == result.json
     assert len(store.ownership([777])[777]["ownership_history"]) == 1
     assert store.list()[0]["requested_by"] == [{"id": "111", "name": "Log uploader"}]
@@ -208,3 +210,128 @@ def test_uncertain_inventory_is_not_verified_absence(condition):
         else:
             inventory.checked_at = (datetime.now(UTC) + timedelta(hours=2 if condition == "future" else -2)).isoformat()
     assert assess_people_images({"name": "Person"}, {style.label: inventory})["style_availability"]["primary"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("authenticated", [False, True])
+def test_public_payloads_minimize_identity_and_event_details(service, authenticated):
+    _, create, root, _ = service
+    app = create()
+    user_id = "111222333444555666"
+    client, headers = visitor(app, {"id": user_id, "username": "Display name"})
+    response = submit(client, headers)
+    assert response.status_code == 201
+    if not authenticated:
+        client, _ = visitor(app)
+    payloads = [response.json, client.get("/api/people").json, client.get("/api/people/search?q=777").json]
+    for payload in payloads:
+        text = json.dumps(payload)
+        assert user_id not in text
+        assert "ownership_history" not in text and "submission_events" not in text
+        assert "claimed_at" not in text and "requested_at" not in text
+    person = next(person for person in payloads[1]["people"] if person["tmdb_id"] == 777)
+    assert person["owner"] == {"name": "Display name"}
+    assert person["is_owner"] is authenticated
+    assert person["requested_by"] == [{"name": "Display name"}]
+    assert person["submission_count"] == 1
+    # Minimization is a response boundary, never a destructive data migration.
+    state = PeopleStore(root).ownership([777])[777]
+    assert state["owner"]["id"] == user_id and state["submission_events"][0]["id"] == user_id
+
+
+def test_ordinary_store_reads_need_no_schema_or_writer_lock(service):
+    _, _, root, _ = service
+    store = discovered(root)
+    with sqlite3.connect(root / "dedup.sqlite3") as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with (
+            patch.object(store, "_ownership_schema", side_effect=AssertionError("DDL on read")),
+            patch.object(store.transactions, "_transaction", side_effect=AssertionError("Writer lock on read")),
+        ):
+            assert store.ownership([777])[777]["owner"] is None
+            assert store.list()[0]["tmdb_id"] == 777
+
+
+@pytest.mark.parametrize("operation", ["submission", "claim"])
+def test_failed_durable_commit_never_acknowledges_or_grants(service, monkeypatch, operation):
+    _, create, root, _ = service
+    store = discovered(root)
+    app = create()
+    client, headers = visitor(app, {"id": "111", "username": "Contributor"})
+    before = store.path.read_bytes()
+    real_connect = sqlite3.connect
+
+    class CommitFailure:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, key):
+            return getattr(self.connection, key)
+
+        def commit(self):
+            if self.connection.execute("SELECT COUNT(*) FROM people_claims").fetchone()[0]:
+                raise sqlite3.OperationalError("injected durable commit failure")
+            return self.connection.commit()
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: CommitFailure(real_connect(*args, **kwargs)))
+    response = submit(client, headers) if operation == "submission" else claim(client, headers)
+    assert response.status_code == 503
+    assert store.path.read_bytes() == before
+    state = store.ownership([777])[777]
+    assert state == {"owner": None, "ownership_history": [], "submission_events": []}
+    monkeypatch.setattr(sqlite3, "connect", real_connect)
+    recovered = PeopleStore(root)
+    assert recovered.list()[0]["requested_by"] == [{"id": "111", "name": "Log uploader"}]
+
+
+def test_committed_submission_recovers_after_json_projection_failure(service):
+    _, create, root, _ = service
+    store = discovered(root)
+    app = create()
+    client, headers = visitor(app, {"id": "222", "username": "Contributor"})
+    before = store.path.read_bytes()
+    with patch.object(PeopleStore, "_write", side_effect=OSError("injected projection failure")):
+        response = submit(client, headers)
+    assert response.status_code == 503  # Never acknowledge incomplete projection.
+    assert store.path.read_bytes() == before
+    state = store.ownership([777])[777]
+    assert state["owner"]["id"] == "222" and len(state["submission_events"]) == 1
+    # Startup replays only the committed snapshot. No receipt/history is invented.
+    recovered = PeopleStore(root)
+    assert recovered.list()[0]["requested_by"] == [{"id": "111", "name": "Log uploader"}, {"id": "222", "name": "Contributor"}]
+    assert recovered.ownership([777])[777] == state
+    with sqlite3.connect(root / "dedup.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM people_json_pending").fetchone()[0] == 0
+    other, headers = visitor(create(), {"id": "333", "username": "Other"})
+    assert claim(other, headers).status_code == 409
+
+
+def test_legacy_metadata_upgrade_does_not_rewrite_requesters_or_claim(service):
+    _, _, root, _ = service
+    legacy = [
+        {
+            "key": "tmdb-777",
+            "tmdb_id": 777,
+            "name": "Person",
+            "requested_by": [{"id": "111", "name": "Original"}],
+            "manual_requests": [{"id": "111", "name": "Original", "requested_at": "historical"}],
+            "source_styles": ["bw", "signature"],
+        }
+    ]
+    path = root / "people.json"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    original = path.read_bytes()
+    upgraded = PeopleStore(root)
+    assert upgraded.list() == legacy and path.read_bytes() == original
+    assert upgraded.ownership([777])[777] == {"owner": None, "ownership_history": [], "submission_events": []}
+
+
+@pytest.mark.parametrize("action", ["check", "exclude", "flag"])
+def test_maintainer_controls_require_csrf_and_remain_functional(service, monkeypatch, action):
+    _, create, root, _ = service
+    discovered(root)
+    client, headers = visitor(create(), {"id": "111", "username": "Maintainer"})
+    monkeypatch.setattr(support, "_discord_request", lambda *args, **kwargs: {"user": {"id": "111", "username": "Maintainer"}, "roles": ["54321"]})
+    endpoint = f"/api/people/tmdb-777/{action}"
+    payload = {"reason": "Needs review"} if action == "flag" else None
+    assert client.post(endpoint, json=payload).status_code == 403
+    assert client.post(endpoint, headers=headers, json=payload).status_code in {200, 204}

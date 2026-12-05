@@ -2282,7 +2282,7 @@ class PeopleUnionTests(unittest.TestCase):
 
     def test_known_requester_is_returned_with_missing_person(self):
         person = next(person for person in self.request_people() if person["tmdb_id"] == 1)
-        self.assertEqual(person["requested_by"], [{"name": "Request User", "id": "123"}])
+        self.assertEqual(person["requested_by"], [{"name": "Request User"}])
         self.assertEqual(person["provenance_tags"], ["Log Upload"])
 
     def test_log_upload_tag_is_searchable_for_historical_records(self):
@@ -2293,7 +2293,7 @@ class PeopleUnionTests(unittest.TestCase):
     def test_historical_log_record_uses_searchable_unknown_requester(self):
         people = self.request_people(tag="unknown")
         self.assertEqual([person["tmdb_id"] for person in people], [3])
-        self.assertEqual(people[0]["requested_by"], [{"name": "Unknown", "id": None}])
+        self.assertEqual(people[0]["requested_by"], [{"name": "Unknown"}])
 
     def test_requesters_accumulate_without_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2406,7 +2406,7 @@ class PeopleUnionTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 people = response.get_json()["people"]
                 alice = next(person for person in people if person["tmdb_id"] == 1)
-                self.assertEqual(alice["requested_by"], [{"name": "Automation", "id": "automation:top-250"}])
+                self.assertEqual(alice["requested_by"], [{"name": "Automation"}])
                 self.assertEqual(alice["provenance_tags"], ["Automated Top 250"])
                 self.assertNotIn("Completed Person", [record["name"] for record in PeopleStore(directory).list()])
                 self.assertEqual(AnonymousAnalyticsStore(directory).snapshot()["totals"]["people_submitted"], 1)

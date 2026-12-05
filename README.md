@@ -232,6 +232,9 @@ item; duplicate requests never replace its owner. Anonymous requests, log discov
 Cards show the owner separately from submitters. Claims use immutable Discord user
 IDs, not display names. There is no release or reassignment endpoint in this increment;
 even Maintainers cannot overwrite another claim. Ownership is not artwork approval.
+Public API responses expose owner/requester display names and a submission count,
+not Discord IDs, ownership histories, per-request timestamps or submission events.
+The original IDs and event details remain server-side for authorization and audit.
 
 People mutations require a fresh guild-member lookup using the existing
 `DISCORD_BOT_TOKEN`, plus a signed OAuth identity and session CSRF token.
@@ -258,15 +261,27 @@ refresh that data when the renderer's fonts change.
 
 No additional service is required. Existing records remain readable and are not
 retroactively claimed. Claims, append-only ownership history and submission events
-are created lazily in the existing `dedup.sqlite3`. SQLite `BEGIN IMMEDIATE` and a
+are initialized at PeopleStore startup in the existing `dedup.sqlite3`. Ordinary
+ownership and backlog reads use read-only connections without schema writes or
+`BEGIN IMMEDIATE`. SQLite `BEGIN IMMEDIATE` and a
 unique TMDb claim key serialize claims across processes. Claims survive backlog
 deletion and rediscovery. Existing JSON attribution is retained rather than fabricated
-into retrospective submission events. Metadata still uses atomic JSON replacement;
-an unsuccessful SQLite commit may leave updated JSON metadata, but never a granted
-claim or acknowledged submission. Back up **both** `people.json` and `dedup.sqlite3`
+into retrospective submission events. Submission metadata, the event and any
+auto-claim commit in one SQLite transaction. A `people_json_pending` row holds
+the committed JSON projection until its atomic, fsynced replacement succeeds.
+Failed database commits change neither JSON nor ownership. Failed JSON writes
+return an error, retaining the committed projection for replay at startup or the
+next backlog access before further metadata changes. Retrying an unacknowledged
+submission may record another event; it cannot steal ownership or lose the first.
+Claims and requests return success only after durable commits and projection.
+Back up **both** `people.json` and `dedup.sqlite3`
 together while the service is stopped. To roll back, stop mutations first and preserve
 the database: older code cannot enforce ownership and must not accept new ownership
-operations. Do not delete the new tables or histories during rollback.
+operations. Before downgrading, let the current version finish any pending JSON
+projection and verify `people_json_pending` is empty; if storage recovery fails,
+keep writes disabled and repair storage before reverting. Do not delete the new
+tables or histories during rollback. A pre-upgrade backup restoration is a separate,
+explicit data-loss decision, never an automatic application rollback.
 
 A throttle table is created automatically in the existing
 `dedup.sqlite3`: searches allow 30 per minute; requests allow 10 per ten minutes

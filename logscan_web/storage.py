@@ -722,6 +722,24 @@ class PeopleStore:
     def __init__(self, root: str | os.PathLike[str]):
         self.path = Path(root) / "people.json"
         self.transactions = ScanStore(root)
+        with self.transactions._transaction() as connection:
+            self._ownership_schema(connection)
+            self._recover_projection(connection)
+
+    @contextmanager
+    def _ownership_read(self):
+        connection = sqlite3.connect((self.transactions.root / "dedup.sqlite3").resolve().as_uri() + "?mode=ro", uri=True, timeout=60)
+        try:
+            connection.execute("BEGIN")
+            yield connection
+        finally:
+            connection.close()
+
+    def _recover_projection(self, connection):
+        row = connection.execute("SELECT document FROM people_json_pending WHERE id=1").fetchone()
+        if row:
+            self._write(json.loads(row[0]))
+            connection.execute("DELETE FROM people_json_pending WHERE id=1")
 
     @staticmethod
     def _ownership_schema(connection):
@@ -730,6 +748,7 @@ class PeopleStore:
             "CREATE TABLE IF NOT EXISTS people_claims (tmdb_id INTEGER PRIMARY KEY, discord_id TEXT NOT NULL, name TEXT NOT NULL, claimed_at TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_ownership_history (sequence INTEGER PRIMARY KEY, tmdb_id INTEGER NOT NULL, discord_id TEXT NOT NULL, name TEXT NOT NULL, occurred_at TEXT NOT NULL, source TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_submission_events (sequence INTEGER PRIMARY KEY, tmdb_id INTEGER NOT NULL, request_json TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_json_pending (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL)",
         ):
             connection.execute(statement)
         for table in ("people_ownership_history", "people_submission_events"):
@@ -762,8 +781,7 @@ class PeopleStore:
         if not ids:
             return {}
         result = {value: {"owner": None, "ownership_history": [], "submission_events": []} for value in ids}
-        with self.transactions._transaction() as connection:
-            self._ownership_schema(connection)
+        with self._ownership_read() as connection:
             for offset in range(0, len(ids), 500):
                 selected = ids[offset : offset + 500]
                 marks = ",".join("?" for _ in selected)
@@ -780,7 +798,7 @@ class PeopleStore:
     def claim(self, person_key: str, actor: dict) -> dict:
         """Only unclaimed -> claimed; no release/reassignment operation exists."""
         with self.transactions._transaction() as connection:
-            self._ownership_schema(connection)
+            self._recover_projection(connection)
             person = next((item for item in self._read() if item["key"] == person_key or person_key == f"tmdb-{item.get('tmdb_id')}"), None)
             if person is None:
                 raise KeyError(person_key)
@@ -808,7 +826,12 @@ class PeopleStore:
             return True
 
     def list(self) -> list[dict]:
-        with self.transactions._transaction():
+        with self._ownership_read() as connection:
+            pending = connection.execute("SELECT 1 FROM people_json_pending WHERE id=1").fetchone()
+        if not pending:
+            return self._read()
+        with self.transactions._transaction() as connection:
+            self._recover_projection(connection)
             return self._read()
 
     def get(self, key: str) -> dict | None:
@@ -818,7 +841,8 @@ class PeopleStore:
         """Update a repository snapshot in one write without changing log history."""
         from .people_images import assess_people_images
 
-        with self.transactions._transaction():
+        with self.transactions._transaction() as connection:
+            self._recover_projection(connection)
             people = self._read()
             changed = False
             for person in people:
@@ -842,6 +866,7 @@ class PeopleStore:
         person = {key: value for key, value in person.items() if key not in {"owner", "ownership_history", "submission_events", "can_claim", "is_owner"}}
         submission = dict(person["manual_requests"][0]) if record_submission else None
         with self.transactions._transaction() as connection:
+            self._recover_projection(connection)
             people = self._read()
             existing = next((item for item in people if item["key"] == person["key"] or (person.get("tmdb_id") and item.get("tmdb_id") == person["tmdb_id"])), None)
             if existing and existing.get("tmdb_id") and person.get("tmdb_id") and existing["tmdb_id"] != person["tmdb_id"]:
@@ -941,18 +966,23 @@ class PeopleStore:
                 result = {**person, "created_at": datetime.now(UTC).isoformat(), "last_seen_at": datetime.now(UTC).isoformat()}
                 people.append(result)
                 created = True
-            self._write(people)
             if record_submission:
-                self._ownership_schema(connection)
+                connection.execute("INSERT OR REPLACE INTO people_json_pending VALUES (1, ?)", (json.dumps(people, ensure_ascii=False),))
                 person_id = result["tmdb_id"]
                 submission["source_key"] = unresolved_key
                 connection.execute("INSERT INTO people_submission_events VALUES (NULL, ?, ?)", (person_id, json.dumps(submission, ensure_ascii=False)))
                 if submission_actor is not None:
                     self._claim(connection, person_id, submission_actor, "submission")
-            return result.copy(), created
+            else:
+                self._write(people)
+        if record_submission:
+            with self.transactions._transaction() as connection:
+                self._recover_projection(connection)
+        return result.copy(), created
 
     def delete(self, key: str) -> bool:
-        with self.transactions._transaction():
+        with self.transactions._transaction() as connection:
+            self._recover_projection(connection)
             people = self._read()
             remaining = [person for person in people if person["key"] != key]
             if len(remaining) == len(people):
@@ -971,7 +1001,10 @@ class PeopleStore:
 
     def _write(self, people: list[dict]) -> None:
         temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(people, ensure_ascii=False), encoding="utf-8")
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(people, ensure_ascii=False))
+            handle.flush()
+            os.fsync(handle.fileno())
         temporary.replace(self.path)
 
 

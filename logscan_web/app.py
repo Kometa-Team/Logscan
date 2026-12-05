@@ -2264,9 +2264,14 @@ def create_app() -> Flask:
         stored_ids = {person.get("tmdb_id") for person in people_store.list()} if member else set()
         for person in people:
             state = ownership.get(person.get("tmdb_id"), {"owner": None, "ownership_history": [], "submission_events": []})
-            person.update(state)
+            person.update(public_ownership(state))
+            person["requested_by"] = [{"name": item["name"]} for item in person.get("requested_by", []) if item.get("name")]
             person["can_claim"] = bool(member and person.get("tmdb_id") in stored_ids and state["owner"] is None)
             person["is_owner"] = bool(member and state["owner"] and state["owner"]["id"] == member["id"])
+
+    def public_ownership(state):
+        # The UI needs a display label, not stable account IDs or event details.
+        return {"owner": {"name": state["owner"]["name"]} if state["owner"] else None, "submission_count": len(state["submission_events"])}
 
     def require_people_csrf():
         token = session.get("people_csrf", "")
@@ -2288,7 +2293,7 @@ def create_app() -> Flask:
         except (OSError, sqlite3.Error):
             return jsonify(error="Unable to save the claim. Please try again later."), 503
         people_loader.invalidate()
-        return jsonify(owner=owner, can_claim=False, is_owner=True)
+        return jsonify(owner={"name": owner["name"]}, can_claim=False, is_owner=True)
 
     @app.get("/api/people/search")
     @people_service_errors
@@ -2387,7 +2392,7 @@ def create_app() -> Flask:
             analytics.record_people_submitted(1)
         people_loader.invalidate()
         ownership = people_store.ownership([details["id"]])[details["id"]]
-        return jsonify(tmdb_id=details["id"], already_added=not created, message="Request recorded", **ownership), 201 if created else 200
+        return jsonify(tmdb_id=details["id"], already_added=not created, message="Request recorded", **public_ownership(ownership)), 201 if created else 200
 
     @app.get("/api/people")
     def people():
