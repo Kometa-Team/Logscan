@@ -10,7 +10,8 @@ cannot claim People work or approve an artifact. The source contract remains
 
 ## Deployment and dependencies
 
-This increment depends on the People ownership PR (#129). It can run without an
+This increment builds on the already-merged People ownership PR (#129), present
+in main at `9e1b805b99b5d8520f6427f1921a9cf05cbb3133`. It can run without an
 AI worker; processing stays queued until an eligible worker connects. It is not
 an end-to-end processing deployment by itself. The review UI follows separately.
 Do not deploy any increment without separate authorization.
