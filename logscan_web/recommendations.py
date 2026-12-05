@@ -13,6 +13,8 @@ from urllib.request import Request, urlopen
 import yaml
 from jsonschema import Draft7Validator
 
+from .config_yaml import ConfigSafeLoader
+
 KOMETA_CONFIG_SCHEMA_URL = "https://raw.githubusercontent.com/Kometa-Team/Kometa/refs/heads/{branch}/json-schema/config-schema.json"
 SCHEMA_CACHE_SECONDS = 60 * 60
 
@@ -393,7 +395,7 @@ def validate_redacted_config(
     if not config_text.strip():
         raise ValueError("No redacted configuration block was found in this log.")
     try:
-        loader = yaml.SafeLoader(config_text)
+        loader = ConfigSafeLoader(config_text)
         try:
             config_node = loader.get_single_node()
             # Construction resolves merges in place without losing the source marks.
