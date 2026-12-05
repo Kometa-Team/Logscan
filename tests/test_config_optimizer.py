@@ -6,6 +6,7 @@ from unittest.mock import patch
 import yaml
 
 from logscan_web.config_optimizer import MAX_CONFIG_BYTES, optimize_config
+from logscan_web.config_yaml import safe_load_config
 
 CONFIG = """# yaml-language-server: $schema=https://example.test/schema.json
 plex:
@@ -31,6 +32,12 @@ libraries:
 
 
 class ConfigOptimizerTests(unittest.TestCase):
+    def test_merge_sequence_precedence_survives_round_trip_optimization(self):
+        config = "first: &first {timeout: true}\nsecond: &second {timeout: 60}\nmerged: {<<: [*first, *second]}\na: {settings: {cache: true, minimum_items: 5}}\nb: {settings: {cache: true, minimum_items: 5}}\n"
+        result = optimize_config(config)
+        self.assertEqual(result["status"], "optimized")
+        self.assertIs(safe_load_config(result["optimized_config"])["merged"]["timeout"], True)
+
     def assert_equivalent(self, original, result):
         self.assertEqual(result["status"], "optimized")
         self.assertEqual(yaml.safe_load(original), yaml.safe_load(result["optimized_config"]))
