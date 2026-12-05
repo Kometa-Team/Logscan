@@ -11,26 +11,42 @@ const context = vm.createContext({ document: { createElement: (tag) => ({
 vm.runInContext(source.slice(source.indexOf("function styleAvailability("), source.indexOf("function addPerson(")), context);
 vm.runInContext(source.slice(source.indexOf("function sourceBadges("), source.indexOf("async function runAction(")), context);
 
-test("shows all style states in one compact person detail", () => {
-  const detail = context.styleAvailability({ people_image_status: "incomplete", style_availability: {
-    primary: { label: "Primary", status: "missing", required: true },
-    bw: { label: "BW", status: "missing" },
-    signature: { label: "Signature", status: "missing" },
-    transparent: { label: "Transparent", status: "unknown", required: true },
-    excluded: { label: "Excluded", status: "not_applicable" },
-  } });
-  assert.equal(detail.tag, "details");
-  assert.equal(detail.children[0].textContent, "Source availability: 1 missing");
-  assert.equal(detail.children[1].children.length, 5);
-  assert.equal(detail.children[1].children[3].textContent, "Transparent: unknown");
-  assert.equal(detail.children[1].children[4].textContent, "Excluded: not applicable");
-});
+for (const [name, primary, transparent, summary] of [
+  ["primary-only missing", "missing", "present", "Source availability: 1 missing"],
+  ["transparent-only missing", "present", "missing", "Source availability: 1 missing"],
+  ["both missing", "missing", "missing", "Source availability: 2 missing"],
+  ["both available", "present", "present", "Both source images available"],
+  ["both unknown", "unknown", "unknown", "Source verification pending"],
+  ["one unknown", "present", "unknown", "Source verification pending"],
+  ["unknown and verified missing", "unknown", "missing", "Source availability: 1 missing"],
+]) {
+  test(`Source availability shows only canonical outputs: ${name}`, () => {
+    const person = { people_image_status: "complete", style_availability: {
+      primary: { label: "Primary", status: primary, required: true },
+      bw: { label: "BW", status: "missing", required: true },
+      signature: { label: "Signature", status: "unknown" },
+      transparent: { label: "Transparent", status: transparent, required: true },
+    } };
+    const before = JSON.stringify(person);
+    const detail = context.styleAvailability(person);
+    assert.equal(detail.tag, "details");
+    assert.equal(detail.children[0].textContent, summary);
+    const entries = detail.children[1].children;
+    assert.equal(entries.length, 2);
+    const labels = { present: "Available", missing: "Missing", unknown: "Unknown" };
+    assert.equal(entries[0].textContent, `Primary JPEG (1000×1500): ${labels[primary]}`);
+    assert.equal(entries[1].textContent, `Transparent PNG (1000×1500): ${labels[transparent]}`);
+    assert.equal(entries[0].title, "People-Images-1500");
+    assert.equal(entries[1].title, "People-Images-transparent-1500");
+    assert.equal(JSON.stringify(person), before); // Historical inventory data is untouched.
+  });
+}
 
-test("distinguishes verified completeness from pending verification", () => {
-  for (const [status, label] of [["complete", "Both source images available"], ["pending_verification", "Source verification pending"]]) {
-    const detail = context.styleAvailability({ people_image_status: status, style_availability: { primary: { label: "Primary", status: status === "complete" ? "present" : "unknown" } } });
-    assert.equal(detail.children[0].textContent, label);
-  }
+test("missing canonical inventory stays Unknown and keeps its safe explanation", () => {
+  const detail = context.styleAvailability({ people_image_status: "complete", style_availability: { primary: { status: "unknown", reason: "Inventory unavailable" }, bw: { status: "present" } } });
+  assert.equal(detail.children[0].textContent, "Source verification pending");
+  assert.equal(detail.children[1].children[0].textContent, "Primary JPEG (1000×1500): Unknown — Inventory unavailable");
+  assert.equal(detail.children[1].children[1].textContent, "Transparent PNG (1000×1500): Unknown");
   assert.equal(context.styleAvailability({}).hidden, true);
 });
 
@@ -68,7 +84,7 @@ function searchHarness(responses) {
     blur() { this.blurred = true; }
     scrollIntoView(options) { this.scrollOptions = options; this.scrollCount = (this.scrollCount || 0) + 1; }
   }
-  const ids = Object.fromEntries(["poster-search", "poster-search-input", "poster-search-status", "poster-search-choices", "poster-search-result", "poster-search-notice", "poster-search-notice-message", "poster-search-notice-view", "poster-search-notice-dismiss"].map((id) => [id, new Element("div")]));
+  const ids = Object.fromEntries(["poster-search", "poster-search-input", "poster-search-status", "poster-search-choices", "poster-search-result", "poster-search-notice", "poster-search-notice-message", "poster-search-notice-view", "poster-search-notice-dismiss", "people-authorization", "people-authorization-message", "people-reauthorize"].map((id) => [id, new Element("div")]));
   ids["poster-search"].dataset.csrf = "server-token";
   const calls = [];
   const sandbox = vm.createContext({
@@ -95,6 +111,44 @@ function searchHarness(responses) {
 function descendants(element, predicate) {
   return [element, ...(element.children || []).flatMap((child) => typeof child === "object" ? descendants(child, predicate) : [])].filter(predicate);
 }
+
+test("membership diagnostics offer reauthorization without enabling claims or accepting a remote link", () => {
+  const ids = Object.fromEntries(["people-authorization", "people-authorization-message", "people-reauthorize"].map((id) => [id, { hidden: false, textContent: "", href: "/support/authorize?next=/people" }]));
+  const sandbox = vm.createContext({ document: { querySelector: (selector) => ids[selector.slice(1)] } });
+  vm.runInContext(source.slice(source.indexOf("function updatePeopleAuthorization("), source.indexOf("async function runAction(")), sandbox);
+  for (const state of ["anonymous", "verified", "reauthorization_required", "membership_denied", "service_unavailable", "credential_storage_unavailable"]) {
+    sandbox.updatePeopleAuthorization({ state, message: "<private-looking text>", reauthorize_url: "https://evil.invalid" });
+    assert.equal(ids["people-authorization"].hidden, ["anonymous", "verified"].includes(state));
+    assert.equal(ids["people-reauthorize"].hidden, state !== "reauthorization_required");
+    assert.equal(ids["people-reauthorize"].href, "/support/authorize?next=/people");
+    assert.equal(ids["people-authorization-message"].textContent.startsWith("<private-looking text>"), true);
+    if (state === "service_unavailable") assert.match(ids["people-authorization-message"].textContent, /does not change ownership.*Claims are paused/);
+  }
+});
+
+test("request-time authorization failures expose the verify link in the existing People UI", async () => {
+  const harness = searchHarness([{ people: [searchPerson("incomplete")] }, { error: "Verify your membership", authorization: { state: "reauthorization_required", message: "Sign in again" } }]);
+  await harness.search("777");
+  const button = descendants(harness.ids["poster-search-result"], (node) => node.textContent === "Request poster")[0];
+  await button.events.click();
+  assert.equal(harness.ids["people-authorization"].hidden, false);
+  assert.equal(harness.ids["people-reauthorize"].hidden, false);
+  assert.equal(button.disabled, false);
+});
+
+test("Maintainer Check and Exclude still accept successful empty 204 responses", async () => {
+  for (const action of ["check", "exclude"]) {
+    let removed = false;
+    const sandbox = vm.createContext({
+      document: { querySelector: () => ({ dataset: { csrf: "server-token" } }) },
+      gallery: { children: [1] },
+      fetch: async () => ({ ok: true, json: () => { throw new Error("204 has no JSON"); } }),
+    });
+    vm.runInContext(source.slice(source.indexOf("async function runAction("), source.indexOf("function styleAvailability(")), sandbox);
+    await sandbox.runAction({ person_key: "tmdb-777" }, action, { remove: () => { removed = true; } });
+    assert.equal(removed, true);
+  }
+});
 
 test("claim controls send only CSRF and the canonical item, and failures preserve ownership", async () => {
   const harness = searchHarness([{ owner: { name: "Owner" }, ownership_visible: true }, { error: "Already claimed" }]);
@@ -350,7 +404,7 @@ test("selected search and main-list cards share identical metadata, image layout
   assert.equal(serialize(searchCard), serialize(listCard));
   for (const card of [searchCard, listCard]) {
     assert.equal(card.children.find((child) => child.className === "image-row").children.length, 1);
-    assert.equal(descendants(card, (node) => node.textContent === "Show source images and historical styles").length, 1);
+    assert.equal(descendants(card, (node) => node.textContent === "Show source images and optional historical styles").length, 1);
     assert.equal(descendants(card, (node) => node.textContent === "A known film").length, 1);
     assert.equal(descendants(card, (node) => node.className === "people-image-search").length, 1);
     assert(descendants(card, (node) => node.tag === "details").every((node) => !node.open));
@@ -453,6 +507,7 @@ function loadingHarness(responses) {
   class TestDate extends Date { static now() { return clock.now; } }
   const sandbox = vm.createContext({
     ...ids, apiParams: new URLSearchParams("background=1&per_page=10"),
+    updatePeopleAuthorization: () => {},
     tagQuery: "", renderedPeople: "", actionsEnabled: false, stopped: false, loadingStarted: clock.now, loadingTimer: null,
     renderDynamicTagFilters: () => {},
     addPerson: (person) => ids.gallery.children.push({ person, expanded: false }),
@@ -469,7 +524,7 @@ function loadingHarness(responses) {
       return { ok: !next.error, json: async () => next };
     },
   });
-  vm.runInContext(source.slice(source.indexOf("function renderPeoplePage(")), sandbox);
+  vm.runInContext(source.slice(source.indexOf("let ownershipPreview =")), sandbox);
   return {
     ids, calls, sandbox, timers, clock, windowEvents,
     async settle() { await new Promise(setImmediate); },
@@ -489,6 +544,22 @@ function loadingResponse(overrides = {}) {
     loading: { refreshing: true, phase: "repositories", message: "Checking Kometa poster repositories.", completed: 2, total: 7 },
     ...overrides,
   };
+}
+
+for (const transparent of ["present", "unknown"]) {
+  test(`completion guidance depends on canonical checks only: transparent ${transparent}`, async () => {
+    const harness = loadingHarness([loadingResponse({
+      people: [{ name: "Person", style_availability: {
+        primary: { status: "present" }, transparent: { status: transparent },
+        bw: { status: "unknown" }, signature: { status: "missing" },
+      } }],
+      loading: { refreshing: false, phase: "complete" },
+    })]);
+    await harness.settle();
+    assert.doesNotMatch(harness.ids.loadingDetail.textContent, /all seven/);
+    if (transparent === "unknown") assert.match(harness.ids.loadingDetail.textContent, /required source checks are unavailable/);
+    else assert.match(harness.ids.loadingDetail.textContent, /two required outputs; historical styles are optional/);
+  });
 }
 
 test("People loading shows saved cards and real progress without rebuilding their images on each poll", async () => {
@@ -512,6 +583,56 @@ test("People loading shows saved cards and real progress without rebuilding thei
   assert.equal(harness.ids.loadingRetry.hidden, false);
   assert.equal(harness.timers.size, 0);
   assert.equal(card.expanded, true);
+});
+
+test("repository polling distinguishes transient verification from a change in ownership", async () => {
+  const person = { tmdb_id: 4705772, name: "Sara Boustany", ownership_visible: true, can_claim: true, owner: null, is_owner: false };
+  const publicPerson = { tmdb_id: person.tmdb_id, name: person.name };
+  const harness = loadingHarness([
+    loadingResponse({ people: [person], authorization: { state: "verified" } }),
+    loadingResponse({ people: [publicPerson], authorization: { state: "service_unavailable" } }),
+    loadingResponse({ people: [{ ...person, can_claim: false, owner: { name: "Other Contributor" } }], authorization: { state: "verified" }, loading: { refreshing: false } }),
+  ]);
+  await harness.settle();
+  assert.equal(harness.ids.gallery.children[0].person.can_claim, true);
+  await harness.tick(1500);
+  const paused = harness.ids.gallery.children[0].person;
+  assert.equal(paused.owner, null);
+  assert.equal(paused.ownership_visible, true);
+  assert.equal(paused.ownership_stale, true);
+  assert.equal(paused.can_claim, false);
+  const rendering = searchHarness([]).sandbox;
+  const ownership = rendering.ownershipControls(paused);
+  assert.equal(ownership.hidden, undefined);
+  assert.equal(ownership.children[0].textContent, "Claim verification temporarily unavailable");
+  assert.equal(descendants(ownership, (node) => node.tag === "button").length, 0);
+  await harness.tick(1500);
+  const recovered = harness.ids.gallery.children[0].person;
+  assert.equal(recovered.owner.name, "Other Contributor");
+  assert.equal(recovered.ownership_stale, undefined);
+});
+
+for (const state of ["anonymous", "reauthorization_required", "membership_denied"]) {
+  test(`polling clears last verified ownership on ${state} and cannot resurrect it after a later outage`, async () => {
+    const publicPerson = { tmdb_id: 4705772, name: "Sara Boustany" };
+    const harness = loadingHarness([
+      loadingResponse({ people: [{ ...publicPerson, ownership_visible: true, owner: { name: "Existing owner" } }], authorization: { state: "verified" } }),
+      loadingResponse({ people: [publicPerson], authorization: { state } }),
+      loadingResponse({ people: [publicPerson], authorization: { state: "service_unavailable" }, loading: { refreshing: false } }),
+    ]);
+    await harness.settle();
+    await harness.tick(1500);
+    assert.equal(harness.ids.gallery.children[0].person.owner, undefined);
+    await harness.tick(1500);
+    assert.equal(harness.ids.gallery.children[0].person.owner, undefined);
+    assert.equal(harness.ids.gallery.children[0].person.can_claim, undefined);
+  });
+}
+
+test("temporary failures label last verified owners without offering a claim", () => {
+  const ownership = searchHarness([]).sandbox.ownershipControls({ ownership_visible: true, owner: { name: "Existing owner" }, ownership_stale: true, can_claim: false });
+  assert.equal(ownership.children[0].textContent, "Last verified: Claimed by Existing owner. Verification unavailable.");
+  assert.equal(descendants(ownership, (node) => node.tag === "button").length, 0);
 });
 
 test("People loading explains GitHub cooldown instead of showing an endless spinner", async () => {

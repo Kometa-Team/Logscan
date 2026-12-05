@@ -234,7 +234,7 @@ def test_oauth_failure_preserves_existing_session_and_never_leaks_secrets(oauth,
 
 def test_cookie_public_identity_logout_and_config_binding(oauth):
     app, client, store, sid, state, _ = oauth
-    assert client.get("/").json == {"user": {"username": "Member", "avatar": ""}}
+    assert client.get("/").json == {"user": {"username": "Member", "avatar": "/support/avatar"}}
     with client.session_transaction() as cookie:
         assert state["user"]["id"] not in json.dumps(dict(cookie))
         assert "private-access" not in json.dumps(dict(cookie)) and "private-refresh" not in json.dumps(dict(cookie))
