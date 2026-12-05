@@ -53,6 +53,8 @@ def test_several_days_queued_and_expired_access_refresh_after_logout(service, mo
         db.execute("UPDATE discord_oauth SET payload=? WHERE reference=?", (oauth.require_cipher().encrypt(reference, expires, value), reference))
         db.execute("UPDATE people_jobs SET created=?", (time.time() - 5 * 86400,))
     oauth.end_session(sid)
+    retained = store.next_authorization(worker.token)["grant_reference"]
+    assert retained != reference
     calls = []
 
     def discord(path, **kwargs):
@@ -68,7 +70,7 @@ def test_several_days_queued_and_expired_access_refresh_after_logout(service, mo
     assert worker.lease()["attempt"] == 1
     assert calls == ["/users/@me", "/users/@me/guilds/12345/member"]
     assert oauth.get(sid, app.config) is None  # Refresh never resurrects logout.
-    assert oauth.get(None, app.config, server_reference=reference)["access_token"] == "rotated-access"
+    assert oauth.get(None, app.config, server_reference=retained)["access_token"] == "rotated-access"
 
 
 @pytest.mark.parametrize("condition,status", [("outage", 503), ("removed", 403), ("revoked", 401), ("session_expired", 401)])
@@ -106,4 +108,24 @@ def test_normal_reauthorization_does_not_destroy_old_queued_dispatch(service):
         previous_sid=sid,
     )
     assert oauth.get(sid, app.config) is None and oauth.get(new_sid, app.config)
+    assert worker.lease()["attempt"] == 1
+
+
+def test_logout_during_refresh_retries_without_losing_rotated_dispatch_tokens(service):
+    app, store, _ = service
+    app.add_url_rule("/", "index", lambda: "ok")
+    client, sid, worker = queued(service)
+    oauth = app.extensions["discord_oauth"]
+    lease = oauth.acquire_refresh(sid, "fixture-access")
+    assert lease
+    assert client.post("/support/logout").status_code == 503
+    assert oauth.get(sid, app.config)["refreshing"]
+    tokens = token_payload(
+        {"access_token": "rotated-access", "refresh_token": "rotated-refresh", "token_type": "Bearer", "expires_in": 3600, "scope": "identify guilds.members.read"}
+    )
+    assert oauth.finish_refresh(sid, lease, tokens)
+    assert client.post("/support/logout").status_code == 302
+    assert oauth.get(sid, app.config) is None
+    reference = store.next_authorization(worker.token)["grant_reference"]
+    assert oauth.get(None, app.config, server_reference=reference)["refresh_token"] == "rotated-refresh"
     assert worker.lease()["attempt"] == 1

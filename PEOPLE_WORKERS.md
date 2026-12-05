@@ -95,7 +95,12 @@ server independently re-verifies the submitting human's guild membership through
 their encrypted OAuth grant before leasing. Only a server-side hashed grant
 reference is bound to the job; neither that reference nor OAuth credentials reach
 workers. Ordinary browser logout ends the web session immediately, including a
-copied old cookie, but retains a queued dispatch's encrypted grant server-side.
+copied old cookie, but retains a queued dispatch's encrypted grant under a fresh
+server-only reference. This move, associated-data re-encryption and browser-reference
+deletion commit atomically; no old cookie can regain access after rollback.
+If a refresh is in flight, logout or reauthorization returns a retryable 503
+without acknowledging completion. Retry after refresh finishes; rotated tokens
+are not discarded or copied while a refresh lease is live.
 It does not mean "cancel the work I already dispatched." Reauthorization also
 does not erase that durable dispatch. Access-token refresh remains fenced and
 never resurrects the ended browser session. The grant's existing absolute 30-day

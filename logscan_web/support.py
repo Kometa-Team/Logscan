@@ -17,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from flask import Blueprint, Response, abort, current_app, g, redirect, render_template, request, session, url_for
 
-from .discord_oauth import ACCOUNT_SESSION_SECONDS, DiscordOAuthStore, token_payload
+from .discord_oauth import ACCOUNT_SESSION_SECONDS, DiscordOAuthStore, OAuthSessionBusy, token_payload
 from .discord_avatar import DISCORD_USER_AGENT, GENERIC_AVATAR, AvatarError, fetch_avatar
 from .oauth_crypto import CredentialStorageError
 
@@ -399,6 +399,10 @@ def create_support_blueprint(store, retention_seconds: int) -> Blueprint:
         # locals here. Restoring the correct deployment key must recover grants.
         current_app.logger.error("Discord credential encryption unavailable; protected access denied")
         return {"error": str(error)}, 503
+
+    @blueprint.app_errorhandler(OAuthSessionBusy)
+    def session_transition_busy(error):
+        return {"error": "Discord token refresh is in progress. Wait briefly and retry sign-in or logout; the account transition has not completed."}, 503
 
     @blueprint.record_once
     def register_oauth(state):
