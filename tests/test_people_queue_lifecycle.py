@@ -73,8 +73,11 @@ def test_several_days_queued_and_expired_access_refresh_after_logout(service, mo
     assert oauth.get(None, app.config, server_reference=retained)["access_token"] == "rotated-access"
 
 
-@pytest.mark.parametrize("condition,status", [("outage", 503), ("removed", 403), ("revoked", 401), ("session_expired", 401)])
-def test_unavailable_or_revoked_authority_does_not_consume_attempt(service, monkeypatch, condition, status):
+@pytest.mark.parametrize(
+    "condition,reason",
+    [("outage", "service_unavailable"), ("removed", "membership_denied"), ("revoked", "reauthorization_required"), ("session_expired", "reauthorization_required")],
+)
+def test_unavailable_or_revoked_authority_does_not_consume_attempt(service, monkeypatch, condition, reason):
     app, store, _ = service
     _, sid, worker = queued(service)
     oauth = app.extensions["discord_oauth"]
@@ -92,7 +95,8 @@ def test_unavailable_or_revoked_authority_does_not_consume_attempt(service, monk
         error = URLError("private diagnostic") if condition == "outage" else HTTPError("https://discord.com", 404, "removed", {}, None)
         monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(error))
     response = worker.poll()
-    assert response.status_code == status and store.status(777)[0]["attempts"] == 0
+    assert response.status_code == 200 and response.json["lease"] is None and response.json["held"] == reason
+    assert store.status(777)[0]["attempts"] == 0
     assert store.status(777)[0]["status"] == "queued"
     assert "private diagnostic" not in response.text
 

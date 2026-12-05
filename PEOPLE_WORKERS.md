@@ -112,7 +112,10 @@ A departed owner's queued
 job can be cancelled by a verified Maintainer, without changing its owner.
 
 Temporary Discord failures hold work in `queued`, consume no attempt and return a
-retryable service error. Membership removal or dispatching Maintainer role removal
+retryable held response (`lease: null`, a safe `held` reason and polling delay).
+This is HTTP 200 for an authenticated worker, not a bad worker credential. An
+invalid or revoked worker credential still returns 401/403. A valid worker must
+not exit merely because a human dispatch needs recovery. Membership removal or dispatching Maintainer role removal
 denies a new lease; restoring service alone never overrides a denial. Cancel a job
 to revoke its processing authority and fence a running attempt. Revoking Discord
 consent also blocks subsequent leases. A lease already issued may finish within

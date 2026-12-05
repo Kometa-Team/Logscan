@@ -234,7 +234,7 @@ def test_missing_owner_or_current_membership_cannot_admit_or_begin_processing(se
     assert admit(service).status_code == 201
     worker = FakeWorker(app, store)
     monkeypatch.setattr(support, "_discord_request", lambda *args, **kwargs: (_ for _ in ()).throw(URLError("membership unavailable")))
-    assert worker.poll().status_code == 503
+    assert worker.poll().json == {"lease": None, "retry_after": 60, "held": "service_unavailable"}
     assert store.status(777)[0]["attempts"] == 0
 
 
@@ -466,7 +466,7 @@ def test_logout_fences_queued_authority_without_exposing_grant(service):
         sid = cookie["discord_oauth"]
     app.extensions["discord_oauth"].delete(sid)
     denied = worker.poll()
-    assert denied.status_code == 401 and store.status(777)[0]["attempts"] == 0
+    assert denied.json["lease"] is None and denied.json["held"] == "reauthorization_required" and store.status(777)[0]["attempts"] == 0
     assert sid not in response.text + denied.text and "grant_reference" not in response.text + denied.text
 
 
@@ -477,10 +477,10 @@ def test_member_removal_and_missing_queue_binding_fail_closed(service, monkeypat
     admit(service)
     worker = FakeWorker(app, store)
     monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "removed", {}, None)))
-    assert worker.poll().status_code == 403
+    assert worker.poll().json["held"] == "membership_denied"
     with store.transaction() as db:
         db.execute("DELETE FROM people_job_authorizations")
-    assert worker.poll().status_code == 409
+    assert worker.poll().json["held"] == "reauthorization_required"
     assert store.status(777)[0]["attempts"] == 0
 
 

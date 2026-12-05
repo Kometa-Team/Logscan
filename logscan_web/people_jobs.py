@@ -20,7 +20,7 @@ from flask import Blueprint, abort, current_app, jsonify, request, send_file, se
 from PIL import Image, UnidentifiedImageError
 
 from .storage import PeopleStore
-from .support import people_job_member, people_session_member
+from .support import PeopleAuthorizationError, people_job_member, people_session_member
 
 CONTRACT = "source-only-1000x1500-v1"
 CAPABILITIES = {"people-source-only", "cpu", "high-memory"}
@@ -300,6 +300,18 @@ class PeopleJobStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def hold_authorization(self, authorization, reason):
+        # A dispatch problem is not a worker-credential failure. Record only a
+        # fixed safe code, and never overwrite a concurrent renewed binding.
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT a.actor,a.grant_reference,j.status,j.error FROM people_job_authorizations a JOIN people_jobs j ON j.id=a.job WHERE j.id=?", (authorization["id"],)
+            ).fetchone()
+            code = "dispatch_held_" + reason
+            if row and row["status"] == "queued" and (row["actor"], row["grant_reference"]) == (authorization["actor"], authorization["grant_reference"]) and row["error"] != code:
+                db.execute("UPDATE people_jobs SET error=? WHERE id=?", (code, authorization["id"]))
+                self.event(db, authorization["id"], code, authorization["actor"])
+
     def next_owner(self, credential):
         # Discord I/O is performed by the caller without holding a write lock.
         with self.transaction(read=True) as db:
@@ -545,11 +557,19 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         authorization = store.next_authorization(auth)
         if not authorization:
             return jsonify(lease=None, retry_after=15)
+
+        def held(reason):
+            store.hold_authorization(authorization, reason)
+            return jsonify(lease=None, retry_after=60, held=reason)
+
         if not authorization["grant_reference"]:
-            raise JobError("The submitting Contributor must reauthorize this queued input.", 409)
-        member = people_job_member(authorization["grant_reference"])
+            return held("reauthorization_required")
+        try:
+            member = people_job_member(authorization["grant_reference"])
+        except PeopleAuthorizationError as error:
+            return held(error.code)
         if member["id"] != authorization["actor"] or member["id"] != authorization["owner"]:
-            raise JobError("The processing authorization no longer matches its owner.", 403)
+            return held("dispatch_authority_denied")
         result = store.lease(auth, authorization["owner"], authorized_job=authorization["id"])
         return jsonify(lease=result, retry_after=15)
 
