@@ -10,6 +10,7 @@ from threading import Barrier, Event
 from urllib.error import HTTPError
 
 import pytest
+from PIL import Image
 
 from logscan_web import people_processing, support
 from logscan_web.discord_oauth import token_payload
@@ -194,6 +195,10 @@ def test_output_previews_are_private_validated_images_for_authorized_people(cons
         assert response.status_code == 200 and response.mimetype == mimetype
         assert response.headers["X-Content-Type-Options"] == "nosniff"
         assert response.headers["Cache-Control"] == "private, no-store"
+        assert not response.headers.get("Content-Disposition", "").lower().startswith("attachment")
+        assert response.data == client.get(path).data
+        with Image.open(io.BytesIO(response.data)) as image:
+            assert image.size == (1000, 1500)
         assert outsider.get(path).status_code == 403
         assert app.test_client().get(path).status_code == 401
 
@@ -591,6 +596,8 @@ def test_pagination_filters_and_select_all_span_filtered_pages(console):
     second = client.get("/api/people/processing?claim=claimed&page=2").json
     selected = client.get("/api/people/processing?claim=claimed&select_all=1").json
     assert first["total"] == selected["total"] == 28 and len(first["people"]) == 25 and len(second["people"]) == 3
+    assert first["counts"]["all"] == first["counts"]["Ready to process"] == 28
+    assert second["counts"] == first["counts"]
     assert set(selected["ids"]) == {person["tmdb_id"] for person in first["people"] + second["people"]}
     assert client.get("/api/people/processing?q=804").json["total"] == 1
     assert client.get("/api/people/processing?claim=unclaimed").json["total"] == 0
@@ -615,6 +622,25 @@ def test_ready_view_excludes_unclaimed_and_submitted_but_does_not_trust_cached_p
     assert set(ready["ids"]) == {777, 780, 781}
     assert [p["tmdb_id"] for p in client.get("/api/people/processing?claim=unclaimed").json["people"]] == [778]
     assert client.get("/api/people/processing?status=Ready+to+process&claim=unclaimed").json["total"] == 0
+    counts = client.get("/api/people/processing?status=Completed").json["counts"]
+    assert counts["all"] == 5 and counts["Ready to process"] == 3 and counts["Completed"] == 1
+    assert client.get("/api/people/processing?claim=unclaimed").json["counts"]["all"] == 1
+
+
+@pytest.mark.parametrize(
+    "saved,display",
+    [("queued", "Queued"), ("leased", "Processing"), ("processed", "Completed"), ("requires_review", "Requires review"), ("dead", "Failed"), ("cancelled", "Cancelled")],
+)
+def test_status_counts_use_latest_saved_state_for_the_full_filtered_inventory(console, saved, display):
+    app, store, _, _ = console
+    client, headers = login(app)
+    assert submit(client, headers, review(client, headers)).status_code == 200
+    with store.transaction() as db:
+        db.execute("UPDATE people_jobs SET status=? WHERE tmdb_id=777", (saved,))
+    result = client.get("/api/people/processing?status=Ready+to+process").json
+    assert result["total"] == 0
+    assert result["counts"]["all"] == result["counts"][display] == 1
+    assert result["counts"]["Ready to process"] == 0
 
 
 def test_default_review_imports_tmdb_and_queues_without_claim_transfer(console):
