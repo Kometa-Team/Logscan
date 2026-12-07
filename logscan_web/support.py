@@ -76,7 +76,7 @@ class PeopleAuthorizationError(Exception):
 
 
 def _membership_limited(delay):
-    seconds = max(1, min(300, math.ceil(delay)))
+    seconds = max(1, min(86400, math.ceil(delay)))
     return PeopleAuthorizationError(f"Discord verification is rate limited. Retrying in {seconds} seconds.", 503, "rate_limited", seconds)
 
 
@@ -104,7 +104,7 @@ def _discord_retry_delay(error):
             values.append(value)
     except (OSError, ValueError, TypeError, OverflowError):
         pass
-    return max(1, min(300, math.ceil(max(values, default=30))))
+    return max(1, min(86400, math.ceil(max(values, default=30))))
 
 
 def people_session_member() -> dict:

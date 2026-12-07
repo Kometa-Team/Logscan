@@ -223,7 +223,9 @@ def test_discord_429_cooldown_blocks_calls_and_mutations_then_recovers(console, 
     assert review(client, headers).json["people"][0]["eligible"]
 
 
-@pytest.mark.parametrize("headers,expected", [({}, 30), ({"Retry-After": "nan"}, 30), ({"Retry-After": "9999999"}, 300), ({"X-RateLimit-Reset-After": "1.2"}, 2)])
+@pytest.mark.parametrize(
+    "headers,expected", [({}, 30), ({"Retry-After": "nan"}, 30), ({"Retry-After": "9999999"}, 86400), ({"Retry-After": "900"}, 900), ({"X-RateLimit-Reset-After": "1.2"}, 2)]
+)
 def test_discord_retry_delay_is_bounded(headers, expected):
     assert support._discord_retry_delay(HTTPError("https://discord.com", 429, "limited", headers, None)) == expected
 

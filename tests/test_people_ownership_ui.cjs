@@ -66,6 +66,17 @@ test("slow authorization leaves inventory responsive, then reveals claims withou
   assert.equal(h.latest().people[0].can_claim, true);
 });
 
+test("repeated verification for the same visible list shares the in-flight request", async () => {
+  let resolve;
+  const h = harness([new Promise((done) => { resolve = done; })]);
+  h.show(page());
+  await h.retry.click(); await h.retry.click();
+  assert.equal(h.calls.length, 1);
+  resolve(verified()); await h.settle();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.latest().authorization.state, "verified");
+});
+
 test("verification expiry pauses claims and an intermittent failure retries independently", async () => {
   const h = harness([verified(2), new Error("offline"), verified()]);
   h.show(page()); await h.settle();
@@ -121,10 +132,20 @@ test("out-of-order responses and page exit cannot restore stale authority", asyn
   let resolve;
   const h = harness([new Promise((done) => { resolve = done; }), { people: [], authorization: { state: "membership_denied" } }]);
   h.show(page()); h.show(page({ people: [{ tmdb_id: 704 }] })); await h.settle();
+  assert.equal(h.calls.length, 1);
   resolve(verified()); await h.settle();
+  assert.equal(h.calls.length, 2);
   assert.equal(h.latest().authorization.state, "membership_denied");
   h.events.pagehide();
   assert.equal(h.timers.size, 0);
+});
+
+test("long Discord cooldowns are not truncated to five minutes", async () => {
+  const h = harness([{ people: [], authorization: { state: "rate_limited", retry_after: 900 } }, verified()]);
+  h.show(page()); await h.settle();
+  assert([...h.timers.values()].some((entry) => entry.delay === 900000));
+  h.clock.now += 300000; await h.retry.click();
+  assert.equal(h.calls.length, 1);
 });
 
 test("membership recovery can retry an initially denied private-filter list", async () => {
