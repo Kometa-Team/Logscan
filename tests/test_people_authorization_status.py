@@ -114,6 +114,17 @@ def test_claims_share_a_non_sliding_five_minute_verification(service, monkeypatc
     assert client.post("/api/people/tmdb-782/claim", json={}, headers=headers).status_code == 403
 
 
+def test_public_page_navigation_never_checks_discord_membership(service, monkeypatch):
+    _, create, _, _ = service
+    app = create()
+    client, _ = visitor(app, {"id": "111", "username": "Member"})
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+    for path in ("/", "/people", "/", "/people"):
+        assert client.get(path).status_code == 200
+    assert calls == []
+
+
 def test_claim_cache_is_bound_to_session_and_does_not_authorize_maintenance(service, monkeypatch):
     _, create, root, _ = service
     store = PeopleStore(root)
