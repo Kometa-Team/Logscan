@@ -74,12 +74,20 @@ substitutions remain forbidden.
 The People console can also list verified TMDb profiles for the exact claimed
 person and stage an explicitly selected profile. The server checks that its
 TMDb path belongs to that person, downloads the image itself and presents the
-saved bytes for review. An explicit selection defaults to strict source; the
-reviewer can instead permit automatic recovery. New jobs from these stages
+saved bytes for review. An explicit selection defaults to automatic recovery;
+the reviewer can instead choose strict source. New jobs from these stages
 include optional `source_provenance` (TMDb ID and path) in the hashed manifest;
 the existing input SHA-256 remains the identity of the bytes delivered to the
 worker. Older jobs have no such provenance and are not changed. No arbitrary
 URL is accepted, and the reviewer-selected source still must pass required QA.
+
+A current claimant or Maintainer can reject the exact completed result revision.
+This records who rejected it while preserving the result and its evidence; it does
+not approve, publish, cancel a job or submit a replacement. Choose a different
+verified TMDb photograph, review it and submit it as a new job. The same source
+bytes cannot currently be resubmitted with a different policy because the input
+identity is immutable and unique per person. Existing queue limits and worker
+quality checks continue to apply.
 
 Owner/Maintainer status: `GET /api/people/tmdb-ID/jobs`. The immutable manifest binds
 the exact TMDb ID, source hash, source contract, measured model hashes, canonical

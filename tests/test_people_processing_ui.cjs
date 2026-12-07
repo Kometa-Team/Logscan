@@ -369,3 +369,25 @@ test("processing offers TMDb selection without a local file input", async () => 
   assert.ok(all(card).some((item) => item.textContent === "Choose a TMDb photograph"));
   assert.equal(all(card).some((item) => item.tag === "input" && item.type === "file"), false);
 });
+
+test("rejecting a completed result is confirmed, revision-bound and leaves replacement to review", async () => {
+  let rejected = false;
+  const revision = "a".repeat(64);
+  const h = harness((path) => {
+    if (path.endsWith("/reject")) { rejected = true; return { rejected: true }; }
+    return { ...listed, people: [{ ...person, job: { id: "job", status: "Completed", attempts: 1, result_revision: revision, rejected } }] };
+  });
+  h.ui.authorization(verified); await h.click("open");
+  const control = all(h.get("rows").children[0]).find((item) => item.textContent === "Reject result and choose another photo");
+  h.context.window.ConfirmDialog.show = async () => false;
+  await control.events.click();
+  assert.equal(h.calls.some((call) => call.path.endsWith("/reject")), false);
+  h.context.window.ConfirmDialog.show = async () => true;
+  await control.events.click();
+  const call = h.calls.find((item) => item.path.endsWith("/reject"));
+  assert.deepEqual(JSON.parse(call.options.body), { revision });
+  assert.equal(h.calls.some((item) => item.path.endsWith("/submit")), false);
+  const contents = all(h.get("rows").children[0]);
+  assert.ok(contents.some((item) => item.textContent.includes("Rejected for replacement")));
+  assert.equal(contents.some((item) => item.textContent === "Reject result and choose another photo"), false);
+});

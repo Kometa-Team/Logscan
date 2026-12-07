@@ -98,6 +98,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     with store.transaction() as db:
         for sql in (
             "CREATE TABLE IF NOT EXISTS people_source_stages (id TEXT PRIMARY KEY, actor TEXT NOT NULL, tmdb_id INTEGER NOT NULL, sha TEXT NOT NULL, origin TEXT NOT NULL, expires REAL NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_result_rejections (job TEXT PRIMARY KEY, revision TEXT NOT NULL, actor TEXT NOT NULL, occurred REAL NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_processing_reviews (id TEXT PRIMARY KEY, actor TEXT NOT NULL, expires REAL NOT NULL, payload TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_processing_batches (id TEXT PRIMARY KEY, actor TEXT NOT NULL, review TEXT NOT NULL, created REAL NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_processing_batch_items (batch TEXT NOT NULL, tmdb_id INTEGER NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(batch,tmdb_id))",
@@ -189,7 +190,17 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             "source_changed": result.get("source_changed", False) if result else False,
             "approved": False,
             "published": False,
+            "rejected": bool(row["rejected"]),
         }
+
+    def ensure_replacement_allowed(db, person_id):
+        row = db.execute(
+            "SELECT j.status FROM people_jobs j LEFT JOIN people_result_rejections r ON r.job=j.id "
+            "WHERE j.tmdb_id=? AND (j.status IN ('queued','leased') OR (j.status='processed' AND r.job IS NULL)) LIMIT 1",
+            (person_id,),
+        ).fetchone()
+        if row:
+            raise JobError("An active job or a completed result awaiting rejection already exists.")
 
     @blueprint.get("/api/people/processing")
     def processing_inventory():
@@ -217,7 +228,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         with store.transaction(read=True) as db:
             claims = {row["tmdb_id"]: row["name"] for row in db.execute("SELECT tmdb_id,name FROM people_claims")}
             rows = db.execute(
-                "SELECT j.*,s.name AS submitter_name,s.owner_name FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id ORDER BY j.created DESC"
+                "SELECT j.*,s.name AS submitter_name,s.owner_name, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id ORDER BY j.created DESC"
             ).fetchall()
             paused = bool(db.execute("SELECT paused FROM people_queue_control WHERE id=1").fetchone()[0])
         latest = {}
@@ -240,7 +251,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 continue
             if (source == "profile" and not has_profile) or (source == "no_profile" and has_profile):
                 continue
-            ready = bool(owner and job is None and not person.get("manually_completed"))
+            ready = bool(owner and (job is None or job.get("rejected")) and not person.get("manually_completed"))
             counts["all"] += 1
             counts[status] += 1
             if ready:
@@ -357,22 +368,18 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 owner = person_owner(person_id, member)
                 person, availability, identity = verified(person_id)
                 with store.transaction(read=True) as db:
-                    existing = db.execute(
-                        "SELECT id,status FROM people_jobs WHERE tmdb_id=? AND status IN ('queued','leased','processed') ORDER BY created DESC LIMIT 1", (person_id,)
-                    ).fetchone()
-                if existing:
-                    raise JobError("An active or completed job already exists. Inspect it before preparing another input.")
+                    ensure_replacement_allowed(db, person_id)
                 stage_id = stages.get(str(person_id))
                 if not stage_id:
                     stage_id = stage(person_id, member, import_tmdb_profile(person), tmdb_origin(person.get("profile_path")))
                 source = stage_record(stage_id, person_id, member)
                 require_tmdb_source(person_id, person, source)
                 with store.transaction(read=True) as db:
-                    quality_result = db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status='requires_review'", (person_id, source["sha"])).fetchone()
+                    quality_result = db.execute(
+                        "SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status IN ('requires_review','processed')", (person_id, source["sha"])
+                    ).fetchone()
                 if quality_result:
-                    raise JobError(
-                        "This exact source already requires quality review. Inspect its evidence and update the photograph on TMDb and review again; infrastructure retry cannot replace that result."
-                    )
+                    raise JobError("This photograph already has a completed result. Choose a different verified TMDb photograph before submitting again.")
                 item = {
                     "tmdb_id": person_id,
                     "name": person["name"],
@@ -459,6 +466,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                         outcomes.append(json.loads(done[0]))
                         continue
                     person_owner(person_id, member, db)
+                    ensure_replacement_allowed(db, person_id)
+                    if db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status IN ('processed','requires_review')", (person_id, source["sha"])).fetchone():
+                        raise JobError("This photograph already has a completed result. Choose a different verified TMDb photograph.")
                     job, created = store.admit(
                         person,
                         member,
@@ -555,6 +565,30 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             store.event(db, job, "dispatch_authority_renewed", member["id"])
         return jsonify(job_id=job, status="Queued", owner_preserved=True, original_dispatcher_preserved=True)
 
+    @blueprint.post("/api/people/jobs/<job>/reject")
+    def reject_processing_result(job):
+        member = human(mutate=True)
+        value = payload({"revision"})
+        if not isinstance(value["revision"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["revision"]):
+            raise JobError("Provide the exact result revision.", 400)
+        with store.transaction() as db:
+            row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+            if not row:
+                abort(404)
+            person_owner(row["tmdb_id"], member, db)
+            if row["status"] != "processed" or not row["result"] or json.loads(row["result"])["revision"] != value["revision"]:
+                raise JobError("Only the exact completed result revision can be rejected.")
+            latest = db.execute("SELECT id FROM people_jobs WHERE tmdb_id=? ORDER BY created DESC,rowid DESC LIMIT 1", (row["tmdb_id"],)).fetchone()
+            if not latest or latest[0] != job:
+                raise JobError("A newer job exists. Review the latest result instead.")
+            prior = db.execute("SELECT revision FROM people_result_rejections WHERE job=?", (job,)).fetchone()
+            if prior and prior[0] != value["revision"]:
+                raise JobError("This rejection is bound to a different result revision.")
+            if not prior:
+                db.execute("INSERT INTO people_result_rejections VALUES (?,?,?,?)", (job, value["revision"], member["id"], time.time()))
+                store.event(db, job, "result_rejected", member["id"])
+        return jsonify(rejected=True, revision=value["revision"], approved=False, published=False)
+
     @blueprint.get("/api/people/jobs/<job>/outputs/<kind>")
     def processing_output(job, kind):
         member = human()
@@ -641,7 +675,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         owner = person_owner(person_id, member)
         with store.transaction(read=True) as db:
             rows = db.execute(
-                "SELECT j.*,s.name AS submitter_name,s.owner_name FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id WHERE j.tmdb_id=? ORDER BY j.created DESC LIMIT 50",
+                "SELECT j.*,s.name AS submitter_name,s.owner_name, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id WHERE j.tmdb_id=? ORDER BY j.created DESC LIMIT 50",
                 (person_id,),
             ).fetchall()
         return jsonify(tmdb_id=person_id, claimant=owner["name"], jobs=[job_summary(row, owner["name"]) for row in rows])
