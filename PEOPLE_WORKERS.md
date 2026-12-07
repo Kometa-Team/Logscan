@@ -57,22 +57,29 @@ high-memory and People source processing capabilities.
 
 ## Admission and transport
 
-The owner sends a bounded JPEG/PNG `source` multipart file, with optional distinct
-`alternate1` and `alternate2` recovery images, to
-`POST /api/people/tmdb-ID/jobs`, with their signed Discord session and
-`X-CSRF-Token`. The server re-verifies membership, TMDb identity, ownership and both
-canonical inventories. Unknown inventory is rejected; historical style absence
-does not authorize a new canonical input. No source URL, owner ID, target path,
-shell command or processing configuration is accepted from the client. Filenames
-are ignored. A duplicate input returns its original job without adding an attempt.
-Preselected recovery images are bound to the immutable manifest. The primary
-input, these images and the authorized recovery policy cannot be edited after
-admission. Additional worker-discovered TMDb candidates must pass the fenced
-source-verification endpoint described below before processing. Arbitrary URLs
-and unverified substitutions are forbidden. One active input per person,
-100 queued/leased jobs globally and 20 new inputs per
-owner per day bound admission. Owner or Maintainer can explicitly cancel an active
-job; cancellation fences outstanding uploads. Cancellation never reassigns ownership.
+A claimant or Maintainer reviews and submits through the People processing
+console using a photograph imported by Logscan from TMDb. Local photograph
+uploads and the former direct multipart `POST /api/people/tmdb-ID/jobs` admission
+are no longer accepted. If TMDb has no suitable photograph, add one on TMDb and
+wait until it is available before reviewing again. The server re-verifies
+membership, TMDb identity, ownership and both canonical inventories. Unknown
+inventory is rejected. One active input per person, 100 queued/leased jobs
+globally and 20 new inputs per owner per day bound admission. Owner or Maintainer
+can explicitly cancel an active job; cancellation fences outstanding uploads.
+Existing jobs, immutable manifests, historical alternatives and results remain
+available. Worker-discovered TMDb candidates must pass the fenced source
+verification endpoint described below; arbitrary URLs and unverified
+substitutions remain forbidden.
+
+The People console can also list verified TMDb profiles for the exact claimed
+person and stage an explicitly selected profile. The server checks that its
+TMDb path belongs to that person, downloads the image itself and presents the
+saved bytes for review. An explicit selection defaults to strict source; the
+reviewer can instead permit automatic recovery. New jobs from these stages
+include optional `source_provenance` (TMDb ID and path) in the hashed manifest;
+the existing input SHA-256 remains the identity of the bytes delivered to the
+worker. Older jobs have no such provenance and are not changed. No arbitrary
+URL is accepted, and the reviewer-selected source still must pass required QA.
 
 Owner/Maintainer status: `GET /api/people/tmdb-ID/jobs`. The immutable manifest binds
 the exact TMDb ID, source hash, source contract, measured model hashes, canonical

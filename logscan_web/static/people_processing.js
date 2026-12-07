@@ -35,6 +35,8 @@
   let generation = 0;
   const selected = selection();
   const stages = new Map();
+  const sourceModes = new Map();
+  const selectedPaths = new Map();
   let reviews = [];
   let countsTimer = null;
   let activeCountQuery = "";
@@ -159,6 +161,46 @@
     catch (error) { element("message").textContent = error.name === "AbortError" ? "The request timed out. A submission may have committed: retry the same review to recover its recorded results." : error.message; }
     finally { busy = false; sync(); }
   }
+  function photoPicker(person) {
+    const section = node("section", undefined, "processing-photo-picker");
+    section.append(node("p", "Choose a colour portrait with space above the head when possible. The worker still checks image quality."));
+    const grid = node("div", undefined, "processing-photo-grid");
+    const notice = node("p", stages.has(person.tmdb_id) && sourceModes.has(person.tmdb_id) ? "A TMDb photograph is selected. Review it before submitting." : "No photograph selected; the current TMDb profile is used by default.");
+    const policyLabel = node("label", "If the selected photograph fails quality checks ");
+    const policy = node("select");
+    for (const [value, label] of [["strict_source", "Use only my selected photo"], ["automatic_recovery", "Allow another verified TMDb photo"]]) {
+      const option = node("option", label); option.value = value; policy.append(option);
+    }
+    policy.value = sourceModes.get(person.tmdb_id) || "strict_source";
+    policy.disabled = !sourceModes.has(person.tmdb_id);
+    policy.addEventListener("change", () => { sourceModes.set(person.tmdb_id, policy.value); invalidate(); sync(); });
+    policyLabel.append(policy);
+    let loaded = false;
+    const loadProfiles = async () => {
+      const data = await api(`/api/people/tmdb-${person.tmdb_id}/processing/photos`);
+      grid.replaceChildren();
+      loaded = true;
+      if (!data.profiles.length) { grid.append(node("p", "No verified TMDb photographs available.")); return; }
+      const choices = [];
+      data.profiles.forEach((photo, index) => {
+        const choice = button(`Choose photo ${index + 1}`, async () => {
+          const result = await post(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { source: "tmdb", path: photo.path });
+          stages.set(person.tmdb_id, result.stage_id); sourceModes.set(person.tmdb_id, "strict_source");
+          selectedPaths.set(person.tmdb_id, photo.path);
+          choices.forEach(([item, path]) => item.setAttribute("aria-pressed", String(path === photo.path)));
+          policy.value = "strict_source"; policy.disabled = false; invalidate();
+          notice.textContent = `Photo ${index + 1} selected. Review the exact image before submitting.`;
+        });
+        choice.setAttribute("aria-pressed", String(selectedPaths.get(person.tmdb_id) === photo.path));
+        const image = node("img"); image.src = photo.preview_url; image.alt = `TMDb photo ${index + 1} of ${person.name}`; image.loading = "lazy";
+        choices.push([choice, photo.path]); choice.prepend(image); grid.append(choice);
+      });
+    };
+    const reloadPhotos = button("Reload TMDb photographs", loadProfiles);
+    reloadPhotos.disabled = !person.claimant;
+    section.append(reloadPhotos, grid, notice, policyLabel);
+    return { section, open: () => person.claimant && !loaded ? run(loadProfiles) : undefined };
+  }
   function jobActions(area, job) {
     if (!job) return;
     const history = node("details"); history.append(node("summary", "Processing history"));
@@ -262,6 +304,9 @@
         invalidate(); render();
       }));
       card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
+      const advanced = node("details"); const picker = photoPicker(person);
+      advanced.append(node("summary", "Choose a TMDb photograph"), picker.section);
+      advanced.addEventListener("toggle", () => advanced.open ? picker.open() : undefined); card.append(advanced);
       if (person.job) {
         const details = node("details"); details.append(node("summary", "Results and troubleshooting"));
         details.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
@@ -302,7 +347,8 @@
     const current = generation;
     for (const group of chunks(ids)) {
       const staged = Object.fromEntries(group.filter((id) => stages.has(id)).map((id) => [id, stages.get(id)]));
-      const result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery" });
+      const modes = Object.fromEntries(group.filter((id) => stages.has(id) && sourceModes.has(id)).map((id) => [id, sourceModes.get(id)]));
+      const result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery", ...(Object.keys(modes).length ? { source_modes: modes } : {}) });
       if (!member || current !== generation) throw new Error("Verification changed. Review again after verifying Discord membership.");
       reviews.push({ ...result, key: crypto.randomUUID() });
       result.people.forEach((person) => {
@@ -311,7 +357,8 @@
         if (person.eligible) {
           const image = node("img"); image.src = `/api/people/processing/sources/${person.stage_id}`; image.alt = `Selected source for ${person.name}`; image.loading = "lazy";
           card.append(node("p", `Claimant: ${person.claimant} · Source: ${person.origin === "tmdb" ? "TMDb profile" : "replacement"}`), image);
-          const details = node("details"); details.append(node("summary", "Technical details"), node("code", person.sha256), node("p", `Original JPEG: ${person.inventory.primary.status} · Transparent PNG: ${person.inventory.transparent.status}`), node("p", person.processing_mode === "strict_source" ? "Strict source" : "Automatic recovery")); card.append(details);
+          card.append(node("p", person.processing_mode === "strict_source" ? "Only this photograph will be used." : "If needed, another verified TMDb photograph may be used."));
+          const details = node("details"); details.append(node("summary", "Technical details"), node("code", person.sha256), node("p", `Original JPEG: ${person.inventory.primary.status} · Transparent PNG: ${person.inventory.transparent.status}`), node("p", person.tmdb_path || "Source path not recorded")); card.append(details);
         } else card.append(node("p", `Not eligible: ${person.error}`));
         container.append(card);
       });

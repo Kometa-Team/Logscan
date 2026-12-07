@@ -195,7 +195,15 @@ function ownershipControls(person) {
     const prepare = document.createElement("button");
     prepare.type = "button";
     prepare.className = "secondary-button";
-    prepare.textContent = "Prepare artwork";
+    const statuses = {
+      queued: "Queued for processing",
+      leased: "Processing artwork",
+      processed: "Review processed artwork",
+      requires_review: "Review required",
+      dead: "Processing failed",
+      cancelled: "Processing cancelled",
+    };
+    prepare.textContent = statuses[person.processing_status] || "Prepare artwork";
     prepare.addEventListener("click", () => window.PeopleProcessing?.individual(person));
     area.append(prepare);
   }
@@ -419,7 +427,7 @@ function renderPeoplePage({ people, page: currentPage, total: totalResults, tota
     // previous owner's name. Only the status message remains visible.
     people = people.map((person) => {
       const publicPerson = { ...person };
-      ["owner", "ownership_visible", "is_owner", "can_claim", "ownership_stale"].forEach((key) => { delete publicPerson[key]; });
+      ["owner", "ownership_visible", "is_owner", "can_claim", "ownership_stale", "processing_status"].forEach((key) => { delete publicPerson[key]; });
       return publicPerson;
     });
     canManagePeople = false;

@@ -16,6 +16,7 @@ from flask import abort, current_app, jsonify, request, send_file, session
 from .discord_avatar import NoRedirect
 from .people_images import tmdb_image_path
 from .people_jobs import MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
+from .people_sources import verified_tmdb_profiles
 from .support import discord_session_user
 
 MAX_BATCH = 20
@@ -55,6 +56,10 @@ def import_tmdb_profile(person):
         return bytes(data)
     except (OSError, URLError, ValueError):
         raise JobError("TMDb image download is unavailable. No source was staged.", 503) from None
+
+
+def tmdb_origin(path):
+    return "tmdb:" + path if isinstance(path, str) and tmdb_image_path("https://image.tmdb.org/t/p/original" + path) == path else "tmdb"
 
 
 def canonical_inventory(availability):
@@ -126,7 +131,21 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         if not row:
             raise JobError("The staged image is unavailable, expired or belongs to another submitter.")
         store.blob(row["sha"])
-        return dict(row)
+        source = dict(row)
+        if source["origin"].startswith("tmdb:"):
+            source["tmdb_path"] = source["origin"][5:]
+            source["origin"] = "tmdb"
+        return source
+
+    def require_tmdb_source(person_id, person, source):
+        if source["origin"] != "tmdb":
+            raise JobError("A current TMDb photograph is required. Add a photo on TMDb first.", 409)
+        path = source.get("tmdb_path")
+        if path and path != person.get("profile_path"):
+            if path not in verified_tmdb_profiles(person_id):
+                raise JobError("The selected photograph is no longer available for this person on TMDb.", 409)
+        elif not person.get("profile_path"):
+            raise JobError("A current TMDb photograph is required. Add a photo on TMDb first.", 409)
 
     def job_summary(row, owner_name=None):
         manifest = json.loads(row["manifest"])
@@ -236,14 +255,30 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             paused=paused,
         )
 
+    @blueprint.get("/api/people/tmdb-<int:person_id>/processing/photos")
+    def processing_photos(person_id):
+        member = human()
+        person_owner(person_id, member)
+        person, status = verify_person(person_id)
+        if not person or person.get("id") != person_id:
+            raise JobError("TMDb identity could not be independently verified.", status if status >= 400 else 409)
+        paths = verified_tmdb_profiles(person_id)
+        return jsonify(tmdb_id=person_id, name=person["name"], profiles=[{"path": path, "preview_url": "https://image.tmdb.org/t/p/w185" + path} for path in paths])
+
     @blueprint.post("/api/people/tmdb-<int:person_id>/processing/source")
     def stage_source(person_id):
         member = human(mutate=True)
         person_owner(person_id, member)
         person, _availability, _identity = verified(person_id)
-        if not request.is_json or payload({"source"})["source"] != "tmdb":
+        value = request.get_json(silent=True) if request.is_json else None
+        if not isinstance(value, dict) or set(value) not in ({"source"}, {"source", "path"}) or value.get("source") != "tmdb":
             raise JobError("Only photographs imported from TMDb are accepted. Add a photo on TMDb first.", 400)
-        data, origin = import_tmdb_profile(person), "tmdb"
+        path = value.get("path", person.get("profile_path"))
+        if "path" in value and (
+            not isinstance(path, str) or len(path) > 128 or tmdb_image_path("https://image.tmdb.org/t/p/original" + path) != path or path not in verified_tmdb_profiles(person_id)
+        ):
+            raise JobError("This profile is not verified for this TMDb person.", 409)
+        data, origin = import_tmdb_profile({**person, "profile_path": path}), tmdb_origin(path)
         stage_id = stage(person_id, member, data, origin)
         return jsonify(stage_id=stage_id, sha256=digest(data), expires_in=STAGE_SECONDS), 201
 
@@ -269,7 +304,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     def review_processing():
         member = human(mutate=True)
         value = request.get_json(silent=True)
-        if not isinstance(value, dict) or not {"ids", "stages"} <= set(value) <= {"ids", "stages", "processing_mode"}:
+        if not isinstance(value, dict) or not {"ids", "stages"} <= set(value) <= {"ids", "stages", "processing_mode", "source_modes"}:
             raise JobError("Provide selected people, staged sources and an optional processing mode.", 400)
         mode = value.get("processing_mode", "automatic_recovery")
         if not isinstance(mode, str) or mode not in PROCESSING_MODES:
@@ -283,6 +318,14 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             or any(not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{32}", item) for item in stages.values())
         ):
             raise JobError("Provide only staged image references for the selected people.", 400)
+        source_modes = value.get("source_modes", {})
+        if (
+            not isinstance(source_modes, dict)
+            or set(source_modes) - set(stages)
+            or any(item not in PROCESSING_MODES for item in source_modes.values() if isinstance(item, str))
+            or any(not isinstance(item, str) for item in source_modes.values())
+        ):
+            raise JobError("Choose a valid recovery policy for each selected source.", 400)
         with store.transaction(read=True) as db:
             if db.execute("SELECT COUNT(*) FROM people_processing_reviews WHERE actor=? AND expires>?", (member["id"], time.time())).fetchone()[0] >= 30:
                 raise JobError("The review limit was reached. Reuse the current review or wait for expiry.", 429)
@@ -299,10 +342,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     raise JobError("An active or completed job already exists. Inspect it before preparing another input.")
                 stage_id = stages.get(str(person_id))
                 if not stage_id:
-                    stage_id = stage(person_id, member, import_tmdb_profile(person), "tmdb")
+                    stage_id = stage(person_id, member, import_tmdb_profile(person), tmdb_origin(person.get("profile_path")))
                 source = stage_record(stage_id, person_id, member)
-                if source["origin"] != "tmdb" or not person.get("profile_path"):
-                    raise JobError("A current TMDb photograph is required. Add a photo on TMDb first.", 409)
+                require_tmdb_source(person_id, person, source)
                 with store.transaction(read=True) as db:
                     quality_result = db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status='requires_review'", (person_id, source["sha"])).fetchone()
                 if quality_result:
@@ -317,7 +359,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "inventory": identity,
                     "stage_id": stage_id,
                     "sha": source["sha"],
-                    "processing_mode": mode,
+                    "processing_mode": source_modes.get(str(person_id), mode),
+                    "tmdb_path": source.get("tmdb_path"),
                 }
                 items.append(item)
                 public.append(
@@ -330,7 +373,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                         "stage_id": stage_id,
                         "origin": source["origin"],
                         "inventory": identity,
-                        "processing_mode": mode,
+                        "processing_mode": item["processing_mode"],
+                        "tmdb_path": source.get("tmdb_path"),
                     }
                 )
             except JobError as error:
@@ -380,9 +424,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 if person["name"] != item["name"] or identity != item["inventory"]:
                     raise JobError("Identity or canonical inventory changed after review. Review again.")
                 source = stage_record(item["stage_id"], person_id, member)
-                if source["origin"] != "tmdb" or not person.get("profile_path"):
-                    raise JobError("A current TMDb photograph is required. Add a photo on TMDb first.", 409)
-                if source["sha"] != item["sha"]:
+                require_tmdb_source(person_id, person, source)
+                if source["sha"] != item["sha"] or source.get("tmdb_path") != item.get("tmdb_path"):
                     raise JobError("The reviewed source identity changed.")
                 data = store.blob(source["sha"])
                 # Each person's job and outcome commit together. Other people
@@ -402,6 +445,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                         expected_owner=item["owner"],
                         connection=db,
                         processing_mode=item.get("processing_mode", "automatic_recovery"),
+                        source_tmdb_path=item.get("tmdb_path"),
                     )
                     state = db.execute("SELECT status FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
                     outcome = {"tmdb_id": person_id, "job_id": job, "created": created, "status": STATES[state]}

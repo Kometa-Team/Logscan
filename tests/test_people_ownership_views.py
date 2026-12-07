@@ -170,3 +170,24 @@ def test_another_users_concurrent_verification_cannot_suppress_initial_claim_eli
         result = pending.result(timeout=5).json
         assert other.result(timeout=5).json["authorization"]["state"] == "verified"
     assert result["people"][0]["can_claim"] and result["authorization"]["valid_for_seconds"] > 0
+
+
+def test_processing_card_status_only_for_current_owner(view):
+    _, client, _, store, _, calls = view
+    with store.transactions._transaction() as db:
+        for person_id, owner, status, created in [
+            (701, "111222333444555666", "queued", 1),
+            (701, "111222333444555666", "processed", 2),
+            (702, "999888777666555444", "processed", 3),
+        ]:
+            db.execute(
+                "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status) VALUES (?,?,?,?,?,?,?)",
+                (str(person_id) + str(created), person_id, owner, "{}", str(created), created, status),
+            )
+    response = client.get("/api/people/ownership?ids=701,702,703")
+    mine, other, unclaimed = response.json["people"]
+    assert mine["processing_status"] == "processed"
+    assert "processing_status" not in other and "processing_status" not in unclaimed
+    assert calls == ["/users/@me/guilds/12345/member"]
+    anonymous = view[0].test_client().get("/api/people/ownership?ids=701")
+    assert "processing_status" not in anonymous.json["people"][0]

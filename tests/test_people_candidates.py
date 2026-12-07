@@ -204,6 +204,18 @@ class Response(io.BytesIO):
         return self.url
 
 
+def test_profile_listing_returns_only_distinct_safe_paths_for_exact_person(service, monkeypatch):
+    app, _, _ = service
+    app.config["TMDB_API_KEY"] = "secret-never-log"
+    metadata = {"id": 777, "profiles": [{"file_path": "/good.jpg"}, {"file_path": "/good.jpg"}, {"file_path": "//evil.test/x.jpg"}, {"file_path": "/../bad.jpg"}, {}]}
+    monkeypatch.setattr(people_sources, "urlopen", lambda request, timeout: Response(json.dumps(metadata).encode(), request.full_url, "application/json"))
+    with app.app_context():
+        assert people_sources.verified_tmdb_profiles(777) == ["/good.jpg"]
+        metadata["id"] = 778
+        with pytest.raises(JobError):
+            people_sources.verified_tmdb_profiles(777)
+
+
 @pytest.mark.parametrize("path", ["http://127.0.0.1/private", "/../private.jpg", "//evil.test/p.jpg", "/p.jpg?token=x", "/p.jpg#x", "/p%2f.jpg"])
 def test_source_verifier_rejects_arbitrary_urls_and_path_substitution(service, path):
     app, _, _ = service
