@@ -74,6 +74,16 @@ and unverified substitutions are forbidden. One active input per person,
 owner per day bound admission. Owner or Maintainer can explicitly cancel an active
 job; cancellation fences outstanding uploads. Cancellation never reassigns ownership.
 
+The People console can also list verified TMDb profiles for the exact claimed
+person and stage an explicitly selected profile. The server checks that its
+TMDb path belongs to that person, downloads the image itself and presents the
+saved bytes for review. An explicit selection defaults to strict source; the
+reviewer can instead permit automatic recovery. New jobs from these stages
+include optional `source_provenance` (TMDb ID and path) in the hashed manifest;
+the existing input SHA-256 remains the identity of the bytes delivered to the
+worker. Older jobs have no such provenance and are not changed. No arbitrary
+URL is accepted, and the reviewer-selected source still must pass required QA.
+
 Owner/Maintainer status: `GET /api/people/tmdb-ID/jobs`. The immutable manifest binds
 the exact TMDb ID, source hash, source contract, measured model hashes, canonical
 repositories and inventory snapshot. This snapshot is not publication preimage

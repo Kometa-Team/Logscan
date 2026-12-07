@@ -1,12 +1,15 @@
 """Focused human-console tests; fake workers, no models or publication."""
 
 import io
+import importlib.util
 import json
+import os
 import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from threading import Barrier, Event
+from pathlib import Path
 from urllib.error import HTTPError
 
 import pytest
@@ -652,6 +655,57 @@ def test_default_review_imports_tmdb_and_queues_without_claim_transfer(console):
     assert client.get(f"/api/people/processing/sources/{person['stage_id']}").status_code == 200
     assert submit(client, headers, reviewed).json["people"][0]["status"] == "Queued"
     assert store.people.ownership([777])[777]["owner"]["id"] == "111"
+
+
+@pytest.mark.parametrize("mode", ["strict_source", "automatic_recovery"])
+def test_explicit_verified_tmdb_choice_is_bound_to_preview_manifest_and_worker(console, monkeypatch, mode):
+    from logscan_web.people_jobs import digest
+
+    app, store, _, _ = console
+    client, headers = login(app)
+    monkeypatch.setattr(people_processing, "verified_tmdb_profiles", lambda person_id: ["/first.jpg", "/chosen.jpg"] if person_id == 777 else [])
+    monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda person: image_bytes(color="red" if person["profile_path"] == "/chosen.jpg" else "blue"))
+    photos = client.get("/api/people/tmdb-777/processing/photos")
+    assert [item["path"] for item in photos.json["profiles"]] == ["/first.jpg", "/chosen.jpg"]
+    assert photos.json["profiles"][1]["preview_url"] == "https://image.tmdb.org/t/p/w185/chosen.jpg"
+    assert app.test_client().get("/api/people/tmdb-777/processing/photos").status_code == 401
+    outsider, outsider_headers = login(app, "222")
+    assert outsider.get("/api/people/tmdb-777/processing/photos").status_code == 403
+    assert client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/chosen.jpg"}).status_code == 403
+    assert client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/forged.jpg"}, headers=headers).status_code == 409
+    assert outsider.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/chosen.jpg"}, headers=outsider_headers).status_code == 403
+    staged = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/chosen.jpg"}, headers=headers).json
+    assert client.get(f"/api/people/processing/sources/{staged['stage_id']}").data == image_bytes(color="red")
+    response = client.post("/api/people/processing/review", json={"ids": [777], "stages": {"777": staged["stage_id"]}, "source_modes": {"777": mode}}, headers=headers)
+    selected = response.json["people"][0]
+    assert selected["tmdb_path"] == "/chosen.jpg" and selected["sha256"] == digest(image_bytes(color="red")) and selected["processing_mode"] == mode
+    assert submit(client, headers, response).json["people"][0]["status"] == "Queued"
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    assert lease["manifest"]["source_provenance"] == {"kind": "tmdb", "tmdb_id": 777, "path": "/chosen.jpg"}
+    assert lease["manifest"]["input"]["sha256"] == selected["sha256"]
+    assert lease["manifest"]["processing_policy"]["mode"] == mode
+    if os.environ.get("PEOPLE_WORKER_SOURCE"):
+        from logscan_web.people_jobs import CONTRACT, MODELS
+
+        location = Path(os.environ["PEOPLE_WORKER_SOURCE"]) / "create_people_posters" / "remote_worker_v2_contract.py"
+        spec = importlib.util.spec_from_file_location("worker_contract_for_picker", location)
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        targets = {"original": "Kometa-Team/People-Images-1500", "transparent": "Kometa-Team/People-Images-transparent-1500"}
+        assert contract.validate_v2_lease(lease, lease["worker_id"], MODELS, CONTRACT, targets) == lease["manifest"]
+    assert worker.result().status_code == 200
+    evidence = client.get(f"/api/people/jobs/{worker.job}/review").json
+    assert evidence["original_source"]["provenance"]["path"] == "/chosen.jpg"
+    assert evidence["selected_source_sha256"] == selected["sha256"]
+
+
+@pytest.mark.parametrize("modes", [{"777": "arbitrary"}, {"777": None}, {"778": "strict_source"}, [], "strict_source"])
+def test_per_source_policy_requires_a_staged_selected_person(console, modes):
+    app, _, _, _ = console
+    client, headers = login(app)
+    response = client.post("/api/people/processing/review", json={"ids": [777], "stages": {"777": "a" * 32}, "source_modes": modes}, headers=headers)
+    assert response.status_code == 400
 
 
 def test_selection_cap_is_enforced_server_side(console, monkeypatch):

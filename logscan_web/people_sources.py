@@ -13,17 +13,14 @@ from .people_images import tmdb_image_path
 urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
 
 
-def verified_tmdb_source(person_id, path, expected_sha):
+def verified_tmdb_profiles(person_id):
     # Import locally to keep the protocol's storage module independent.
-    from .people_jobs import MAX_IMAGE_BYTES, JobError, digest, validate_image
+    from .people_jobs import JobError
 
-    if not isinstance(path, str) or tmdb_image_path("https://image.tmdb.org/t/p/original" + path) != path:
-        raise JobError("Only an exact TMDb profile path is accepted.", 400)
     key = current_app.config.get("TMDB_API_KEY")
     if not key:
         raise JobError("TMDb source verification is unavailable.", 503)
     metadata_url = f"https://api.themoviedb.org/3/person/{person_id}/images?" + urlencode({"api_key": key})
-    image_url = "https://image.tmdb.org/t/p/original" + path
     try:
         with urlopen(Request(metadata_url, headers={"Accept": "application/json"}), timeout=5) as response:
             if response.status != 200 or response.geturl() != metadata_url or response.headers.get_content_type() != "application/json":
@@ -34,8 +31,26 @@ def verified_tmdb_source(person_id, path, expected_sha):
             metadata = json.loads(raw)
         if not isinstance(metadata, dict) or type(metadata.get("id")) is not int or metadata["id"] != person_id or not isinstance(metadata.get("profiles"), list):
             raise JobError("TMDb person identity does not match this job.", 409)
-        if not any(isinstance(item, dict) and item.get("file_path") == path for item in metadata["profiles"]):
-            raise JobError("This profile is not verified for the job's TMDb person.", 409)
+        paths, seen = [], set()
+        for item in metadata["profiles"]:
+            path = item.get("file_path") if isinstance(item, dict) else None
+            if isinstance(path, str) and len(path) <= 128 and tmdb_image_path("https://image.tmdb.org/t/p/original" + path) == path and path not in seen:
+                paths.append(path)
+                seen.add(path)
+        return paths
+    except (OSError, ValueError, TypeError):
+        raise JobError("TMDb source verification is temporarily unavailable.", 503) from None
+
+
+def verified_tmdb_source(person_id, path, expected_sha):
+    from .people_jobs import MAX_IMAGE_BYTES, JobError, digest, validate_image
+
+    if not isinstance(path, str) or tmdb_image_path("https://image.tmdb.org/t/p/original" + path) != path:
+        raise JobError("Only an exact TMDb profile path is accepted.", 400)
+    if path not in verified_tmdb_profiles(person_id):
+        raise JobError("This profile is not verified for the job's TMDb person.", 409)
+    image_url = "https://image.tmdb.org/t/p/original" + path
+    try:
         deadline = time.monotonic() + 15
         with urlopen(Request(image_url, headers={"Accept": "image/jpeg"}), timeout=5) as response:
             if response.status != 200 or response.geturl() != image_url or response.headers.get_content_type() != "image/jpeg":
