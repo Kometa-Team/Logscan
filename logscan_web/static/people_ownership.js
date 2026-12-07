@@ -14,6 +14,8 @@
   let inFlight = false;
   let pending = false;
   let activeSignature = null;
+  let claimVersion = 0;
+  const recentClaims = new Map();
 
   function cooldown(state) {
     const seconds = Math.max(1, Math.min(86400, Number(state.retry_after) || 30));
@@ -48,6 +50,7 @@
     inFlight = true;
     pending = false;
     const requestedSignature = signature;
+    const requestClaimVersion = claimVersion;
     activeSignature = requestedSignature;
     clearTimeout(timer);
     controller?.abort();
@@ -67,6 +70,10 @@
       if (authorization.state === "verified") {
         if (requestedSignature !== signature) { pending = true; return; }
         receipt = new Map(data.people.map((person) => [person.tmdb_id, person]));
+        for (const [id, change] of recentClaims) {
+          if (change.version > requestClaimVersion && receipt.has(id)) receipt.set(id, { ...receipt.get(id), ...change.data });
+          if (change.version <= requestClaimVersion) recentClaims.delete(id);
+        }
         // Subtract the entire round trip. A cached server result must never
         // gain another 60 seconds simply because a browser received it later.
         const lifetime = Math.max(0, Math.min(60000, (Number(authorization.valid_for_seconds) || 0) * 1000) - (Date.now() - started));
@@ -75,6 +82,7 @@
         timer = setTimeout(verify, lifetime || 1000);
       } else {
         receipt.clear();
+        recentClaims.clear();
         if (authorization.state === "rate_limited") cooldown(authorization);
         if (authorization.state === "service_unavailable") timer = setTimeout(verify, 10000);
       }
@@ -109,9 +117,16 @@
     failure(state) { if (state) {
       authorization = state;
       if (state.state === "rate_limited") { ++version; controller?.abort(); cooldown(state); }
-      if (!["verified", "service_unavailable", "verifying"].includes(state.state)) receipt.clear();
+      if (!["verified", "service_unavailable", "verifying"].includes(state.state)) { receipt.clear(); recentClaims.clear(); }
       render();
     } },
+    claimed(id, data) {
+      if (!["verified", "verifying"].includes(authorization.state) || Date.now() >= verifiedUntil || !receipt.has(id)) return;
+      const change = { owner: data.owner, ownership_visible: true, can_claim: false, is_owner: true };
+      receipt.set(id, { ...receipt.get(id), ...change });
+      recentClaims.set(id, { version: ++claimVersion, data: change });
+      if (authorization.state === "verified") render();
+    },
     retry: verify,
   };
 })();

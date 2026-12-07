@@ -187,7 +187,11 @@
       card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"} · ${person.job?.status || "Not queued"}`));
       if (!person.claimant) card.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
-        await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {}); window.PeopleOwnership?.retry(); await load();
+        const result = await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {});
+        window.PeopleOwnership?.claimed?.(person.tmdb_id, result);
+        person.claimant = result.owner.name;
+        if (element("claim").value === "unclaimed") rows = rows.filter((row) => row.tmdb_id !== person.tmdb_id);
+        invalidate(); render();
       }));
       const advanced = node("details"); advanced.append(node("summary", "Advanced: replace source"), sourceUpload(person)); card.append(advanced);
       if (person.job) {

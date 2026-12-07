@@ -2341,7 +2341,7 @@ def create_app() -> Flask:
     @app.post("/api/people/<person_key>/claim")
     def claim_people_work(person_key):
         require_people_csrf()
-        member = people_session_member()
+        member = people_session_member(claim_cache=True)
         if not re.fullmatch(r"tmdb-[1-9][0-9]{0,9}", person_key) or request.get_json(silent=True) != {}:
             return jsonify(error="Provide the canonical People item without identity or owner overrides."), 400
         try:

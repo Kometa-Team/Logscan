@@ -49,6 +49,9 @@ class DiscordOAuthStore:
                 "CREATE TABLE IF NOT EXISTS discord_membership_gate (id INTEGER PRIMARY KEY CHECK(id=1), retry_at REAL NOT NULL, lease TEXT, lease_until REAL NOT NULL)"
             )
             connection.execute("INSERT OR IGNORE INTO discord_membership_gate VALUES (1,0,NULL,0)")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS discord_claim_verification (reference TEXT PRIMARY KEY, binding TEXT NOT NULL, expires REAL NOT NULL, payload TEXT NOT NULL)"
+            )
         try:
             cipher = CredentialCipher.from_environment(scan_store.root)
             # No plaintext migration. Refuse to mix new encrypted writes with
@@ -71,6 +74,29 @@ class DiscordOAuthStore:
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
             row = connection.execute("SELECT retry_at FROM discord_membership_gate WHERE id=1").fetchone()
         return max(0, row[0] - time.time())
+
+    def claim_verification(self, sid, binding):
+        reference = self.reference(sid)
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+            row = connection.execute(
+                "SELECT c.expires,c.payload FROM discord_claim_verification c JOIN discord_oauth o ON o.reference=c.reference "
+                "WHERE c.reference=? AND c.binding=? AND c.expires>? AND o.expires>? AND (o.lease_until IS NULL OR o.lease_until<=?)",
+                (reference, binding, time.time(), time.time(), time.time()),
+            ).fetchone()
+        return self.require_cipher().decrypt("claim:" + reference, row[0], row[1])["user"] if row else None
+
+    def save_claim_verification(self, sid, binding, expires, member):
+        reference = self.reference(sid)
+        payload = self.require_cipher().encrypt("claim:" + reference, expires, {"user": member, "client": None, "guild": None})
+        with self.store._transaction() as connection:
+            connection.execute("DELETE FROM discord_claim_verification WHERE expires<=?", (time.time(),))
+            # A logout or session replacement must not recreate authority.
+            if connection.execute("SELECT 1 FROM discord_oauth WHERE reference=? AND expires>?", (reference, time.time())).fetchone():
+                connection.execute("INSERT OR REPLACE INTO discord_claim_verification VALUES (?,?,?,?)", (reference, binding, expires, payload))
+
+    def clear_claim_verification(self, sid):
+        with self.store._transaction() as connection:
+            connection.execute("DELETE FROM discord_claim_verification WHERE reference=?", (self.reference(sid),))
 
     def acquire_membership(self):
         now = time.time()
@@ -130,12 +156,15 @@ class DiscordOAuthStore:
 
     def delete(self, sid, *, server_reference=None):
         with self.store._transaction() as connection:
-            connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (self._reference(sid, server_reference),))
+            reference = self._reference(sid, server_reference)
+            connection.execute("DELETE FROM discord_claim_verification WHERE reference = ?", (reference,))
+            connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (reference,))
 
     def _end_session(self, connection, reference):
         # Move a durable dispatch to a fresh server-only reference and re-encrypt
         # its AAD atomically. Delete the browser reference, including on rollback
         # to versions that know nothing about queue-session separation.
+        connection.execute("DELETE FROM discord_claim_verification WHERE reference=?", (reference,))
         has_queue = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='people_job_authorizations'").fetchone()
         queued = (
             has_queue
@@ -195,6 +224,9 @@ class DiscordOAuthStore:
         """Explicit offline rotation. Preserve identity/expiry and reject live leases."""
         cipher = self.require_cipher()
         with self.store._transaction() as connection:
+            # Cached claim verifications are disposable; do not retain envelopes
+            # encrypted with keys that an operator may remove after rotation.
+            connection.execute("DELETE FROM discord_claim_verification")
             rows = connection.execute("SELECT reference, expires, payload, lease_until FROM discord_oauth").fetchall()
             if any(row[3] and row[3] > time.time() for row in rows):
                 raise CredentialStorageError()

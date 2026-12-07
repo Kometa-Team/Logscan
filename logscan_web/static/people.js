@@ -220,7 +220,7 @@ function ownershipControls(person) {
         }
         showOwned();
         claim.hidden = true;
-        window.PeopleOwnership?.retry();
+        window.PeopleOwnership?.claimed?.(person.tmdb_id, data);
       } catch (error) {
         alert(error.message);
         claim.disabled = false;

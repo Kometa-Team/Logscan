@@ -107,8 +107,8 @@ def _discord_retry_delay(error):
     return max(1, min(86400, math.ceil(max(values, default=30))))
 
 
-def people_session_member() -> dict:
-    """Fresh OAuth membership/roles, cached only within this HTTP request."""
+def people_session_member(*, claim_cache=False) -> dict:
+    """Fresh membership by default; the claim endpoint may reuse a five-minute verification."""
     if hasattr(g, "people_member"):
         return g.people_member
     if hasattr(g, "people_authorization_error"):
@@ -127,9 +127,14 @@ def people_session_member() -> dict:
         g.people_preview_revision = preview["revision"]
         preview["entries"].pop(reference, None)
     try:
-        g.people_member = _people_oauth_member()
+        g.people_member = _people_oauth_member(allow_claim_cache=claim_cache)
         return g.people_member
     except PeopleAuthorizationError as error:
+        if session.get("discord_oauth"):
+            try:
+                _oauth_store().clear_claim_verification(session["discord_oauth"])
+            except (sqlite3.Error, OSError):
+                pass
         g.people_authorization_error = error
         if session.get("discord_oauth") or session.get("discord_reauthorize"):
             current_app.logger.info("People authorization denied: %s", error.code)
@@ -142,6 +147,11 @@ def people_session_member() -> dict:
         current_app.logger.error("People authorization denied: credential_storage_unavailable")
         raise error from None
     except (sqlite3.Error, OSError, HTTPException, ValueError, KeyError, TypeError):
+        if session.get("discord_oauth"):
+            try:
+                _oauth_store().clear_claim_verification(session["discord_oauth"])
+            except (sqlite3.Error, OSError):
+                pass
         error = PeopleAuthorizationError("Discord membership verification is unavailable. Please try again later.", 503)
         g.people_authorization_error = error
         if session.get("discord_oauth"):
@@ -233,7 +243,19 @@ def _refresh_oauth(sid, grant, *, server_reference=None):
         _oauth_store().finish_refresh(sid, lease, **binding)
 
 
-def _people_oauth_member(*, server_reference=None):
+def _claim_cache_binding(grant):
+    value = [
+        grant["access_token"],
+        grant["user"]["id"],
+        current_app.config.get("DISCORD_CLIENT_ID"),
+        current_app.config.get("DISCORD_CLIENT_SECRET"),
+        current_app.config.get("DISCORD_GUILD_ID"),
+        sorted(current_app.config.get("DISCORD_SUPPORT_ROLE_IDS", set())),
+    ]
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+
+def _people_oauth_member(*, server_reference=None, allow_claim_cache=False):
     store = _oauth_store()
     sid = session.get("discord_oauth") if server_reference is None else None
     binding = {"server_reference": server_reference} if server_reference is not None else {}
@@ -242,6 +264,10 @@ def _people_oauth_member(*, server_reference=None):
     # authorization diagnostics even while another user's request is cooling down.
     if not grant or not grant.get("refresh_token") or grant["refreshing"]:
         return _people_oauth_member_checked(server_reference=server_reference)
+    if allow_claim_cache and sid and grant.get("expires_at", 0) > time.time() + 30:
+        cached = store.claim_verification(sid, _claim_cache_binding(grant))
+        if cached:
+            return cached
     deadline = time.monotonic() + 15
     while True:
         lease, delay = store.acquire_membership()
@@ -254,10 +280,25 @@ def _people_oauth_member(*, server_reference=None):
         time.sleep(0.05)
     cooldown = 0
     try:
-        return _people_oauth_member_checked(server_reference=server_reference)
+        if allow_claim_cache and sid:
+            current = store.get(sid, current_app.config)
+            if current and not current["refreshing"] and current.get("expires_at", 0) > time.time() + 30:
+                cached = store.claim_verification(sid, _claim_cache_binding(current))
+                if cached:
+                    return cached
+        member = _people_oauth_member_checked(server_reference=server_reference)
+        if sid:
+            current = store.get(sid, current_app.config)
+            if current and not current["refreshing"] and current.get("access_token") == grant.get("access_token"):
+                expires = min(time.time() + 300, current.get("expires_at", 0) - 30)
+                if expires > time.time():
+                    store.save_claim_verification(sid, _claim_cache_binding(current), expires, member)
+        return member
     except PeopleAuthorizationError as error:
         if error.code == "rate_limited":
             cooldown = error.retry_after
+        elif sid and error.code in {"membership_denied", "reauthorization_required"}:
+            store.clear_claim_verification(sid)
         raise
     finally:
         store.finish_membership(lease, cooldown)
