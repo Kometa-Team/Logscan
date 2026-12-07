@@ -71,7 +71,7 @@ test("select-all uses the full server-filtered result, not just the visible page
 });
 
 test("ready and unclaimed views are explicit and claiming requires confirmation", async () => {
-  const h = harness(() => ({ ...listed, people: [{ ...person, claimant: null }] }));
+  const h = harness((path) => path.endsWith("/claim") ? { owner: { name: "Maintainer" } } : ({ ...listed, people: [{ ...person, claimant: null }] }));
   h.ui.authorization(verified); await h.click("open"); await h.click("unclaimed");
   assert.match(h.calls.at(-1).path, /claim=unclaimed&status=all/);
   assert.equal(h.calls.some((call) => call.path.endsWith("/claim")), false);
@@ -82,6 +82,7 @@ test("ready and unclaimed views are explicit and claiming requires confirmation"
   h.context.window.ConfirmDialog.show = async () => true;
   await claim.events.click();
   assert.ok(h.calls.some((call) => call.path === "/api/people/tmdb-777/claim" && call.options.headers["X-CSRF-Token"] === "csrf-fixture"));
+  assert.equal(h.calls.at(-1).path, "/api/people/tmdb-777/claim");
   await h.click("ready");
   assert.match(h.calls.at(-1).path, /claim=all&status=Ready\+to\+process/);
 });

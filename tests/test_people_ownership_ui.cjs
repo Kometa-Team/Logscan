@@ -30,6 +30,7 @@ function harness(responses) {
   return { renders, calls, states, timers, events, clock, retry,
     show: (data) => sandbox.window.PeopleOwnership.show(data),
     failure: (state) => sandbox.window.PeopleOwnership.failure(state),
+    claimed: (id, data) => sandbox.window.PeopleOwnership.claimed(id, data),
     settle: () => new Promise(setImmediate),
     latest: () => renders.at(-1),
     reloads: () => reloads,
@@ -54,6 +55,39 @@ test("initial ownership verifies without Check again and is independent of every
   assert.equal(h.calls.length, 1);
   assert.match(h.calls[0].url, /^\/api\/people\/ownership\?ids=703$/);
   assert.equal(h.latest().people[0].can_claim, true);
+});
+
+test("a successful claim updates visible ownership without another verification request", async () => {
+  const h = harness([verified()]);
+  h.show(page()); await h.settle();
+  h.claimed(703, { owner: { name: "Member" }, is_owner: true, can_claim: false });
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.latest().people[0].is_owner, true);
+  assert.equal(h.latest().people[0].can_claim, false);
+  h.show(page());
+  assert.equal(h.latest().people[0].is_owner, true);
+  assert.equal(h.calls.length, 1);
+});
+
+test("a claim cannot restore ownership visibility after authorization is denied", async () => {
+  const h = harness([verified()]);
+  h.show(page()); await h.settle();
+  h.failure({ state: "membership_denied" });
+  h.claimed(703, { owner: { name: "Member" } });
+  assert.equal(h.latest().people[0].ownership_visible, undefined);
+  assert.equal(h.calls.length, 1);
+});
+
+test("a slower ownership response cannot overwrite a claim completed while it was in flight", async () => {
+  let resolve;
+  const h = harness([verified(), new Promise((done) => { resolve = done; })]);
+  h.show(page()); await h.settle();
+  const checking = h.retry.click();
+  h.claimed(703, { owner: { name: "Member" } });
+  resolve(verified()); await checking; await h.settle();
+  assert.equal(h.latest().people[0].is_owner, true);
+  assert.equal(h.latest().people[0].can_claim, false);
+  assert.equal(h.calls.length, 2);
 });
 
 test("slow authorization leaves inventory responsive, then reveals claims without a manual poster refresh", async () => {

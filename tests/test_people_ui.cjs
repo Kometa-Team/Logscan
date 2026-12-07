@@ -233,6 +233,20 @@ test("verified nonowner sees only the claimant display name without claim contro
   assert.equal(descendants(area, (node) => node.tag === "button").length, 0);
 });
 
+test("successful claim uses its verified response without another ownership verification", async () => {
+  const data = { owner: { name: "Member" }, ownership_visible: true, can_claim: false, is_owner: true };
+  const h = searchHarness([data]);
+  let claimed, retries = 0;
+  h.sandbox.window.PeopleOwnership = { claimed: (id, value) => { claimed = { id, value }; }, retry: () => { retries += 1; } };
+  const area = h.sandbox.ownershipControls({ tmdb_id: 703, ownership_visible: true, can_claim: true });
+  await area.children[1].events.click();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0][0], "/api/people/tmdb-703/claim");
+  assert.equal(claimed.id, 703);
+  assert.equal(claimed.value, data);
+  assert.equal(retries, 0);
+});
+
 function searchPerson(status = "incomplete", alreadyAdded = false) {
   return {
     tmdb_id: 777, name: "张子枫 <script>", sources: [], tmdb_person_url: "https://www.themoviedb.org/person/777",

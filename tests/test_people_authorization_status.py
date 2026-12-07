@@ -89,6 +89,19 @@ def test_contributor_claim_eligibility_is_independent_of_maintainer_actions_and_
     assert client.post("/api/people/tmdb-777/claim", json={}, headers=headers).status_code == 403
 
 
+def test_each_claim_still_checks_live_discord_membership(service, monkeypatch):
+    _, create, root, _ = service
+    store = PeopleStore(root)
+    for person_id in (777, 778):
+        store.upsert({"key": f"tmdb-{person_id}", "tmdb_id": person_id, "name": "Person"})
+    client, headers = visitor(create(), {"id": "111", "username": "Contributor"})
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+    for person_id in (777, 778):
+        assert client.post(f"/api/people/tmdb-{person_id}/claim", json={}, headers=headers).status_code == 200
+    assert calls == ["/users/@me/guilds/12345/member"] * 2
+
+
 def test_repository_poll_completion_does_not_repeat_discord_verification(service, monkeypatch):
     _, create, root, _ = service
     store = PeopleStore(root)
