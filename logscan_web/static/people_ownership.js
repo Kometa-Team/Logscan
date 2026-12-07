@@ -11,9 +11,12 @@
   let stopped = false;
   let verifiedUntil = 0;
   let cooldownUntil = 0;
+  let inFlight = false;
+  let pending = false;
+  let activeSignature = null;
 
   function cooldown(state) {
-    const seconds = Math.max(1, Math.min(300, Number(state.retry_after) || 30));
+    const seconds = Math.max(1, Math.min(86400, Number(state.retry_after) || 30));
     cooldownUntil = Math.max(cooldownUntil, Date.now() + seconds * 1000);
     clearTimeout(timer);
     timer = setTimeout(verify, Math.max(1, cooldownUntil - Date.now()));
@@ -41,6 +44,11 @@
     if (Date.now() < cooldownUntil) {
       clearTimeout(timer); timer = setTimeout(verify, cooldownUntil - Date.now()); return;
     }
+    if (inFlight) { if (activeSignature !== signature) pending = true; return; }
+    inFlight = true;
+    pending = false;
+    const requestedSignature = signature;
+    activeSignature = requestedSignature;
     clearTimeout(timer);
     controller?.abort();
     const current = ++version;
@@ -57,6 +65,7 @@
       if (!response.ok || !data.authorization) throw new Error("verification_failed");
       authorization = data.authorization;
       if (authorization.state === "verified") {
+        if (requestedSignature !== signature) { pending = true; return; }
         receipt = new Map(data.people.map((person) => [person.tmdb_id, person]));
         // Subtract the entire round trip. A cached server result must never
         // gain another 60 seconds simply because a browser received it later.
@@ -75,7 +84,13 @@
       timer = setTimeout(verify, 10000);
     } finally {
       clearTimeout(timeout);
-      if (current === version) render();
+      inFlight = false;
+      if (current === version) {
+        render();
+        if (pending && authorization.state === "verified") { pending = false; verify(); }
+      } else if (pending && !stopped) {
+        pending = false; verify();
+      }
     }
   }
 
