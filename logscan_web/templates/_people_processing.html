@@ -12,10 +12,10 @@
       <button id="processing-requires-review" type="button" aria-pressed="false">Requires review <span id="processing-count-requires-review">—</span></button>
       <button id="processing-failed" type="button" aria-pressed="false">Failed <span id="processing-count-failed">—</span></button>
       <button id="processing-cancelled" type="button" aria-pressed="false">Cancelled <span id="processing-count-cancelled">—</span></button>
+      <button id="processing-unclaimed" type="button" aria-pressed="false">Unclaimed <span id="processing-count-unclaimed">&#8212;</span></button>
       <button id="processing-all" type="button" aria-pressed="false">All requests <span id="processing-count-all">—</span></button>
     </div>
-    <p class="processing-count-hint">Counts update every 30 seconds for the applied filters.</p>
-    <button id="processing-unclaimed" type="button" class="secondary-button">Unclaimed</button>
+    <p class="processing-count-hint">Counts reflect search and source filters and update every 30 seconds. Tap a selected view again to clear it, or choose All requests.</p>
   </div>
   <form id="processing-filters" class="processing-toolbar">
     <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>

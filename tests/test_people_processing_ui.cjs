@@ -391,3 +391,33 @@ test("rejecting a completed result is confirmed, revision-bound and leaves repla
   assert.ok(contents.some((item) => item.textContent.includes("Rejected for replacement")));
   assert.equal(contents.some((item) => item.textContent === "Reject result and choose another photo"), false);
 });
+
+test("unclaimed summary shows server count and toggles back to all while preserving search and source", async () => {
+  const counts = { all: 90, Unclaimed: 38, "Ready to process": 4 };
+  const h = harness(() => ({ ...listed, counts }));
+  h.get("query").value = "Person"; h.get("source").value = "profile";
+  h.ui.authorization(verified); await h.click("open");
+  assert.equal(h.get("count-unclaimed").textContent, "38");
+  await h.click("unclaimed");
+  assert.equal(h.get("unclaimed")["aria-pressed"], "true");
+  assert.equal(h.get("all")["aria-pressed"], "false");
+  assert.match(h.calls.at(-1).path, /q=Person&claim=unclaimed&status=all&source=profile/);
+  await h.click("unclaimed");
+  assert.equal(h.get("unclaimed")["aria-pressed"], "false");
+  assert.equal(h.get("all")["aria-pressed"], "true");
+  assert.match(h.calls.at(-1).path, /q=Person&claim=all&status=all&source=profile/);
+});
+
+test("status summaries toggle off and All requests clears Unclaimed without clearing search", async () => {
+  const h = harness(() => listed);
+  h.get("query").value = "Fina";
+  h.ui.authorization(verified); await h.click("open");
+  await h.click("completed");
+  assert.equal(h.get("completed")["aria-pressed"], "true");
+  await h.click("completed");
+  assert.equal(h.get("all")["aria-pressed"], "true");
+  assert.match(h.calls.at(-1).path, /q=Fina&claim=all&status=all/);
+  await h.click("unclaimed"); await h.click("all");
+  assert.equal(h.get("unclaimed")["aria-pressed"], "false");
+  assert.match(h.calls.at(-1).path, /q=Fina&claim=all&status=all/);
+});
