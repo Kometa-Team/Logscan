@@ -78,6 +78,26 @@ test("verification expiry pauses claims and an intermittent failure retries inde
   assert.equal(h.calls.length, 3);
 });
 
+test("rate limiting pauses manual and automatic verification until cooldown expires", async () => {
+  const h = harness([{ people: [], authorization: { state: "rate_limited", retry_after: 5, message: "Discord verification is rate limited." } }, verified()]);
+  h.show(page()); await h.settle();
+  assert.equal(h.latest().authorization.state, "rate_limited");
+  await h.retry.click(); h.show(page({ people: [{ tmdb_id: 704 }] }));
+  assert.equal(h.calls.length, 1);
+  await h.tick(5000);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.latest().authorization.state, "verified");
+});
+
+test("rate limiting from a mutation immediately removes authority and schedules recovery", async () => {
+  const h = harness([verified(), verified()]);
+  h.show(page()); await h.settle();
+  h.failure({ state: "rate_limited", retry_after: 3, message: "Discord verification is rate limited." });
+  assert.equal(h.latest().people[0].can_claim, undefined);
+  await h.retry.click(); assert.equal(h.calls.length, 1);
+  await h.tick(3000); assert.equal(h.latest().authorization.state, "verified");
+});
+
 test("round-trip delay is deducted from the server lifetime and polling never renews it", async () => {
   let resolve;
   const h = harness([new Promise((done) => { resolve = done; }), verified()]);

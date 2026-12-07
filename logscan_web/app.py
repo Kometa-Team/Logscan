@@ -2261,7 +2261,10 @@ def create_app() -> Flask:
 
     @app.errorhandler(PeopleAuthorizationError)
     def people_authorization_error(error):
-        return jsonify(error=str(error), authorization=people_authorization_status()), error.status
+        response = jsonify(error=str(error), authorization=people_authorization_status())
+        if error.retry_after is not None:
+            response.headers["Retry-After"] = str(error.retry_after)
+        return response, error.status
 
     @app.after_request
     def private_people_responses(response):

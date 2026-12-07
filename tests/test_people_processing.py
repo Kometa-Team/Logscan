@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
-from threading import Barrier
+from threading import Barrier, Event
 from urllib.error import HTTPError
 
 import pytest
@@ -196,6 +196,80 @@ def test_csrf_identity_spoofing_and_worker_identity_are_rejected(console):
     worker = FakeWorker(app, store)
     assert worker.client.get("/api/people/processing", headers=worker.headers).status_code == 401
     assert worker.client.post("/api/people/processing/submit", json={}, headers=worker.headers).status_code == 403
+
+
+def test_discord_429_cooldown_blocks_calls_and_mutations_then_recovers(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    calls = []
+
+    def limited(*args, **kwargs):
+        calls.append(1)
+        raise HTTPError("https://discord.com", 429, "limited", {"Retry-After": "2"}, None)
+
+    monkeypatch.setattr(support, "_discord_request", limited)
+    first = client.get("/api/people/processing")
+    assert first.status_code == 503 and "rate limited" in first.json["error"]
+    assert client.get("/api/people/processing").status_code == 503
+    assert review(client, headers).status_code == 503
+    assert app.test_client().get("/api/people/processing").status_code == 401
+    assert not store.status(777) and len(calls) == 1
+    with client.session_transaction() as cookie:
+        assert app.extensions["discord_oauth"].get(cookie["discord_oauth"], app.config)
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_membership_gate SET retry_at=0")
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: {"roles": ["54321"], "user": {"id": "999", "username": "Maintainer"}})
+    assert client.get("/api/people/processing").status_code == 200
+    assert review(client, headers).json["people"][0]["eligible"]
+
+
+@pytest.mark.parametrize("headers,expected", [({}, 30), ({"Retry-After": "nan"}, 30), ({"Retry-After": "9999999"}, 300), ({"X-RateLimit-Reset-After": "1.2"}, 2)])
+def test_discord_retry_delay_is_bounded(headers, expected):
+    assert support._discord_retry_delay(HTTPError("https://discord.com", 429, "limited", headers, None)) == expected
+
+
+def test_discord_retry_delay_uses_bounded_body_and_most_conservative_header():
+    error = HTTPError("https://discord.com", 429, "limited", {"Retry-After": "1", "X-RateLimit-Reset-After": "2.5"}, io.BytesIO(b'{"retry_after": 4}'))
+    assert support._discord_retry_delay(error) == 4
+    error = HTTPError("https://discord.com", 429, "limited", {}, io.BytesIO(b'{"retry_after": 1' + b" " * 5000 + b"}"))
+    assert support._discord_retry_delay(error) == 30
+
+
+def test_concurrent_verification_shares_one_discord_429(console, monkeypatch):
+    app, _, _, _ = console
+    first, _ = login(app)
+    second, _ = login(app)
+    entered, release = Event(), Event()
+    calls = []
+
+    def limited(*args, **kwargs):
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        raise HTTPError("https://discord.com", 429, "limited", {"Retry-After": "10"}, None)
+
+    monkeypatch.setattr(support, "_discord_request", limited)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        a = executor.submit(first.get, "/api/people/processing")
+        assert entered.wait(5)
+        b = executor.submit(second.get, "/api/people/processing")
+        release.set()
+        assert a.result().status_code == b.result().status_code == 503
+    assert len(calls) == 1
+
+
+def test_membership_gate_is_shared_across_independent_store_instances(console):
+    from logscan_web.discord_oauth import DiscordOAuthStore
+    from logscan_web.storage import ScanStore
+
+    app, _, _, _ = console
+    first = app.extensions["discord_oauth"]
+    second = DiscordOAuthStore(ScanStore(first.store.root))
+    lease, _ = first.acquire_membership()
+    assert lease and second.acquire_membership() == (None, -1)
+    first.finish_membership(lease, 20)
+    other, remaining = second.acquire_membership()
+    assert other is None and 0 < remaining <= 20
 
 
 @pytest.mark.parametrize("ids", [[], [777, 777], [True], ["777"], list(range(1, 22))])

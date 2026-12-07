@@ -121,7 +121,10 @@ function updatePeopleAuthorization(authorization) {
   // Fixed same-origin destination; never navigate to a payload-supplied URL.
   document.querySelector("#people-reauthorize").hidden = authorization.state !== "reauthorization_required";
   const retry = document.querySelector("#people-verify-retry");
-  if (retry) retry.hidden = ["anonymous", "verified", "verifying", "reauthorization_required"].includes(authorization.state);
+  if (retry) {
+    retry.hidden = ["anonymous", "verified", "verifying", "reauthorization_required"].includes(authorization.state);
+    retry.disabled = authorization.state === "rate_limited";
+  }
   const filter = document.querySelector("#ownership-filter");
   if (filter) [...filter.options].forEach((option) => { option.disabled = option.value !== "all" && authorization.state !== "verified"; });
 }
@@ -133,6 +136,7 @@ async function runAction(person, action, card) {
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     updatePeopleAuthorization(data.authorization);
+    if (data.authorization?.state === "rate_limited") window.PeopleOwnership?.failure(data.authorization);
     return alert(`That person could not be ${action === "check" ? "marked complete" : "excluded"}.`);
   }
   card.remove();
@@ -210,7 +214,8 @@ function ownershipControls(person) {
         updatePeopleAuthorization(data.authorization);
         if (!response.ok) {
           label.textContent = "Ownership verification required";
-          window.PeopleOwnership?.retry();
+          if (data.authorization?.state === "rate_limited") window.PeopleOwnership?.failure(data.authorization);
+          else window.PeopleOwnership?.retry();
           throw new Error(data.error || "The claim could not be saved. Refresh People and try again.");
         }
         showOwned();

@@ -29,6 +29,7 @@
   async function readResponse(response) {
     const data = await response.json();
     updatePeopleAuthorization(data.authorization);
+    if (data.authorization?.state === "rate_limited") window.PeopleOwnership?.failure(data.authorization);
     if (!response.ok) throw new Error(data.error || "Unable to complete the request. Please try again.");
     return data;
   }

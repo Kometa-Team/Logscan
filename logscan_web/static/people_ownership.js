@@ -10,6 +10,14 @@
   let version = 0;
   let stopped = false;
   let verifiedUntil = 0;
+  let cooldownUntil = 0;
+
+  function cooldown(state) {
+    const seconds = Math.max(1, Math.min(300, Number(state.retry_after) || 30));
+    cooldownUntil = Math.max(cooldownUntil, Date.now() + seconds * 1000);
+    clearTimeout(timer);
+    timer = setTimeout(verify, Math.max(1, cooldownUntil - Date.now()));
+  }
 
   function render() {
     if (stopped) return;
@@ -29,6 +37,10 @@
   }
 
   async function verify() {
+    if (stopped) return;
+    if (Date.now() < cooldownUntil) {
+      clearTimeout(timer); timer = setTimeout(verify, cooldownUntil - Date.now()); return;
+    }
     clearTimeout(timer);
     controller?.abort();
     const current = ++version;
@@ -54,6 +66,7 @@
         timer = setTimeout(verify, lifetime || 1000);
       } else {
         receipt.clear();
+        if (authorization.state === "rate_limited") cooldown(authorization);
         if (authorization.state === "service_unavailable") timer = setTimeout(verify, 10000);
       }
     } catch {
@@ -80,6 +93,7 @@
     },
     failure(state) { if (state) {
       authorization = state;
+      if (state.state === "rate_limited") { ++version; controller?.abort(); cooldown(state); }
       if (!["verified", "service_unavailable", "verifying"].includes(state.state)) receipt.clear();
       render();
     } },
