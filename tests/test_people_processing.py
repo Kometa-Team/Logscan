@@ -89,15 +89,44 @@ def test_maintainer_dispatch_preserves_owner_and_records_dispatcher(console):
     assert client.get("/api/people/processing").json["people"][0]["job"]["status"] == "Completed"
 
 
-def test_claim_cache_does_not_authorize_processing_review_or_submission(console, monkeypatch):
+def test_console_reuses_verification_for_filters_review_and_submission(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": ["54321"]})
+    for _ in range(5):
+        assert client.get("/api/people/processing").status_code == 200
+    reviewed = review(client, headers)
+    assert reviewed.json["people"][0]["eligible"]
+    assert submit(client, headers, reviewed).json["people"][0]["status"] == "Queued"
+    assert len(calls) == 1
+    # Worker leasing is a separate fresh check, not cache authority.
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "gone", {}, None)))
+    assert FakeWorker(app, store).poll().json["held"] == "membership_denied"
+    assert store.status(777)[0]["attempts"] == 0
+
+
+def test_console_expired_verification_denies_revoked_member(console, monkeypatch):
     app, store, _, _ = console
     client, headers = login(app)
     reviewed = review(client, headers)
     assert reviewed.json["people"][0]["eligible"]
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_claim_verification SET expires=0")
     monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "gone", {}, None)))
-    assert review(client, headers).status_code == 403
     assert submit(client, headers, reviewed).status_code == 403
     assert not store.status(777)
+
+
+def test_console_role_removal_takes_effect_after_cache_expiry(console):
+    app, _, _, state = console
+    client, _ = login(app)
+    assert client.get("/api/people/processing").status_code == 200
+    state["roles"]["999"] = []
+    assert client.get("/api/people/processing").status_code == 200
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_claim_verification SET expires=0")
+    assert client.get("/api/people/processing").status_code == 403
 
 
 @pytest.mark.parametrize("mode", ["automatic_recovery", "strict_source"])
@@ -371,8 +400,12 @@ def test_role_revocation_and_membership_removal_block_dispatch_and_leasing(conso
     client, headers = login(app)
     reviewed = review(client, headers)
     state["roles"]["999"] = []
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_claim_verification SET expires=0")
     assert submit(client, headers, reviewed).json["people"][0]["status"] == 403
     state["roles"]["999"] = ["54321"]
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_claim_verification SET expires=0")
     assert submit(client, headers, review(client, headers)).json["people"][0]["status"] == "Queued"
     worker = FakeWorker(app, store)
     state["roles"]["999"] = []

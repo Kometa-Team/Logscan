@@ -658,12 +658,12 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
             503,
         )
 
-    def human(*, mutate=False):
+    def human(*, mutate=False, recent=False):
         if mutate:
             token = session.get("people_csrf", "")
             if not token or not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), token.encode()):
                 abort(403)
-        return people_session_member()
+        return people_session_member(claim_cache=recent)
 
     def credential():
         value = request.headers.get("Authorization", "")
@@ -865,5 +865,7 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
 
     from .people_processing import register_processing_routes
 
-    register_processing_routes(blueprint, store, verify_person, inventory, human, upload)
+    # Console actions may reuse a successful verification for up to five
+    # minutes. Worker dispatch and other job routes still verify fresh.
+    register_processing_routes(blueprint, store, verify_person, inventory, lambda **kwargs: human(recent=True, **kwargs), upload)
     return blueprint
