@@ -12,20 +12,30 @@ function harness(reply = () => ({})) {
     replaceChildren(...items) { this.children = items; }
     addEventListener(name, callback) { this.events[name] = callback; }
     setAttribute(name, value) { this[name] = value; }
+    removeAttribute(name) { delete this[name]; }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    focus() { this.focused = true; }
     scrollIntoView() {}
   }
   const elements = new Map();
   const get = (id) => { if (!elements.has(id)) elements.set(id, new Element("div")); return elements.get(id); };
   ["claim", "status", "source"].forEach((id) => { get(id).value = "all"; });
   const calls = [];
+  let countsCallback;
+  const testSetTimeout = (callback, delay) => {
+    if (delay === 30000) { countsCallback = callback; return { unref() {} }; }
+    return setTimeout(callback, delay);
+  };
+  const testClearTimeout = (timer) => { if (timer && typeof timer.unref === "function" && !timer.hasRef) countsCallback = undefined; else clearTimeout(timer); };
   const context = vm.createContext({
     window: { ConfirmDialog: { show: async () => true }, PeopleOwnership: { failure() {}, retry() {} } },
     document: { querySelector: (selector) => get(selector.replace(/^#processing-/, "")), createElement: (tag) => new Element(tag) },
-    URLSearchParams, AbortController, setTimeout, clearTimeout, FormData, crypto: { randomUUID },
+    URLSearchParams, AbortController, setTimeout: testSetTimeout, clearTimeout: testClearTimeout, FormData, crypto: { randomUUID },
     fetch: async (path, options) => { calls.push({ path, options }); const data = await reply(path, options); return { ok: !data.error, json: async () => data }; },
   });
   vm.runInContext(source, context);
-  return { context, ui: context.window.PeopleProcessing, model: context.window.PeopleProcessingModel, get, calls, click: async (id) => get(id).events.click() };
+  return { context, ui: context.window.PeopleProcessing, model: context.window.PeopleProcessingModel, get, calls, click: async (id) => get(id).events.click(), refreshCounts: async () => countsCallback() };
 }
 const verified = { state: "verified", contributor: true, maintainer: true };
 const person = { tmdb_id: 777, name: "Verified Person", claimant: "Contributor", job: null };
@@ -85,6 +95,35 @@ test("ready and unclaimed views are explicit and claiming requires confirmation"
   assert.equal(h.calls.at(-1).path, "/api/people/tmdb-777/claim");
   await h.click("ready");
   assert.match(h.calls.at(-1).path, /claim=all&status=Ready\+to\+process/);
+});
+
+test("status summaries use server aggregates and filter immediately while retaining search", async () => {
+  const counts = { all: 40, "Ready to process": 30, Queued: 4, Processing: 1, Completed: 2, "Requires review": 1, Failed: 1, Cancelled: 1 };
+  const h = harness(() => ({ ...listed, counts }));
+  h.ui.authorization(verified); await h.click("open");
+  assert.equal(h.get("count-ready").textContent, "30");
+  assert.equal(h.get("count-all").textContent, "40");
+  h.get("query").value = "Geena";
+  for (const [id, status] of [["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["all", "all"]]) {
+    await h.click(id);
+    const query = new URLSearchParams(h.calls.at(-1).path.split("?")[1]);
+    assert.equal(query.get("status"), status);
+    assert.equal(query.get("q"), "Geena");
+    assert.equal(h.get(id)["aria-pressed"], "true");
+  }
+});
+
+test("background count updates preserve selection, results and the applied filter", async () => {
+  let calls = 0;
+  const h = harness(() => ({ ...listed, counts: { all: ++calls === 1 ? 40 : 41 } }));
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const originalCard = h.get("rows").children[0];
+  h.get("query").value = "not yet applied";
+  await h.refreshCounts();
+  assert.equal(h.get("count-all").textContent, "41");
+  assert.equal(h.get("count").textContent, "1 selected");
+  assert.equal(h.get("rows").children[0], originalCard);
+  assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("q"), "");
 });
 
 test("default review requests verified TMDb import without upload or advanced interaction", async () => {
@@ -198,11 +237,86 @@ test("result review explains substitution and shows exact sources, candidate QA 
   assert.ok(content.some((item) => item.textContent.includes("report-only): unavailable")));
   assert.ok(content.some((item) => item.textContent === original.sha256));
   assert.ok(content.some((item) => item.textContent === selected.sha256));
+  const technical = content.find((item) => item.className === "processing-technical");
+  assert.equal(technical.open, undefined);
+  technical.open = true; technical.events.toggle();
   for (const suffix of [`sources/${original.sha256}`, `sources/${selected.sha256}`, "outputs/original", "outputs/transparent"]) {
     assert.ok(content.some((item) => item.src === `/api/people/jobs/job/${suffix}`));
   }
+  const sourceImage = content.find((item) => item.src === `/api/people/jobs/job/sources/${original.sha256}`);
+  const sourceRetry = all(technical).find((item) => item.textContent === "Retry source preview");
+  sourceImage.events.error(); assert.equal(sourceRetry.hidden, false);
+  sourceRetry.events.click(); assert.equal(sourceRetry.hidden, true);
+  assert.equal(sourceImage.src, `/api/people/jobs/job/sources/${original.sha256}`);
   assert.ok(content.some((item) => item.textContent.includes("Any later approval must bind")));
+  assert.ok(all(technical).some((item) => item.textContent.includes("exact-revision")));
+  assert.ok(content.some((item) => item.textContent.includes("Quality failures: head chop")));
+  assert.equal(all(technical).some((item) => item.textContent.includes("Quality failures:")), false);
   assert.equal(h.calls.some((call) => call.path.includes("approve") || call.path.includes("publish")), false);
+  const evidence = content.find((item) => item.className === "processing-result-review");
+  const savedImage = all(evidence).find((item) => item.src === "/api/people/jobs/job/outputs/transparent");
+  await content.find((item) => item.textContent === "Review processing evidence").events.click();
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/review")).length, 1);
+  assert.equal(all(evidence).find((item) => item.src === "/api/people/jobs/job/outputs/transparent"), savedImage);
+});
+
+test("output viewer opens both same-origin artifacts and closes without changing review state", async () => {
+  const result = { tmdb_id: 777, outcome: "succeeded", source_changed: false, sources: [], candidate_evaluations: [], outputs: { original: { sha256: "a".repeat(64) }, transparent: { sha256: "b".repeat(64) } } };
+  const h = harness((path) => path.endsWith("/review") ? result : { ...listed, people: [{ ...person, job: { id: "job", status: "Completed" } }] });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  h.get("query").value = "preserved filter";
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review processing evidence").events.click();
+  const grid = all(card).find((item) => item.className === "processing-output-grid");
+  for (const kind of ["original", "transparent"]) {
+    const preview = all(grid).find((item) => item["aria-label"] === `Enlarge ${kind === "original" ? "Original JPEG" : "Transparent PNG"}`);
+    assert.equal(preview.children[0].src, `/api/people/jobs/job/outputs/${kind}`);
+    preview.events.click();
+    assert.equal(h.get("image-viewer").open, true);
+    assert.equal(h.get("image-full").src, `/api/people/jobs/job/outputs/${kind}`);
+    assert.equal(h.get("image-close").focused, true);
+    if (kind === "original") h.get("image-close").events.click();
+    else h.get("image-viewer").events.cancel({ preventDefault() {} }); // Native dialog Escape event.
+    assert.equal(h.get("image-viewer").open, false);
+  }
+  assert.match(all(grid).find((item) => item["aria-label"] === "Enlarge Transparent PNG").className, /checkerboard/);
+  assert.equal(h.get("query").value, "preserved filter");
+  assert.equal(h.get("count").textContent, "1 selected");
+  assert.equal(h.get("rows").children[0], card);
+  assert.equal(all(card).some((item) => item.tag === "a" && item.textContent.startsWith("View ")), false);
+});
+
+test("missing or failed output previews show a message and allow retry", async () => {
+  const result = { tmdb_id: 777, outcome: "succeeded", sources: [], candidate_evaluations: [], outputs: { original: { sha256: "a".repeat(64) } } };
+  const h = harness((path) => path.endsWith("/review") ? result : { ...listed, people: [{ ...person, job: { id: "job", status: "Completed" } }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review processing evidence").events.click();
+  const grid = all(card).find((item) => item.className === "processing-output-grid");
+  assert.ok(all(grid).some((item) => item.textContent === "No output image."));
+  const image = all(grid).find((item) => item.tag === "img");
+  const retry = all(grid).find((item) => item.textContent === "Retry preview");
+  image.events.error(); assert.equal(retry.hidden, false);
+  retry.events.click(); assert.equal(retry.hidden, true);
+  assert.equal(image.src, "/api/people/jobs/job/outputs/original");
+  all(grid).find((item) => item["aria-label"] === "Enlarge Original JPEG").events.click();
+  h.get("image-full").events.error();
+  assert.equal(h.get("image-error").hidden, false);
+});
+
+test("quality exhaustion explains the original and TMDb alternate without selecting defective output", async () => {
+  const original = { sha256: "a".repeat(64), provenance: { kind: "submitted" } };
+  const alternate = { sha256: "b".repeat(64), provenance: { kind: "tmdb" } };
+  const result = { tmdb_id: 2850588, outcome: "exhausted", original_source: original, sources: [original, alternate], outputs: {}, candidate_evaluations: [original, alternate].map((photo) => ({ source_sha256: photo.sha256, decision: "rejected", reason: "head_chop", qa: { head_chop: "failed" } })) };
+  const h = harness((path) => path.endsWith("/review") ? result : { ...listed, people: [{ ...person, job: { id: "job", status: "Requires review" } }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review processing evidence").events.click();
+  const texts = all(card).map((item) => item.textContent);
+  assert.ok(texts.some((s) => s.includes("Original photograph — rejected") && s.includes("top edge")));
+  assert.ok(texts.some((s) => s.includes("Alternative TMDb photograph — rejected") && s.includes("top edge")));
+  assert.ok(texts.some((s) => s.includes("no defective output was selected")));
+  assert.equal(all(card).some((item) => item["aria-label"]?.startsWith("Enlarge")), false);
 });
 
 test("quality exhaustion offers review evidence rather than infrastructure retry or defective output", async () => {
