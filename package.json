@@ -11,7 +11,7 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "cspell": "10.6.0",
+    "cspell": "10.7.0",
     "eslint": "10.15.0",
     "globals": "17.14.0"
   }
