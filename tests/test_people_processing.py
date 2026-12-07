@@ -535,6 +535,35 @@ def test_pagination_filters_and_select_all_span_filtered_pages(console):
     assert client.get("/api/people/processing?claim=claimed&claim=unclaimed").status_code == 400
 
 
+def test_ready_view_excludes_unclaimed_and_submitted_but_does_not_trust_cached_profile(console):
+    app, store, _, _ = console
+    add_person(store, 778, owner=None)
+    add_person(store, 779)
+    add_person(store, 780)
+    store.people.upsert({"key": "tmdb-781", "tmdb_id": 781, "name": "No recorded profile"})
+    store.people.claim("tmdb-781", {"id": "111", "name": "Claimant"})
+    client, headers = login(app)
+    assert submit(client, headers, review(client, headers, ids=(779,))).status_code == 200
+    with store.transaction() as db:
+        db.execute("UPDATE people_jobs SET status='processed' WHERE tmdb_id=779")
+    # The inventory is only a hint: fresh verification still gates review and admission.
+    ready = client.get("/api/people/processing?status=Ready+to+process&select_all=1").json
+    assert set(ready["ids"]) == {777, 780, 781}
+    assert [p["tmdb_id"] for p in client.get("/api/people/processing?claim=unclaimed").json["people"]] == [778]
+    assert client.get("/api/people/processing?status=Ready+to+process&claim=unclaimed").json["total"] == 0
+
+
+def test_default_review_imports_tmdb_and_queues_without_claim_transfer(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    person = reviewed.json["people"][0]
+    assert person["eligible"] and person["origin"] == "tmdb" and person["processing_mode"] == "automatic_recovery"
+    assert client.get(f"/api/people/processing/sources/{person['stage_id']}").status_code == 200
+    assert submit(client, headers, reviewed).json["people"][0]["status"] == "Queued"
+    assert store.people.ownership([777])[777]["owner"]["id"] == "111"
+
+
 def test_selection_cap_is_enforced_server_side(console, monkeypatch):
     app, store, _, _ = console
     add_person(store, 778)

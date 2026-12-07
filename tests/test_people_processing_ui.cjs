@@ -19,7 +19,7 @@ function harness(reply = () => ({})) {
   ["claim", "status", "source"].forEach((id) => { get(id).value = "all"; });
   const calls = [];
   const context = vm.createContext({
-    window: { ConfirmDialog: { show: async () => true }, PeopleOwnership: { failure() {} } },
+    window: { ConfirmDialog: { show: async () => true }, PeopleOwnership: { failure() {}, retry() {} } },
     document: { querySelector: (selector) => get(selector.replace(/^#processing-/, "")), createElement: (tag) => new Element(tag) },
     URLSearchParams, AbortController, setTimeout, clearTimeout, FormData, crypto: { randomUUID },
     fetch: async (path, options) => { calls.push({ path, options }); const data = await reply(path, options); return { ok: !data.error, json: async () => data }; },
@@ -31,6 +31,7 @@ const verified = { state: "verified", contributor: true, maintainer: true };
 const person = { tmdb_id: 777, name: "Verified Person", claimant: "Contributor", job: null };
 const listed = { people: [person], total: 1, total_pages: 1, paused: false };
 const reviewed = { review_id: "a".repeat(32), people: [{ ...person, eligible: true, stage_id: "b".repeat(32), sha256: "c".repeat(64), origin: "upload", inventory: { primary: { status: "missing" }, transparent: { status: "missing" } } }] };
+function all(element) { return [element, ...element.children.flatMap(all)]; }
 
 test("selection spans pages, supports single/multiple selection, and fails atomically at its cap", () => {
   const { model } = harness();
@@ -69,6 +70,32 @@ test("select-all uses the full server-filtered result, not just the visible page
   assert.match(h.calls.at(-1).path, /select_all=1/);
 });
 
+test("ready and unclaimed views are explicit and claiming requires confirmation", async () => {
+  const h = harness(() => ({ ...listed, people: [{ ...person, claimant: null }] }));
+  h.ui.authorization(verified); await h.click("open"); await h.click("unclaimed");
+  assert.match(h.calls.at(-1).path, /claim=unclaimed&status=all/);
+  assert.equal(h.calls.some((call) => call.path.endsWith("/claim")), false);
+  const claim = all(h.get("rows").children[0]).find((item) => item.textContent === "Claim work");
+  h.context.window.ConfirmDialog.show = async () => false;
+  await claim.events.click();
+  assert.equal(h.calls.some((call) => call.path.endsWith("/claim")), false);
+  h.context.window.ConfirmDialog.show = async () => true;
+  await claim.events.click();
+  assert.ok(h.calls.some((call) => call.path === "/api/people/tmdb-777/claim" && call.options.headers["X-CSRF-Token"] === "csrf-fixture"));
+  await h.click("ready");
+  assert.match(h.calls.at(-1).path, /claim=all&status=Ready\+to\+process/);
+});
+
+test("default review requests verified TMDb import without upload or advanced interaction", async () => {
+  const h = harness((path) => path.endsWith("/review") ? { ...reviewed, people: [{ ...reviewed.people[0], origin: "tmdb" }] } : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review");
+  const request = h.calls.find((call) => call.path.endsWith("/review"));
+  const body = JSON.parse(request.options.body);
+  assert.deepEqual(body.stages, {}); assert.equal(body.processing_mode, "automatic_recovery");
+  assert.equal(h.calls.some((call) => call.path.endsWith("/source")), false);
+  assert.ok(all(h.get("review-rows")).some((item) => item.textContent.includes("TMDb profile")));
+});
+
 test("review shows the exact source and claimant without dispatching; submission is separate", async () => {
   const h = harness((path) => path.endsWith("/review") ? reviewed : path.endsWith("/submit") ? { people: [{ tmdb_id: 777, status: "Queued" }] } : listed);
   h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review");
@@ -76,7 +103,7 @@ test("review shows the exact source and claimant without dispatching; submission
   assert.equal(h.calls.some((call) => call.path.endsWith("/submit")), false);
   const card = h.get("review-rows").children[0];
   assert.ok(card.children.some((child) => child.textContent.includes("Claimant: Contributor")));
-  assert.ok(card.children.some((child) => child.textContent === "c".repeat(64)));
+  assert.ok(all(card).some((child) => child.textContent === "c".repeat(64)));
   assert.ok(card.children.some((child) => child.src === `/api/people/processing/sources/${"b".repeat(32)}`));
   await h.click("submit");
   const call = h.calls.find((item) => item.path.endsWith("/submit"));
@@ -120,8 +147,8 @@ test("each queue state renders safe actions while completed output stays explici
     const job = { id: "job", status, attempts: 1, input_sha256: "c".repeat(64), result_revision: "revision", submitted_by: "Maintainer" };
     const h = harness(() => ({ ...listed, people: [{ ...person, job }] }));
     h.ui.authorization(verified); await h.click("open");
-    assert.ok(h.get("rows").children[0].children.some((item) => item.textContent === expected), status);
-    if (status === "Completed") assert.ok(h.get("rows").children[0].children.some((item) => item.textContent.includes("not approved")));
+    assert.ok(all(h.get("rows").children[0]).some((item) => item.textContent === expected), status);
+    if (status === "Completed") assert.ok(all(h.get("rows").children[0]).some((item) => item.textContent.includes("not approved")));
   }
 });
 
@@ -139,7 +166,7 @@ test("out-of-date inventory responses cannot restore a closed or unauthorized co
 test("exhausted inputs offer no retry that would exceed the preserved worker contract", async () => {
   const h = harness(() => ({ ...listed, people: [{ ...person, job: { id: "job", status: "Failed", attempts: 3 } }] }));
   h.ui.authorization(verified); await h.click("open");
-  const children = h.get("rows").children[0].children;
+  const children = all(h.get("rows").children[0]);
   assert.equal(children.some((item) => item.textContent === "Retry exact input"), false);
   assert.ok(children.some((item) => item.textContent.includes("budget exhausted")));
 });
@@ -163,8 +190,7 @@ test("result review explains substitution and shows exact sources, candidate QA 
   const h = harness((path) => path.endsWith("/review") ? result : { ...listed, people: [{ ...person, job: { id: "job", status: "Completed", attempts: 1 } }] });
   h.ui.authorization(verified); await h.click("open");
   const card = h.get("rows").children[0];
-  await card.children.find((item) => item.textContent === "Review processing evidence").events.click();
-  function all(element) { return [element, ...element.children.flatMap(all)]; }
+  await all(card).find((item) => item.textContent === "Review processing evidence").events.click();
   const content = all(card);
   assert.ok(content.some((item) => item.textContent.includes("replaced the submitted photograph")));
   assert.ok(content.some((item) => item.textContent.includes("head chop after background removal: failed")));
@@ -181,7 +207,7 @@ test("result review explains substitution and shows exact sources, candidate QA 
 test("quality exhaustion offers review evidence rather than infrastructure retry or defective output", async () => {
   const h = harness(() => ({ ...listed, people: [{ ...person, job: { id: "job", status: "Requires review", attempts: 1 } }] }));
   h.ui.authorization(verified); await h.click("open");
-  const children = h.get("rows").children[0].children;
+  const children = all(h.get("rows").children[0]);
   assert.ok(children.some((item) => item.textContent === "Review processing evidence"));
   assert.equal(children.some((item) => item.textContent === "Retry exact input" || item.textContent === "View original"), false);
 });

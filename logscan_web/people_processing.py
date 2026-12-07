@@ -162,7 +162,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         source = request.args.get("source", "all")
         if (
             len(query) > 100
-            or state not in {"all", "Not queued", *STATES.values()}
+            or state not in {"all", "Ready to process", "Not queued", *STATES.values()}
             or claim not in {"all", "claimed", "unclaimed"}
             or source not in {"all", "profile", "no_profile"}
         ):
@@ -196,7 +196,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             name = person.get("name") or f"TMDb {person_id}"
             if (
                 query not in f"{name} {person_id} {owner or ''}".casefold()
-                or (state != "all" and status != state)
+                or (state == "Ready to process" and (not owner or job is not None or person.get("manually_completed")))
+                or (state not in {"all", "Ready to process"} and status != state)
                 or (claim == "claimed" and not owner)
                 or (claim == "unclaimed" and owner)
             ):
