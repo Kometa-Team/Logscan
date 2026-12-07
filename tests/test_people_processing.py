@@ -162,7 +162,9 @@ def test_source_substitution_review_binds_previews_provenance_qa_and_output_hash
     selected_sha = digest(alternative)
     monkeypatch.setattr(people_sources, "verified_tmdb_source", lambda *args: alternative)
     assert (
-        worker.client.post(f"/api/people-worker/jobs/{worker.job}/candidates", json={"path": "/verified.jpg", "sha256": selected_sha}, headers=worker.attempt_headers).status_code
+        worker.client.post(
+            f"/api/people-worker/jobs/{worker.job}/candidates", json={"path": "/alternative.jpg", "sha256": selected_sha}, headers=worker.attempt_headers
+        ).status_code
         == 200
     )
     evaluations = [evaluation(original_sha), evaluation(selected_sha, accepted=True)]
@@ -172,7 +174,7 @@ def test_source_substitution_review_binds_previews_provenance_qa_and_output_hash
     assert data["source_changed"] and data["original_source"]["sha256"] == original_sha
     assert data["selected_source_sha256"] == selected_sha
     assert data["candidate_evaluations"] == evaluations
-    assert data["sources"][1]["provenance"]["path"] == "/verified.jpg"
+    assert data["sources"][1]["provenance"]["path"] == "/alternative.jpg"
     assert data["approval_binding"]["output_sha256"] == {kind: info["sha256"] for kind, info in data["outputs"].items()}
     assert data["revision"] == result.json["result"]["revision"] and not data["approved"] and not data["published"]
     assert client.get(f"/api/people/jobs/{worker.job}/sources/{selected_sha}").data == alternative
@@ -237,8 +239,7 @@ def test_exhausted_quality_has_review_evidence_no_previews_and_no_infrastructure
     assert client.post(f"/api/people/jobs/{worker.job}/retry", json={"input_sha256": sha}, headers=headers).status_code == 409
     assert not review(client, headers).json["people"][0]["eligible"]
     staged = client.post("/api/people/tmdb-777/processing/source", data={"source": (io.BytesIO(image_bytes(color="red")), "new.jpg")}, headers=headers)
-    refreshed = client.post("/api/people/processing/review", json={"ids": [777], "stages": {"777": staged.json["stage_id"]}}, headers=headers)
-    assert refreshed.json["people"][0]["eligible"]
+    assert staged.status_code == 400
 
 
 def test_contributor_individual_work_is_own_claim_only_and_console_is_private(console):
@@ -534,7 +535,7 @@ def test_expired_lease_is_fenced_before_dispatch_authentication_failure(console)
 def test_staged_sources_are_private_bounded_and_integrity_checked(console):
     app, store, _, _ = console
     client, headers = login(app)
-    response = client.post("/api/people/tmdb-777/processing/source", data={"source": (io.BytesIO(image_bytes()), "../../ignored.jpg")}, headers=headers)
+    response = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
     assert response.status_code == 201
     stage_id, sha = response.json["stage_id"], response.json["sha256"]
     route = f"/api/people/processing/sources/{stage_id}"
@@ -553,7 +554,7 @@ def test_malformed_upload_and_url_override_are_rejected(console):
     client, headers = login(app)
     path = "/api/people/tmdb-777/processing/source"
     assert client.post(path, json={"source": "tmdb", "url": "http://127.0.0.1"}, headers=headers).status_code == 400
-    assert client.post(path, data={"source": (io.BytesIO(b"bad"), "source.png")}, headers=headers).status_code == 422
+    assert client.post(path, data={"source": (io.BytesIO(b"bad"), "source.png")}, headers=headers).status_code == 400
     assert not store.status(777)
 
 
@@ -804,3 +805,50 @@ def test_fixed_tmdb_import_rejects_paths_redirects_types_and_overflow(monkeypatc
     monkeypatch.setattr(people_processing, "urlopen", open_image)
     with pytest.raises(JobError, match="limit"):
         people_processing.import_tmdb_profile({"profile_path": "/verified.jpg"})
+
+
+def test_missing_tmdb_photo_and_legacy_upload_cannot_be_queued(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    # Stages created under an older version must not bypass the new restriction.
+    with store.transaction() as db:
+        sha = store.save_blob(image_bytes())
+        db.execute("INSERT INTO people_source_stages VALUES (?,?,?,?,?,?)", ("a" * 32, "999", 777, sha, "upload", 9999999999))
+    rejected = review(client, headers, stages={"777": "a" * 32})
+    assert not rejected.json["people"][0]["eligible"]
+    assert client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes()), "photo.jpg")}, headers=headers).status_code == 410
+    assert not store.status(777)
+
+
+def test_unclaimed_no_recorded_photo_is_identified_for_tmdb_update(console):
+    app, store, _, _ = console
+    store.people.upsert({"key": "tmdb-779", "tmdb_id": 779, "name": "No profile"})
+    client, _ = login(app)
+    rows = client.get("/api/people/processing?claim=unclaimed").json["people"]
+    assert "add a photograph on TMDb" in next(row for row in rows if row["tmdb_id"] == 779)["source_readiness"]
+
+
+def test_missing_current_profile_blocks_review_even_with_existing_tmdb_stage(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    staged = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    assert staged.status_code == 201
+    app.config["TEST_TMDB_PROFILE"] = None
+    monkeypatch.setattr(people_processing, "verified_tmdb_profiles", lambda _: [])
+    result = review(client, headers, stages={"777": staged.json["stage_id"]})
+    assert not result.json["people"][0]["eligible"]
+    assert "TMDb" in result.json["people"][0]["error"]
+    assert not store.status(777)
+
+
+def test_upload_stage_in_a_preexisting_review_cannot_be_submitted(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    stage_id = reviewed.json["people"][0]["stage_id"]
+    with store.transaction() as db:
+        db.execute("UPDATE people_source_stages SET origin='upload' WHERE id=?", (stage_id,))
+    result = submit(client, headers, reviewed)
+    assert result.status_code == 200
+    assert "TMDb" in result.json["people"][0]["error"]
+    assert not store.status(777)

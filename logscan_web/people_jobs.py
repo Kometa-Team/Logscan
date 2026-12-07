@@ -17,7 +17,7 @@ from pathlib import Path
 from threading import BoundedSemaphore
 
 import click
-from flask import Blueprint, abort, current_app, jsonify, request, send_file, session
+from flask import Blueprint, abort, jsonify, request, send_file, session
 from PIL import Image, UnidentifiedImageError
 
 from .people_images import tmdb_image_path
@@ -729,30 +729,7 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         owner = store.people.ownership([person_id]).get(person_id, {}).get("owner")
         if not owner or (owner["id"] != member["id"] and not member["maintainer"]):
             raise JobError("A current claim and its owner or a Maintainer are required.", 403)
-        if (
-            not {"source"} <= set(request.files) <= {"source", "alternate1", "alternate2"}
-            or set(request.form) - {"processing_mode"}
-            or any(len(request.files.getlist(key)) != 1 for key in request.files)
-            or any(len(request.form.getlist(key)) != 1 for key in request.form)
-        ):
-            raise JobError("Upload a source and at most two recovery images, without identity or URL overrides.", 400)
-        person, status = verify_person(person_id)
-        if person is None:
-            raise JobError("TMDb identity could not be independently verified.", status)
-        assessed = inventory(person)
-        reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
-        if not reference:
-            raise JobError("A live OAuth authorization is required.", 401)
-        job, created = store.admit(
-            person,
-            member,
-            upload("source"),
-            assessed["style_availability"],
-            [upload(key) for key in ("alternate1", "alternate2") if key in request.files],
-            grant_reference=reference,
-            processing_mode=request.form.get("processing_mode", "automatic_recovery"),
-        )
-        return jsonify(job_id=job, created=created), 201 if created else 200
+        raise JobError("Direct photo uploads are unavailable. Review and submit a TMDb photograph through the People processing console.", 410)
 
     @blueprint.get("/api/people/tmdb-<int:person_id>/jobs")
     def jobs(person_id):

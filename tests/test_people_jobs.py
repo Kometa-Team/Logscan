@@ -44,7 +44,11 @@ def service(tmp_path, monkeypatch):
         key: {"status": "missing", "repository": repository} for key, repository in (("primary", "People-Images-1500"), ("transparent", "People-Images-transparent-1500"))
     }
     app.register_blueprint(
-        create_people_jobs_blueprint(tmp_path, lambda person_id: ({"id": person_id, "name": "Verified Person"}, 200), lambda person: {"style_availability": availability})
+        create_people_jobs_blueprint(
+            tmp_path,
+            lambda person_id: ({"id": person_id, "name": "Verified Person", "profile_path": app.config.get("TEST_TMDB_PROFILE", "/verified.jpg")}, 200),
+            lambda person: {"style_availability": availability},
+        )
     )
     app.register_error_handler(support.PeopleAuthorizationError, lambda error: ({"error": str(error)}, error.status))
     monkeypatch.setattr(support, "_discord_request", lambda path, **kwargs: {"roles": []})
@@ -66,10 +70,30 @@ def human(app, identity="111"):
     return client, {"X-CSRF-Token": "csrf-fixture"}
 
 
+def seed_job(service, client, *, color="blue", alternates=(), mode="automatic_recovery"):
+    """Seed historical jobs for worker protocol tests; HTTP admission is tested separately."""
+    app, store, availability = service
+    with client.session_transaction() as cookie:
+        sid = cookie["discord_oauth"]
+    grant = app.extensions["discord_oauth"].reference(sid)
+    try:
+        job, created = store.admit(
+            {"id": 777, "name": "Verified Person"},
+            {"id": "111", "name": "Owner"},
+            image_bytes(color=color),
+            availability,
+            alternates,
+            grant_reference=grant,
+            processing_mode=mode,
+        )
+        return app.response_class(json.dumps({"job_id": job, "created": created}), status=201 if created else 200, mimetype="application/json")
+    except JobError as error:
+        return app.response_class(json.dumps({"error": str(error)}), status=error.status, mimetype="application/json")
+
+
 def admit(service, *, color="blue"):
-    app, _, _ = service
-    client, headers = human(app)
-    return client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes(color=color)), "../../ignored-name.jpg")}, headers=headers)
+    client, _headers = human(service[0])
+    return seed_job(service, client, color=color)
 
 
 class FakeWorker:
@@ -267,13 +291,13 @@ def test_job_endpoint_rejects_url_and_identity_overrides(service, payload):
     app, store, _ = service
     client, headers = human(app)
     response = client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes()), "source.jpg"), **payload}, headers=headers)
-    assert response.status_code == 400 and not store.status(777)
+    assert response.status_code == 410 and not store.status(777)
 
 
 def test_invalid_images_credentials_and_path_tampering_fail_closed(service):
     app, store, _ = service
     client, headers = human(app)
-    assert client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(b"not-an-image"), "photo.jpg")}, headers=headers).status_code == 422
+    assert client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(b"not-an-image"), "photo.jpg")}, headers=headers).status_code == 410
     assert app.test_client().post("/api/people-worker/lease", json={}).status_code == 401
     assert app.test_client().post("/api/people-worker/lease", json={}, headers={"Authorization": "Bearer invalid"}).status_code == 401
     with pytest.raises(JobError):
@@ -346,13 +370,13 @@ def test_output_validation_rejects_nonmeaningful_or_missing_alpha(service, mode,
         validate_image(data.getvalue(), "transparent")
 
 
-def test_upload_bounds_are_enforced_before_image_decoding(service, monkeypatch):
+def test_retired_upload_route_rejects_before_image_decoding(service, monkeypatch):
     from logscan_web import people_jobs
 
     app, store, _ = service
-    monkeypatch.setattr(people_jobs, "MAX_IMAGE_BYTES", 128)
+    monkeypatch.setattr(people_jobs, "validate_image", lambda *_: pytest.fail("Retired route must not decode uploads"))
     client, headers = human(app)
-    assert client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(b"x" * 129), "source.jpg")}, headers=headers).status_code == 413
+    assert client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(b"x" * 129), "source.jpg")}, headers=headers).status_code == 410
     assert not store.status(777)
 
 
@@ -433,9 +457,7 @@ def test_recovery_sources_are_immutable_owner_selected_and_fenced(service):
     client, headers = human(app)
 
     def upload(alternate):
-        return client.post(
-            "/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes()), "source.jpg"), "alternate1": (io.BytesIO(alternate), "ignored.jpg")}, headers=headers
-        )
+        return seed_job(service, client, alternates=[alternate])
 
     alternative = image_bytes(color="red")
     assert upload(alternative).status_code == 201
@@ -463,7 +485,7 @@ def test_duplicate_recovery_sources_and_extra_files_are_rejected(service):
     app, store, _ = service
     client, headers = human(app)
     data = {"source": (io.BytesIO(image_bytes()), "source.jpg"), "alternate1": (io.BytesIO(image_bytes()), "same.jpg")}
-    assert client.post("/api/people/tmdb-777/jobs", data=data, headers=headers).status_code == 400
+    assert client.post("/api/people/tmdb-777/jobs", data=data, headers=headers).status_code == 410
     assert not store.status(777)
     assert not list(store.root.iterdir())
 
@@ -471,14 +493,14 @@ def test_duplicate_recovery_sources_and_extra_files_are_rejected(service):
 def test_logout_fences_queued_authority_without_exposing_grant(service):
     app, store, _ = service
     client, headers = human(app)
-    response = client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes()), "source.jpg")}, headers=headers)
+    response = seed_job(service, client)
     worker = FakeWorker(app, store)
     with client.session_transaction() as cookie:
         sid = cookie["discord_oauth"]
     app.extensions["discord_oauth"].delete(sid)
     denied = worker.poll()
     assert denied.json["lease"] is None and denied.json["held"] == "reauthorization_required" and store.status(777)[0]["attempts"] == 0
-    assert sid not in response.text + denied.text and "grant_reference" not in response.text + denied.text
+    assert sid not in response.get_data(as_text=True) + denied.text and "grant_reference" not in response.get_data(as_text=True) + denied.text
 
 
 def test_member_removal_and_missing_queue_binding_fail_closed(service, monkeypatch):

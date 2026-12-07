@@ -41,7 +41,7 @@ function harness(reply = () => ({})) {
 const verified = { state: "verified", contributor: true, maintainer: true };
 const person = { tmdb_id: 777, name: "Verified Person", claimant: "Contributor", job: null };
 const listed = { people: [person], total: 1, total_pages: 1, paused: false };
-const reviewed = { review_id: "a".repeat(32), people: [{ ...person, eligible: true, stage_id: "b".repeat(32), sha256: "c".repeat(64), origin: "upload", inventory: { primary: { status: "missing" }, transparent: { status: "missing" } } }] };
+const reviewed = { review_id: "a".repeat(32), people: [{ ...person, eligible: true, stage_id: "b".repeat(32), sha256: "c".repeat(64), origin: "tmdb", inventory: { primary: { status: "missing" }, transparent: { status: "missing" } } }] };
 function all(element) { return [element, ...element.children.flatMap(all)]; }
 
 test("selection spans pages, supports single/multiple selection, and fails atomically at its cap", () => {
@@ -146,7 +146,7 @@ test("explicit TMDb photograph is reviewed and defaults to no substitutions", as
   });
   h.ui.authorization(verified); await h.click("open");
   const card = h.get("rows").children[0];
-  const picker = all(card).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose or replace photograph"));
+  const picker = all(card).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
   picker.open = true; await picker.events.toggle();
   await all(card).find((item) => item.textContent === "Choose photo 2").events.click();
   const staged = h.calls.find((call) => call.path.endsWith("/processing/source"));
@@ -359,4 +359,13 @@ test("quality exhaustion offers review evidence rather than infrastructure retry
   const children = all(h.get("rows").children[0]);
   assert.ok(children.some((item) => item.textContent === "Review processing evidence"));
   assert.equal(children.some((item) => item.textContent === "Retry exact input" || item.textContent === "View original"), false);
+});
+
+
+test("processing offers TMDb selection without a local file input", async () => {
+  const h = harness(() => listed);
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  assert.ok(all(card).some((item) => item.textContent === "Choose a TMDb photograph"));
+  assert.equal(all(card).some((item) => item.tag === "input" && item.type === "file"), false);
 });

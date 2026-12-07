@@ -31,7 +31,7 @@ def import_tmdb_profile(person):
     """Only a profile resolved by the server's verified TMDb person lookup."""
     path = tmdb_image_path("https://image.tmdb.org/t/p/original" + str(person.get("profile_path") or ""))
     if not path:
-        raise JobError("No verified TMDb profile is available. Stage a JPEG or PNG instead.", 409)
+        raise JobError("No verified TMDb profile is available. Add a photograph on TMDb and try again after it appears.", 409)
     url = "https://image.tmdb.org/t/p/original" + path
     deadline = time.monotonic() + 15
     try:
@@ -137,6 +137,16 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             source["origin"] = "tmdb"
         return source
 
+    def require_tmdb_source(person_id, person, source):
+        if source["origin"] != "tmdb":
+            raise JobError("A current TMDb photograph is required. Add a photo on TMDb first.", 409)
+        path = source.get("tmdb_path")
+        if path and path != person.get("profile_path"):
+            if path not in verified_tmdb_profiles(person_id):
+                raise JobError("The selected photograph is no longer available for this person on TMDb.", 409)
+        elif not person.get("profile_path"):
+            raise JobError("A current TMDb photograph is required. Add a photo on TMDb first.", 409)
+
     def job_summary(row, owner_name=None):
         manifest = json.loads(row["manifest"])
         result = json.loads(row["result"]) if row["result"] else None
@@ -220,7 +230,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "tmdb_id": person_id,
                     "name": name,
                     "claimant": owner,
-                    "source_readiness": "TMDb profile recorded; recheck required" if has_profile else "Upload or TMDb recheck required",
+                    "source_readiness": "TMDb profile recorded; recheck required" if has_profile else "No TMDb profile recorded; add a photograph on TMDb or recheck",
                     "job": job,
                 }
             )
@@ -260,23 +270,15 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         member = human(mutate=True)
         person_owner(person_id, member)
         person, _availability, _identity = verified(person_id)
-        if request.is_json:
-            value = request.get_json(silent=True)
-            if not isinstance(value, dict) or set(value) not in ({"source"}, {"source", "path"}) or value.get("source") != "tmdb":
-                raise JobError("Only server-resolved TMDb profiles may be imported.", 400)
-            path = value.get("path", person.get("profile_path"))
-            if "path" in value and (
-                not isinstance(path, str)
-                or len(path) > 128
-                or tmdb_image_path("https://image.tmdb.org/t/p/original" + path) != path
-                or path not in verified_tmdb_profiles(person_id)
-            ):
-                raise JobError("This profile is not verified for this TMDb person.", 409)
-            data, origin = import_tmdb_profile({**person, "profile_path": path}), tmdb_origin(path)
-        else:
-            if set(request.files) != {"source"} or request.form or len(request.files.getlist("source")) != 1:
-                raise JobError("Stage one JPEG or PNG; URL and identity overrides are forbidden.", 400)
-            data, origin = upload("source"), "upload"
+        value = request.get_json(silent=True) if request.is_json else None
+        if not isinstance(value, dict) or set(value) not in ({"source"}, {"source", "path"}) or value.get("source") != "tmdb":
+            raise JobError("Only photographs imported from TMDb are accepted. Add a photo on TMDb first.", 400)
+        path = value.get("path", person.get("profile_path"))
+        if "path" in value and (
+            not isinstance(path, str) or len(path) > 128 or tmdb_image_path("https://image.tmdb.org/t/p/original" + path) != path or path not in verified_tmdb_profiles(person_id)
+        ):
+            raise JobError("This profile is not verified for this TMDb person.", 409)
+        data, origin = import_tmdb_profile({**person, "profile_path": path}), tmdb_origin(path)
         stage_id = stage(person_id, member, data, origin)
         return jsonify(stage_id=stage_id, sha256=digest(data), expires_in=STAGE_SECONDS), 201
 
@@ -342,11 +344,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 if not stage_id:
                     stage_id = stage(person_id, member, import_tmdb_profile(person), tmdb_origin(person.get("profile_path")))
                 source = stage_record(stage_id, person_id, member)
+                require_tmdb_source(person_id, person, source)
                 with store.transaction(read=True) as db:
                     quality_result = db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status='requires_review'", (person_id, source["sha"])).fetchone()
                 if quality_result:
                     raise JobError(
-                        "This exact source already requires quality review. Inspect its evidence and stage a different photograph; infrastructure retry cannot replace that result."
+                        "This exact source already requires quality review. Inspect its evidence and update the photograph on TMDb and review again; infrastructure retry cannot replace that result."
                     )
                 item = {
                     "tmdb_id": person_id,
@@ -421,6 +424,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 if person["name"] != item["name"] or identity != item["inventory"]:
                     raise JobError("Identity or canonical inventory changed after review. Review again.")
                 source = stage_record(item["stage_id"], person_id, member)
+                require_tmdb_source(person_id, person, source)
                 if source["sha"] != item["sha"] or source.get("tmdb_path") != item.get("tmdb_path"):
                     raise JobError("The reviewed source identity changed.")
                 data = store.blob(source["sha"])
