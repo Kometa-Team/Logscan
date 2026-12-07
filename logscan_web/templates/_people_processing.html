@@ -3,12 +3,27 @@
   <div class="processing-toolbar"><h2 id="processing-title">Processing Console</h2><button id="processing-close" type="button" class="secondary-button">Close</button></div>
   <p>Ready to process → Select requests → Review → Submit for processing</p>
   <fieldset id="processing-controls">
-  <div class="processing-toolbar" id="processing-views"><button id="processing-ready" type="button" class="secondary-button">Ready to process</button><button id="processing-unclaimed" type="button" class="secondary-button">Unclaimed</button></div>
+  <div id="processing-views">
+    <div class="processing-status-dashboard" role="group" aria-label="Filter requests by processing status">
+      <button id="processing-ready" type="button" aria-pressed="false">Ready <span id="processing-count-ready">—</span></button>
+      <button id="processing-queued" type="button" aria-pressed="false">Queued <span id="processing-count-queued">—</span></button>
+      <button id="processing-processing" type="button" aria-pressed="false">Processing <span id="processing-count-processing">—</span></button>
+      <button id="processing-completed" type="button" aria-pressed="false">Processed <span id="processing-count-completed">—</span></button>
+      <button id="processing-requires-review" type="button" aria-pressed="false">Requires review <span id="processing-count-requires-review">—</span></button>
+      <button id="processing-failed" type="button" aria-pressed="false">Failed <span id="processing-count-failed">—</span></button>
+      <button id="processing-cancelled" type="button" aria-pressed="false">Cancelled <span id="processing-count-cancelled">—</span></button>
+      <button id="processing-all" type="button" aria-pressed="false">All requests <span id="processing-count-all">—</span></button>
+    </div>
+    <p class="processing-count-hint">Counts update every 30 seconds for the applied filters.</p>
+    <button id="processing-unclaimed" type="button" class="secondary-button">Unclaimed</button>
+  </div>
   <form id="processing-filters" class="processing-toolbar">
     <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>
-    <label>Claim<select id="processing-claim"><option value="all">All</option><option value="claimed">Claimed</option><option value="unclaimed">Unclaimed</option></select></label>
-    <label>View<select id="processing-status"><option selected>Ready to process</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option>Failed</option><option>Cancelled</option></select></label>
-    <label>Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
+    <details><summary>Advanced filters</summary>
+      <label>Claim<select id="processing-claim"><option value="all">All</option><option value="claimed">Claimed</option><option value="unclaimed">Unclaimed</option></select></label>
+      <label>View<select id="processing-status"><option selected>Ready to process</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option>Failed</option><option>Cancelled</option></select></label>
+      <label>Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
+    </details>
     <button type="submit" class="secondary-button">Filter</button>
     <button id="processing-refresh" type="button" class="secondary-button">Refresh status</button>
   </form>
@@ -36,3 +51,8 @@
   </section>
   </fieldset>
 </section>
+<dialog id="processing-image-viewer" class="processing-image-viewer" aria-labelledby="processing-image-title">
+  <div class="processing-image-viewer-header"><h2 id="processing-image-title"></h2><button id="processing-image-close" type="button" class="secondary-button">Close</button></div>
+  <div id="processing-image-background" class="processing-image-background"><img id="processing-image-full" alt=""></div>
+  <p id="processing-image-error" role="status" hidden>Image unavailable. Close and try again.</p>
+</dialog>
