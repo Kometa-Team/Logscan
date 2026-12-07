@@ -58,6 +58,7 @@
     element("open").hidden = !maintainer;
     panel.hidden = !member || !opened || (!individual && !maintainer);
     element("filters").hidden = Boolean(individual);
+    element("views").hidden = Boolean(individual);
     element("controls").disabled = busy || !member;
     element("selection").hidden = Boolean(individual);
     element("prev").disabled = busy || Boolean(individual) || page <= 1;
@@ -183,9 +184,18 @@
         title.append(checkbox);
       }
       title.append(node("strong", `${person.name} · TMDb ${person.tmdb_id}`));
-      card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"} · ${person.job?.status || "Not queued"}`), node("p", person.source_readiness || "Upload or current TMDb profile import available at review."));
-      if (person.job) card.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
-      card.append(sourceUpload(person)); jobActions(card, person.job); container.append(card);
+      card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"} · ${person.job?.status || "Not queued"}`));
+      if (!person.claimant) card.append(button("Claim work", async () => {
+        if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
+        await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {}); window.PeopleOwnership?.retry(); await load();
+      }));
+      const advanced = node("details"); advanced.append(node("summary", "Advanced: replace source"), sourceUpload(person)); card.append(advanced);
+      if (person.job) {
+        const details = node("details"); details.append(node("summary", "Results and troubleshooting"));
+        details.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
+        jobActions(details, person.job); card.append(details);
+      }
+      container.append(card);
     });
     element("page").textContent = individual ? "Your claimed request" : `Page ${page} of ${totalPages}`;
     count(); sync();
@@ -202,7 +212,7 @@
       const data = await api(`/api/people/processing?${query}`);
       if (current !== generation || !member || !maintainer) return;
       rows = data.people; totalPages = data.total_pages;
-      element("message").textContent = `${data.total} requests${data.paused ? " · Queue paused by operator" : ""}. Current canonical availability is verified at review and dispatch.`;
+      element("message").textContent = `${data.total} requests${data.paused ? " · Queue paused" : ""}. Eligibility is checked at review and submission.`;
     }
     render();
   }
@@ -222,9 +232,8 @@
         card.append(node("strong", `${person.name || "Person"} · TMDb ${person.tmdb_id}`));
         if (person.eligible) {
           const image = node("img"); image.src = `/api/people/processing/sources/${person.stage_id}`; image.alt = `Selected source for ${person.name}`; image.loading = "lazy";
-          card.append(node("p", `Claimant: ${person.claimant} · Source: ${person.origin}`), image, node("code", person.sha256));
-          card.append(node("p", `Original JPEG: ${person.inventory.primary.status} · Transparent PNG: ${person.inventory.transparent.status}`));
-          card.append(node("p", person.processing_mode === "strict_source" ? "Strict source: never replace this photograph." : "Automatic recovery: quality failure may select another verified TMDb photograph. Review all source changes in the result."));
+          card.append(node("p", `Claimant: ${person.claimant} · Source: ${person.origin === "tmdb" ? "TMDb profile" : "replacement"}`), image);
+          const details = node("details"); details.append(node("summary", "Technical details"), node("code", person.sha256), node("p", `Original JPEG: ${person.inventory.primary.status} · Transparent PNG: ${person.inventory.transparent.status}`), node("p", person.processing_mode === "strict_source" ? "Strict source" : "Automatic recovery")); card.append(details);
         } else card.append(node("p", `Not eligible: ${person.error}`));
         container.append(card);
       });
@@ -249,6 +258,9 @@
   element("open").addEventListener("click", () => run(async () => { if (!maintainer) return; individual = null; opened = true; sync(); await load(); panel.scrollIntoView({ block: "start", behavior: "smooth" }); }));
   element("close").addEventListener("click", () => { opened = false; ++generation; sync(); });
   element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); invalidate(); await load(); }); });
+  for (const [id, status, claim] of [["ready", "Ready to process", "all"], ["unclaimed", "all", "unclaimed"]]) {
+    element(id).addEventListener("click", () => run(async () => { element("status").value = status; element("claim").value = claim; element("source").value = "all"; page = 1; selected.clear(); invalidate(); await load(); }));
+  }
   element("prev").addEventListener("click", () => run(async () => { page = Math.max(1, page - 1); await load(); }));
   element("next").addEventListener("click", () => run(async () => { page = Math.min(totalPages, page + 1); await load(); }));
   element("refresh").addEventListener("click", () => run(load));
