@@ -8,6 +8,11 @@ cannot claim People work or approve an artifact. The source contract remains
 `source-only-1000x1500-v1`: RGB JPEG and RGBA PNG at 1000 by 1500, for
 `People-Images-1500` and `People-Images-transparent-1500` respectively.
 
+The separately guarded operator-only synthetic exception for an isolated,
+OAuth-disabled staging installation is documented in
+[PEOPLE_STAGING_QUALIFICATION.md](PEOPLE_STAGING_QUALIFICATION.md). It is
+disabled by default and does not change normal admission or production leases.
+
 ## Deployment and dependencies
 
 This increment builds on current main, including encrypted bot-free OAuth (#133)
