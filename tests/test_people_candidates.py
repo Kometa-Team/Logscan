@@ -207,7 +207,17 @@ class Response(io.BytesIO):
 def test_profile_listing_returns_only_distinct_safe_paths_for_exact_person(service, monkeypatch):
     app, _, _ = service
     app.config["TMDB_API_KEY"] = "secret-never-log"
-    metadata = {"id": 777, "profiles": [{"file_path": "/good.jpg", "width": 1200, "height": 1800}, {"file_path": "/good.jpg"}, {"file_path": "/unknown.jpg", "width": True, "height": -2}, {"file_path": "//evil.test/x.jpg"}, {"file_path": "/../bad.jpg"}, {}]}
+    metadata = {
+        "id": 777,
+        "profiles": [
+            {"file_path": "/good.jpg", "width": 1200, "height": 1800},
+            {"file_path": "/good.jpg"},
+            {"file_path": "/unknown.jpg", "width": True, "height": -2},
+            {"file_path": "//evil.test/x.jpg"},
+            {"file_path": "/../bad.jpg"},
+            {},
+        ],
+    }
     monkeypatch.setattr(people_sources, "urlopen", lambda request, timeout: Response(json.dumps(metadata).encode(), request.full_url, "application/json"))
     with app.app_context():
         assert people_sources.verified_tmdb_profiles(777) == ["/good.jpg", "/unknown.jpg"]
