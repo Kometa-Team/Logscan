@@ -262,9 +262,26 @@ class PeopleJobStore:
             self.event(db, None, "credential_rotated", worker_id)
         return token
 
-    def admit(self, person, member, data, availability, alternates=(), *, grant_reference=None, expected_owner=None, connection=None, processing_mode="automatic_recovery"):
+    def admit(
+        self,
+        person,
+        member,
+        data,
+        availability,
+        alternates=(),
+        *,
+        grant_reference=None,
+        expected_owner=None,
+        connection=None,
+        processing_mode="automatic_recovery",
+        source_tmdb_path=None,
+    ):
         if not isinstance(processing_mode, str) or processing_mode not in PROCESSING_MODES or (processing_mode == "strict_source" and alternates):
             raise JobError("Choose automatic_recovery or strict_source; strict source forbids alternates.", 400)
+        if source_tmdb_path is not None and (
+            not isinstance(source_tmdb_path, str) or len(source_tmdb_path) > 128 or tmdb_image_path("https://image.tmdb.org/t/p/original" + source_tmdb_path) != source_tmdb_path
+        ):
+            raise JobError("Invalid TMDb source provenance.", 400)
         image = validate_image(data)
         if len(alternates) > 2:
             raise JobError("At most two owner-selected recovery sources are allowed.", 400)
@@ -293,6 +310,8 @@ class PeopleJobStore:
                 prior = json.loads(previous["manifest"])
                 if prior.get("alternates", []) != alternate_images or prior.get("processing_policy", {}).get("mode") != processing_mode:
                     raise JobError("An existing input's immutable recovery sources or policy cannot be changed.")
+                if source_tmdb_path and prior.get("source_provenance") != {"kind": "tmdb", "tmdb_id": person["id"], "path": source_tmdb_path}:
+                    raise JobError("An existing input has different recorded source provenance.")
                 self.save_blob(data)  # Safe same-hash recovery of a missing blob.
                 for alternate in alternates:
                     self.save_blob(alternate)
@@ -326,6 +345,8 @@ class PeopleJobStore:
                 "inventory": {key: availability[key] for key in ("primary", "transparent")},
                 "required_capabilities": ["cpu", "high-memory", "people-source-only", RECOVERY_CAPABILITY],
             }
+            if source_tmdb_path:
+                manifest["source_provenance"] = {"kind": "tmdb", "tmdb_id": person["id"], "path": source_tmdb_path}
             self.save_blob(data)
             for alternate in alternates:
                 self.save_blob(alternate)
@@ -464,9 +485,11 @@ class PeopleJobStore:
     def candidates(self, db, row):
         manifest = json.loads(row["manifest"])
         initial = [manifest["input"], *manifest.get("alternates", [])]
-        return [{**source, "provenance": {"kind": "submitted" if index == 0 else "submitted_alternate", "tmdb_id": row["tmdb_id"]}} for index, source in enumerate(initial)] + [
-            json.loads(item[0]) for item in db.execute("SELECT source FROM people_job_candidates WHERE job=? ORDER BY ordinal", (row["id"],))
-        ]
+        provenance = manifest.get("source_provenance")
+        return [
+            {**source, "provenance": provenance if index == 0 and provenance else {"kind": "submitted" if index == 0 else "submitted_alternate", "tmdb_id": row["tmdb_id"]}}
+            for index, source in enumerate(initial)
+        ] + [json.loads(item[0]) for item in db.execute("SELECT source FROM people_job_candidates WHERE job=? ORDER BY ordinal", (row["id"],))]
 
     def add_candidate(self, job, credential, token, path, sha, verify_source):
         if not isinstance(path, str) or len(path) > 128 or tmdb_image_path("https://image.tmdb.org/t/p/original" + path) != path:
