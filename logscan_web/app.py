@@ -2334,6 +2334,22 @@ def create_app() -> Flask:
         if any(not valid_person_id(person["tmdb_id"]) for person in people):
             return jsonify(error="Provide valid TMDb person IDs."), 400
         annotate_ownership(people)
+        # This is display-only and restricted to the verified current claimant.
+        # Fetch in one read alongside ownership, never one Discord call per card.
+        owned = [person for person in people if person.get("is_owner")]
+        if owned:
+            ids = [person["tmdb_id"] for person in owned]
+            placeholders = ",".join("?" for _ in ids)
+            with people_store._ownership_read() as db:
+                rows = db.execute(
+                    f"SELECT j.tmdb_id,j.status FROM people_jobs j WHERE j.tmdb_id IN ({placeholders}) "
+                    "AND j.rowid=(SELECT latest.rowid FROM people_jobs latest WHERE latest.tmdb_id=j.tmdb_id ORDER BY latest.created DESC,latest.rowid DESC LIMIT 1)",
+                    ids,
+                ).fetchall()
+            statuses = dict(rows)
+            for person in owned:
+                if person["tmdb_id"] in statuses:
+                    person["processing_status"] = statuses[person["tmdb_id"]]
         return jsonify(people=people, authorization=people_authorization_status(display=True))
 
     @app.post("/api/people/<person_key>/claim")
