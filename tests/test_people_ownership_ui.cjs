@@ -203,3 +203,15 @@ test("a private filter denial erases receipt fields and never reuses its previou
   h.failure({ state: "service_unavailable" });
   assert.equal(h.latest().people.length, 0);
 });
+
+test("ownership updates do not overwrite separately loaded public person details", async () => {
+  const data = verified();
+  data.people[0].requested_by = [];
+  data.people[0].name = "Unrelated server projection";
+  const h = harness([data]);
+  h.show(page({ people: [{ tmdb_id: 703, name: "Person", requested_by: [{ name: "Requester" }] }] }));
+  await h.settle();
+  assert.equal(h.latest().people[0].name, "Person");
+  assert.equal(h.latest().people[0].requested_by[0].name, "Requester");
+  assert.equal(h.latest().people[0].can_claim, true);
+});

@@ -552,6 +552,17 @@ function loadingHarness(responses) {
     querySelector() { return null; }
   }
   const ids = Object.fromEntries(["gallery", "pagination", "loadingPanel", "loadingTitle", "loadingDetail", "loadingElapsed", "loadingRetry", "tagCount", "githubWarning", "githubAdmin"].map((id) => [id, new Element()]));
+  function makeCard(person) {
+    const card = { person, expanded: false, classList: { toggle() {}, contains() { return false; } } };
+    const controls = { hidden: false };
+    let ownership = makeOwnership(person);
+    function makeOwnership(value) {
+      return { person: value, hidden: !value.ownership_visible, style: {}, getBoundingClientRect: () => ({ height: 40 }),
+        replaceWith(next) { ownership = next; card.person = next.person; ownership.replaceWith = this.replaceWith; } };
+    }
+    card.querySelector = (selector) => selector === ".person-controls" ? controls : selector === ".people-ownership" ? ownership : null;
+    return card;
+  }
   const timers = new Map();
   const calls = [];
   const windowEvents = {};
@@ -563,7 +574,8 @@ function loadingHarness(responses) {
     updatePeopleAuthorization: () => {},
     tagQuery: "", renderedPeople: "", actionsEnabled: false, stopped: false, loadingStarted: clock.now, loadingTimer: null,
     renderDynamicTagFilters: () => {},
-    addPerson: (person) => ids.gallery.children.push({ person, expanded: false }),
+    addPerson: (person) => ids.gallery.children.push(makeCard(person)),
+    ownershipControls: (person) => ({ person, hidden: !person.ownership_visible, style: {}, getBoundingClientRect: () => ({ height: 40 }) }),
     pageLink: () => ({}), pageJumper: () => ({}),
     URLSearchParams, AbortController, Date: TestDate,
     setTimeout: (callback, delay) => { timerId += 1; timers.set(timerId, { callback, delay }); return timerId; },
@@ -772,4 +784,24 @@ test("claimed cards show the actual processing step and open individual review",
     area.children[1].events.click();
     assert.equal(opened.at(-1), person);
   }
+});
+
+test("ownership refresh keeps cards and expanded images in place while removing private controls", async () => {
+  const owner = { tmdb_id: 703, name: "Person", owner: { name: "Owner" }, ownership_visible: true, is_owner: true };
+  const h = loadingHarness([loadingResponse({ people: [owner], authorization: { state: "verified" }, actions_enabled: true, loading: { refreshing: false } })]);
+  await h.settle();
+  const card = h.ids.gallery.children[0];
+  card.expanded = true;
+  h.sandbox.renderPeoplePage(loadingResponse({ people: [owner], authorization: { state: "verifying" }, loading: { refreshing: false } }));
+  assert.equal(h.ids.gallery.children[0], card);
+  assert.equal(h.ids.gallery.replacements, 1);
+  assert.equal(card.expanded, true);
+  assert.equal(card.person.owner, undefined);
+  const placeholder = card.querySelector(".people-ownership");
+  assert.equal(placeholder.style.visibility, "hidden");
+  assert.equal(placeholder.style.minHeight, "40px");
+  h.sandbox.renderPeoplePage(loadingResponse({ people: [owner], authorization: { state: "verified" }, actions_enabled: true, loading: { refreshing: false } }));
+  assert.equal(h.ids.gallery.children[0], card);
+  assert.equal(card.person.owner.name, "Owner");
+  assert.equal(card.expanded, true);
 });

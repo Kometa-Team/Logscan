@@ -651,7 +651,7 @@ footer { width: min(1040px, calc(100% - 40px)); margin: 100px auto 0; padding: 2
   .dynamic-tag-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .dynamic-tag-filter { justify-content: space-between; min-height: 40px; padding: 6px 10px; text-align: left; line-height: 1.25; }
   .tag-filter-examples summary { width: 38px; height: 40px; }
-  .person-card { padding: 18px; contain-intrinsic-size: auto 620px; }
+  .person-card { padding: 18px; content-visibility: visible; contain-intrinsic-size: none; }
   .has-person-controls .person-identity { padding-right: 0; padding-top: 34px; }
   .person-card h2 { font-size: 1.08rem; }
   .image-row, .image-gallery { display: grid; grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(220px, 78vw); justify-content: start; overflow-x: auto; overscroll-behavior-inline: contain; scroll-snap-type: inline mandatory; scrollbar-width: thin; }
