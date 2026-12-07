@@ -225,7 +225,11 @@
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
     }));
     if (job.status === "Completed") {
-      area.append(node("p", "Completed, not approved."));
+      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : "Completed, not approved."));
+      if (!job.rejected) area.append(button("Reject result and choose another photo", async () => {
+        if (!await window.ConfirmDialog.show({ title: "Reject result", message: "Reject this exact result so you can select another TMDb photograph? The result and its evidence will be kept; no new job is submitted yet.", confirmText: "Reject result" })) return;
+        await post(`/api/people/jobs/${job.id}/reject`, { revision: job.result_revision }); invalidate(); await load();
+      }));
       for (const kind of ["original", "transparent"]) {
         const view = node("button", `View ${kind}`, "secondary-button"); view.type = "button"; view.setAttribute("aria-haspopup", "dialog");
         view.addEventListener("click", () => openImage(job, kind)); area.append(view);

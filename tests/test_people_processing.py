@@ -879,3 +879,58 @@ def test_upload_stage_in_a_preexisting_review_cannot_be_submitted(console):
     assert result.status_code == 200
     assert "TMDb" in result.json["people"][0]["error"]
     assert not store.status(777)
+
+
+def test_reject_completed_result_then_process_different_verified_photo(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    first = submit(client, headers, review(client, headers)).json["people"][0]["job_id"]
+    worker = FakeWorker(app, store)
+    worker.lease()
+    first_result = worker.result().json["result"]
+    revision = first_result["revision"]
+    assert not review(client, headers).json["people"][0]["eligible"]
+    outsider, outsider_headers = login(app, "222")
+    route = f"/api/people/jobs/{first}/reject"
+    assert app.test_client().post(route, json={"revision": revision}).status_code in (401, 403)
+    assert client.post(route, json={"revision": revision}).status_code == 403
+    assert outsider.post(route, json={"revision": revision}, headers=outsider_headers).status_code == 403
+    assert client.post(route, json={"revision": "0" * 64}, headers=headers).status_code == 409
+    assert client.post(route, json={"revision": revision}, headers=headers).json["rejected"]
+    assert client.post(route, json={"revision": revision}, headers=headers).json["rejected"]
+    ready = client.get("/api/people/processing?status=Ready+to+process").json
+    assert ready["people"][0]["tmdb_id"] == 777 and ready["people"][0]["job"]["rejected"]
+    assert client.get(f"/api/people/jobs/{first}/review").json["revision"] == revision
+    assert client.get(f"/api/people/jobs/{first}/outputs/transparent").status_code == 200
+    assert not review(client, headers).json["people"][0]["eligible"]  # same bytes cannot silently return the old job
+    monkeypatch.setattr(people_processing, "verified_tmdb_profiles", lambda _: ["/new.jpg"])
+    monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda _: image_bytes(color="red"))
+    staged = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/new.jpg"}, headers=headers)
+    selected = review(client, headers, stages={"777": staged.json["stage_id"]})
+    assert selected.json["people"][0]["eligible"]
+    second_response = submit(client, headers, selected)
+    second = second_response.json["people"][0]["job_id"]
+    assert second != first and second_response.json["people"][0]["status"] == "Queued"
+    assert store.people.ownership([777])[777]["owner"]["id"] == "111"
+    worker.lease()
+    assert worker.job == second and worker.result().status_code == 200
+    assert client.get(f"/api/people/jobs/{first}/review").json["revision"] == revision
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_job_events WHERE job=? AND event='result_rejected'", (first,)).fetchone()[0] == 1
+
+
+def test_rejection_is_bound_to_the_latest_completed_result(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    job = submit(client, headers, review(client, headers)).json["people"][0]["job_id"]
+    assert client.post(f"/api/people/jobs/{job}/reject", json={"revision": "0" * 64}, headers=headers).status_code == 409
+    worker = FakeWorker(app, store)
+    worker.lease()
+    revision = worker.result().json["result"]["revision"]
+    with store.transaction() as db:
+        db.execute(
+            "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status) VALUES (?,?,?,?,?,?,?)", ("f" * 32, 777, "111", "{}", "0" * 64, 9999999999, "cancelled")
+        )
+    assert client.post(f"/api/people/jobs/{job}/reject", json={"revision": revision}, headers=headers).status_code == 409
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_result_rejections").fetchone()[0] == 0
