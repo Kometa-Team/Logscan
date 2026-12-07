@@ -172,6 +172,25 @@ test("photo choices show source dimensions and flag potential upscaling", async 
   assert.deepEqual(sizes, ["500 × 750 px · May need upscaling", "1200 × 1800 px", "Dimensions unavailable"]);
 });
 
+test("a maintainer explicitly authorizes the selected photo and exact exhausted revision", async () => {
+  const revision = "d".repeat(64), job = { id: "e".repeat(32), tmdb_id: 777, status: "Requires review", processing_outcome: "exhausted", processing_mode: "automatic_recovery", result_revision: revision };
+  const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/photo.jpg", preview_url: "/photo" }] } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32) } : { ...listed, people: [{ ...person, job }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  const allow = all(card).find((item) => item.textContent === "Allow head-chop for selected photo");
+  await allow.events.click();
+  assert.equal(h.get("message").textContent, "Choose a TMDb photograph first.");
+  await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  h.context.window.ConfirmDialog.show = async () => false;
+  await allow.events.click();
+  assert.equal(h.calls.some((call) => call.path.endsWith("/head-chop-override")), false);
+  h.context.window.ConfirmDialog.show = async () => true;
+  await allow.events.click();
+  const call = h.calls.find((entry) => entry.path.endsWith("/head-chop-override"));
+  assert.deepEqual(JSON.parse(call.options.body), { revision, stage_id: "b".repeat(32) });
+});
+
 test("reviewer can explicitly prevent recovery from a selected TMDb photo", async () => {
   const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/chosen.jpg", preview_url: "https://image.tmdb.org/t/p/w185/chosen.jpg" }] } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32) } : path.endsWith("/processing/review") ? reviewed : listed);
   h.ui.authorization(verified); await h.click("open");

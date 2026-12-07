@@ -65,6 +65,7 @@
       invalid_image: "The photograph could not be processed as a valid image.",
       face_crop: "The worker reported a face or crop issue.",
       qa_passed: "The required quality checks passed.",
+      head_chop_override: "A Maintainer accepted the head-chop warning for this exact photograph. Colour and transparency passed.",
     }[reason] || reason.replaceAll("_", " ");
   }
   function openImage(job, kind) {
@@ -208,6 +209,7 @@
   }
   function jobActions(area, job) {
     if (!job) return;
+    if (job.head_chop_override) area.append(node("p", "A Maintainer allowed head-chop for this photo. Review the output carefully; it is not approved or published."));
     const history = node("details"); history.append(node("summary", "Processing history"));
     const historyList = node("ol");
     history.append(button("Load history", async () => {
@@ -240,13 +242,24 @@
       }
     }
     if (["Completed", "Requires review"].includes(job.status)) {
+      if (maintainer && job.status === "Requires review" && job.processing_outcome === "exhausted" && job.processing_mode === "automatic_recovery") {
+        area.append(button("Allow head-chop for selected photo", async () => {
+          const stage = stages.get(job.tmdb_id);
+          if (!stage) { element("message").textContent = "Choose a TMDb photograph first."; return; }
+          if (!await window.ConfirmDialog.show({ title: "Allow head-chop", message: "Process the selected photo even though it failed the head-chop check? Colour and transparency must still pass. The warning and this decision will be recorded. Nothing will be approved or published.", confirmText: "Allow and process" })) return;
+          await post(`/api/people/jobs/${job.id}/head-chop-override`, { revision: job.result_revision, stage_id: stage });
+          invalidate(); await load();
+        }));
+      }
       const evidence = node("section", undefined, "processing-result-review");
       let evidenceLoaded = false;
       area.append(button("Review processing evidence", async () => {
         if (evidenceLoaded) return;
         const data = await api(`/api/people/jobs/${job.id}/review`);
         evidence.replaceChildren();
-        const explanation = data.source_changed
+        const explanation = job.head_chop_override
+          ? "A Maintainer accepted the head-chop warning. Colour and transparency passed; inspect the artwork before approval."
+          : data.source_changed
           ? "The worker replaced the submitted photograph after quality rejection. Compare the original and final sources and every decision below."
           : data.outcome === "succeeded" ? "The submitted photograph passed the required quality checks."
             : "No photograph was accepted. Recovery exhausted or requires review; no defective output was selected.";
