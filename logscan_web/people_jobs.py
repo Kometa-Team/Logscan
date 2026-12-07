@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import time
 import uuid
 import warnings
@@ -179,6 +180,7 @@ class PeopleJobStore:
             "CREATE TABLE IF NOT EXISTS people_job_submitters (job TEXT PRIMARY KEY, actor TEXT NOT NULL, name TEXT NOT NULL, owner_name TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS people_job_events_job ON people_job_events(job,id)",
             "CREATE TABLE IF NOT EXISTS people_job_candidates (job TEXT NOT NULL, ordinal INTEGER NOT NULL, sha TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(job,sha), UNIQUE(job,ordinal))",
+            "CREATE TABLE IF NOT EXISTS people_staging_qualification (job TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, fixture_sha TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_queue_control (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL)",
             "INSERT OR IGNORE INTO people_queue_control VALUES (1, 0)",
             "CREATE TRIGGER IF NOT EXISTS people_job_manifest_immutable BEFORE UPDATE OF manifest,input_sha,tmdb_id,owner ON people_jobs BEGIN SELECT RAISE(ABORT, 'Immutable job input'); END",
@@ -203,6 +205,9 @@ class PeopleJobStore:
             )
             db.execute(
                 f"CREATE TRIGGER IF NOT EXISTS people_job_candidates_no_{action.lower()} BEFORE {action} ON people_job_candidates BEGIN SELECT RAISE(ABORT, 'Immutable candidate provenance'); END"
+            )
+            db.execute(
+                f"CREATE TRIGGER IF NOT EXISTS people_staging_qualification_no_{action.lower()} BEFORE {action} ON people_staging_qualification BEGIN SELECT RAISE(ABORT, 'Immutable qualification'); END"
             )
 
     @staticmethod
@@ -306,26 +311,7 @@ class PeopleJobStore:
             if db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND status IN ('queued','leased')", (person["id"],)).fetchone():
                 raise JobError("This person already has an active input. Finish or cancel it first.")
             job = uuid.uuid4().hex
-            manifest = {
-                "version": 2,
-                "job_id": job,
-                "tmdb_id": person["id"],
-                "name": person["name"],
-                "contract": CONTRACT,
-                "models": MODELS,
-                "input": image,
-                "alternates": alternate_images,
-                "processing_policy": {
-                    "mode": processing_mode,
-                    "max_candidates": 1 if processing_mode == "strict_source" else MAX_CANDIDATES,
-                    "discovery": "tmdb_person_profiles",
-                    "qa_checks": sorted(QA_CHECKS),
-                    "required_qa": sorted(REQUIRED_QA),
-                },
-                "targets": {"original": "Kometa-Team/People-Images-1500", "transparent": "Kometa-Team/People-Images-transparent-1500"},
-                "inventory": {key: availability[key] for key in ("primary", "transparent")},
-                "required_capabilities": ["cpu", "high-memory", "people-source-only", RECOVERY_CAPABILITY],
-            }
+            manifest = job_manifest(job, person, image, alternate_images, processing_mode, availability)
             self.save_blob(data)
             for alternate in alternates:
                 self.save_blob(alternate)
@@ -381,7 +367,12 @@ class PeopleJobStore:
             row = db.execute("SELECT owner FROM people_jobs WHERE status='queued' OR (status='leased' AND expires<=?) ORDER BY created LIMIT 1", (time.time(),)).fetchone()
             return row[0] if row else None
 
-    def lease(self, credential, verified_owner, *, authorized_job=None, authorization=None):
+    def qualification(self, job):
+        with self.transaction(read=True) as db:
+            row = db.execute("SELECT * FROM people_staging_qualification WHERE job=?", (job,)).fetchone()
+            return dict(row) if row else None
+
+    def lease(self, credential, verified_owner, *, authorized_job=None, authorization=None, qualification=None):
         with self.transaction() as db:
             worker = self.worker(db, credential)
             now = time.time()
@@ -391,6 +382,22 @@ class PeopleJobStore:
             row = db.execute("SELECT * FROM people_jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
             if row is None or row["owner"] != verified_owner or (authorized_job is not None and row["id"] != authorized_job):
                 return None
+            staged = db.execute("SELECT instance,worker,fixture_sha FROM people_staging_qualification WHERE job=?", (row["id"],)).fetchone()
+            if staged:
+                from .people_qualification import QualificationError, guard
+                try:
+                    current_guard = guard(self.people.transactions.root)
+                except QualificationError:
+                    return None
+                if (current_guard["instance"], current_guard["worker"]) != (staged["instance"], staged["worker"]):
+                    return None
+                if qualification != (staged["instance"], staged["worker"]) or worker["id"] != staged["worker"] or row["input_sha"] != staged["fixture_sha"]:
+                    return None
+                manifest = json.loads(row["manifest"])
+                if manifest.get("processing_policy", {}).get("mode") != "strict_source" or manifest.get("alternates") != []:
+                    return None
+            elif qualification is not None:
+                return None
             if authorization is not None:
                 current = db.execute("SELECT actor,grant_reference FROM people_job_authorizations WHERE job=?", (row["id"],)).fetchone()
                 if current is None or (current["actor"], current["grant_reference"]) != authorization:
@@ -399,9 +406,10 @@ class PeopleJobStore:
                 return None  # Never reinterpret an immutable legacy input as a v2 authorization.
             if not set(json.loads(row["manifest"])["required_capabilities"]) <= set(json.loads(worker["capabilities"])):
                 return None
-            owner = db.execute("SELECT discord_id FROM people_claims WHERE tmdb_id=?", (row["tmdb_id"],)).fetchone()
-            if owner is None or owner[0] != verified_owner or not any(item.get("tmdb_id") == row["tmdb_id"] for item in self.people._read()):
-                raise JobError("Human ownership is no longer valid.", 403)
+            if not staged:
+                owner = db.execute("SELECT discord_id FROM people_claims WHERE tmdb_id=?", (row["tmdb_id"],)).fetchone()
+                if owner is None or owner[0] != verified_owner or not any(item.get("tmdb_id") == row["tmdb_id"] for item in self.people._read()):
+                    raise JobError("Human ownership is no longer valid.", 403)
             token = secrets.token_urlsafe(32)
             db.execute(
                 "UPDATE people_jobs SET status='leased',attempts=attempts+1,worker=?,token=?,expires=?,heartbeat=?,started=?,error=NULL WHERE id=? AND status='queued'",
@@ -432,10 +440,18 @@ class PeopleJobStore:
         row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
         if row is None or row["worker"] != worker["id"] or not isinstance(token, str) or len(token) > 100 or not hmac.compare_digest(row["token"] or "", digest(token.encode())):
             raise JobError("The worker does not own this processing attempt.", 403)
-        if completed and row["status"] in {"processed", "requires_review"}:
-            return row
-        if row["status"] != "leased" or row["expires"] <= time.time() or row["started"] + MAX_ATTEMPT_SECONDS <= time.time():
+        if not (completed and row["status"] in {"processed", "requires_review"}) and (
+                row["status"] != "leased" or row["expires"] <= time.time() or row["started"] + MAX_ATTEMPT_SECONDS <= time.time()):
             raise JobError("This processing lease is stale.")
+        staged = db.execute("SELECT instance,worker FROM people_staging_qualification WHERE job=?", (job,)).fetchone()
+        if staged:
+            from .people_qualification import QualificationError, guard
+            try:
+                config = guard(self.people.transactions.root)
+            except QualificationError:
+                raise JobError("Staging qualification isolation is unavailable.", 403) from None
+            if (config["instance"], config["worker"]) != (staged["instance"], staged["worker"]) or worker["id"] != staged["worker"]:
+                raise JobError("Staging qualification authority changed.", 403)
         return row
 
     def attempt(self, job, credential, token, *, action):
@@ -597,6 +613,11 @@ class PeopleJobStore:
                     "output_sha256": evidence["output_sha256"],
                 },
             }
+            if json.loads(row["manifest"]).get("qualification") == "synthetic_non_publishable_v1":
+                if not db.execute("SELECT 1 FROM people_staging_qualification WHERE job=?", (job,)).fetchone():
+                    raise JobError("Staging qualification provenance is unavailable.", 403)
+                result.pop("approval_binding")
+                result.update(qualification=True, non_publishable=True)
             if row["status"] in {"processed", "requires_review"}:
                 if encoded(result) != row["result"]:
                     raise JobError("A completed revision cannot be replaced.")
@@ -638,6 +659,20 @@ class PeopleJobStore:
                 raise JobError("Only an active input can be cancelled.")
             db.execute("UPDATE people_jobs SET status='cancelled',token=NULL,expires=NULL WHERE id=?", (job,))
             self.event(db, job, "cancelled", member["id"])
+
+
+def job_manifest(job, person, image, alternatives, mode, availability):
+    """Build the same immutable worker contract for ordinary and staging jobs."""
+    return {
+        "version": 2, "job_id": job, "tmdb_id": person["id"], "name": person["name"],
+        "contract": CONTRACT, "models": MODELS, "input": image, "alternates": alternatives,
+        "processing_policy": {"mode": mode, "max_candidates": 1 if mode == "strict_source" else MAX_CANDIDATES,
+                              "discovery": "tmdb_person_profiles", "qa_checks": sorted(QA_CHECKS),
+                              "required_qa": sorted(REQUIRED_QA)},
+        "targets": {"original": "Kometa-Team/People-Images-1500", "transparent": "Kometa-Team/People-Images-transparent-1500"},
+        "inventory": {key: availability[key] for key in ("primary", "transparent")},
+        "required_capabilities": ["cpu", "high-memory", "people-source-only", RECOVERY_CAPABILITY],
+    }
 
 
 def create_people_jobs_blueprint(root, verify_person, inventory):
@@ -756,6 +791,20 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
         if not authorization:
             return jsonify(lease=None, retry_after=15)
 
+        staged = store.qualification(authorization["id"])
+        if staged:
+            # Never reinterpret a qualification job as an OAuth-authorized job.
+            from .people_qualification import QualificationError, guard
+            try:
+                verified = guard(root)
+            except QualificationError:
+                return jsonify(lease=None, retry_after=60)
+            if (verified["instance"], verified["worker"]) != (staged["instance"], staged["worker"]):
+                return jsonify(lease=None, retry_after=60)
+            lease = store.lease(auth, authorization["owner"], authorized_job=authorization["id"],
+                                qualification=(staged["instance"], staged["worker"]))
+            return jsonify(lease=lease, retry_after=15)
+
         def held(reason):
             store.hold_authorization(authorization, reason)
             return jsonify(lease=None, retry_after=60, held=reason)
@@ -844,6 +893,18 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
             capabilities.append(RECOVERY_CAPABILITY)
         worker, token = store.register(name, capabilities)
         click.echo(encoded({"worker_id": worker, "credential": token}))
+
+    @blueprint.cli.command("admit-staging-fixture")
+    @click.option("--fixture", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+    def admit_staging_fixture(fixture):
+        """Operator only; reads its separate one-time authorization from stdin."""
+        from .people_qualification import QualificationError, admit_fixture
+        secret = sys.stdin.read(130).strip()
+        try:
+            job = admit_fixture(store, fixture, secret)
+        except QualificationError as error:
+            raise click.ClickException(str(error)) from None
+        click.echo(encoded({"job_id": job, "qualification": True, "approved": False, "published": False}))
 
     @blueprint.cli.command("worker-status")
     @click.argument("worker_id")
