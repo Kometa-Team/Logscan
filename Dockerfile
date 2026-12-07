@@ -11,6 +11,7 @@ RUN python -m pip install --no-cache-dir -r requirements.txt
 COPY logscan_web ./logscan_web
 
 RUN useradd --create-home --uid 10001 appuser \
+    && chmod -R a+rX /app/logscan_web \
     && mkdir -p /data/scans \
     && chown -R appuser:appuser /data
 USER appuser
