@@ -237,7 +237,9 @@ def test_exhausted_quality_has_review_evidence_no_previews_and_no_infrastructure
     assert data["outcome"] == "exhausted" and data["outputs"] == {} and data["selected_source_sha256"] is None
     assert client.get(f"/api/people/jobs/{worker.job}/outputs/original").status_code == 409
     assert client.post(f"/api/people/jobs/{worker.job}/retry", json={"input_sha256": sha}, headers=headers).status_code == 409
-    assert not review(client, headers).json["people"][0]["eligible"]
+    review_item = review(client, headers).json["people"][0]
+    assert not review_item["eligible"]
+    assert "needs review" in review_item["error"]
     staged = client.post("/api/people/tmdb-777/processing/source", data={"source": (io.BytesIO(image_bytes(color="red")), "new.jpg")}, headers=headers)
     assert staged.status_code == 400
 
@@ -666,10 +668,13 @@ def test_explicit_verified_tmdb_choice_is_bound_to_preview_manifest_and_worker(c
     app, store, _, _ = console
     client, headers = login(app)
     monkeypatch.setattr(people_processing, "verified_tmdb_profiles", lambda person_id: ["/first.jpg", "/chosen.jpg"] if person_id == 777 else [])
+    monkeypatch.setattr(people_processing, "verified_tmdb_profile_details", lambda person_id: [{"path": "/first.jpg", "width": 500, "height": 750}, {"path": "/chosen.jpg", "width": None, "height": None}])
     monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda person: image_bytes(color="red" if person["profile_path"] == "/chosen.jpg" else "blue"))
     photos = client.get("/api/people/tmdb-777/processing/photos")
     assert [item["path"] for item in photos.json["profiles"]] == ["/first.jpg", "/chosen.jpg"]
     assert photos.json["profiles"][1]["preview_url"] == "https://image.tmdb.org/t/p/w185/chosen.jpg"
+    assert (photos.json["profiles"][0]["width"], photos.json["profiles"][0]["height"]) == (500, 750)
+    assert photos.json["profiles"][1]["width"] is None
     assert app.test_client().get("/api/people/tmdb-777/processing/photos").status_code == 401
     outsider, outsider_headers = login(app, "222")
     assert outsider.get("/api/people/tmdb-777/processing/photos").status_code == 403
@@ -853,7 +858,7 @@ def test_unclaimed_no_recorded_photo_is_identified_for_tmdb_update(console):
     store.people.upsert({"key": "tmdb-779", "tmdb_id": 779, "name": "No profile"})
     client, _ = login(app)
     rows = client.get("/api/people/processing?claim=unclaimed").json["people"]
-    assert "add a photograph on TMDb" in next(row for row in rows if row["tmdb_id"] == 779)["source_readiness"]
+    assert "check the TMDb photograph picker" in next(row for row in rows if row["tmdb_id"] == 779)["source_readiness"]
 
 
 def test_missing_current_profile_blocks_review_even_with_existing_tmdb_stage(console, monkeypatch):

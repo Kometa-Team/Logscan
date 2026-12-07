@@ -158,6 +158,20 @@ test("explicit TMDb photograph defaults to automatic recovery", async () => {
   assert.ok(all(h.get("review-rows")).some((item) => item.textContent.includes("may be monochrome")));
 });
 
+test("photo choices show source dimensions and flag potential upscaling", async () => {
+  const profiles = [
+    { path: "/small.jpg", preview_url: "/small", width: 500, height: 750 },
+    { path: "/large.jpg", preview_url: "/large", width: 1200, height: 1800 },
+    { path: "/unknown.jpg", preview_url: "/unknown", width: null, height: null },
+  ];
+  const h = harness((path) => path.endsWith("/processing/photos") ? { profiles } : listed);
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  const sizes = all(card).filter((item) => item.tag === "span" && (item.textContent.includes("px") || item.textContent === "Dimensions unavailable")).map((item) => item.textContent);
+  assert.deepEqual(sizes, ["500 × 750 px · May need upscaling", "1200 × 1800 px", "Dimensions unavailable"]);
+});
+
 test("reviewer can explicitly prevent recovery from a selected TMDb photo", async () => {
   const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/chosen.jpg", preview_url: "https://image.tmdb.org/t/p/w185/chosen.jpg" }] } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32) } : path.endsWith("/processing/review") ? reviewed : listed);
   h.ui.authorization(verified); await h.click("open");
