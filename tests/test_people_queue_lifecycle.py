@@ -1,6 +1,5 @@
 """Dispatch survives browser logout, but never revoked Discord authority."""
 
-import io
 import time
 from urllib.error import HTTPError, URLError
 
@@ -8,7 +7,7 @@ import pytest
 
 from logscan_web import support
 from logscan_web.discord_oauth import token_payload
-from test_people_jobs import FakeWorker, human, image_bytes, service as queue_service
+from test_people_jobs import FakeWorker, human, seed_job, service as queue_service
 
 
 @pytest.fixture
@@ -19,7 +18,7 @@ def service(tmp_path, monkeypatch):
 def queued(service):
     app, store, _ = service
     client, headers = human(app)
-    response = client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes()), "source.jpg")}, headers=headers)
+    response = seed_job(service, client)
     assert response.status_code == 201
     with client.session_transaction() as cookie:
         sid = cookie["discord_oauth"]

@@ -161,21 +161,6 @@
     catch (error) { element("message").textContent = error.name === "AbortError" ? "The request timed out. A submission may have committed: retry the same review to recover its recorded results." : error.message; }
     finally { busy = false; sync(); }
   }
-  function sourceUpload(person) {
-    const label = node("label", "Stage a source image ");
-    const input = node("input"); input.type = "file"; input.accept = "image/jpeg,image/png";
-    input.disabled = !person.claimant;
-    input.addEventListener("change", () => run(async () => {
-      if (!input.files[0]) return;
-      if (input.files[0].size > 20 * 1024 * 1024) throw new Error("Source images must be at most 20 MiB.");
-      const form = new FormData(); form.append("source", input.files[0]);
-      const result = await api(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { method: "POST", headers: { "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf }, body: form });
-      stages.set(person.tmdb_id, result.stage_id); sourceModes.delete(person.tmdb_id); selectedPaths.delete(person.tmdb_id); invalidate();
-      element("message").textContent = `Source staged for ${person.name}. Review its exact hash before submitting.`;
-    }));
-    label.append(input);
-    return label;
-  }
   function photoPicker(person) {
     const section = node("section", undefined, "processing-photo-picker");
     section.append(node("p", "Choose a colour portrait with space above the head when possible. The worker still checks image quality."));
@@ -319,8 +304,9 @@
         if (element("claim").value === "unclaimed") rows = rows.filter((row) => row.tmdb_id !== person.tmdb_id);
         invalidate(); render();
       }));
+      card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
       const advanced = node("details"); const picker = photoPicker(person);
-      advanced.append(node("summary", "Choose or replace photograph"), picker.section, sourceUpload(person));
+      advanced.append(node("summary", "Choose a TMDb photograph"), picker.section);
       advanced.addEventListener("toggle", () => advanced.open ? picker.open() : undefined); card.append(advanced);
       if (person.job) {
         const details = node("details"); details.append(node("summary", "Results and troubleshooting"));
