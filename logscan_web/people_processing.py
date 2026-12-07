@@ -187,6 +187,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             "result_revision": result["revision"] if result else None,
             "processing_mode": manifest.get("processing_policy", {}).get("mode", "legacy"),
             "processing_outcome": result.get("outcome") if result else None,
+            "head_chop_override": bool(manifest.get("processing_policy", {}).get("head_chop_override")),
             "source_changed": result.get("source_changed", False) if result else False,
             "approved": False,
             "published": False,
@@ -549,6 +550,42 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             store.authorize(db, job, member, reference)
             store.event(db, job, "human_retry", member["id"])
         return jsonify(job_id=job, status="Queued")
+
+    @blueprint.post("/api/people/jobs/<job>/head-chop-override")
+    def head_chop_override(job):
+        member = maintainer(mutate=True)
+        value = payload({"revision", "stage_id"})
+        if not isinstance(value["revision"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["revision"]):
+            raise JobError("Provide the exact prior result revision.", 400)
+        if not isinstance(value["stage_id"], str) or not re.fullmatch(r"[a-f0-9]{32}", value["stage_id"]):
+            raise JobError("Select a verified TMDb photograph first.", 400)
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT tmdb_id FROM people_jobs WHERE id=?", (job,)).fetchone()
+        if not row:
+            abort(404)
+        person_id = row[0]
+        owner = person_owner(person_id, member)
+        person, availability, _identity = verified(person_id)
+        source = stage_record(value["stage_id"], person_id, member)
+        require_tmdb_source(person_id, person, source)
+        data = store.blob(source["sha"])
+        reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
+        with store.transaction() as db:
+            person_owner(person_id, member, db)
+            new_job, created = store.admit(
+                person,
+                member,
+                data,
+                availability,
+                grant_reference=reference,
+                expected_owner=owner["id"],
+                connection=db,
+                processing_mode="strict_source",
+                source_tmdb_path=source.get("tmdb_path"),
+                override_of=job,
+                override_revision=value["revision"],
+            )
+        return jsonify(job_id=new_job, status="Queued", created=created, approved=False, published=False)
 
     @blueprint.post("/api/people/jobs/<job>/reauthorize")
     def reauthorize_processing(job):

@@ -42,6 +42,7 @@ Run inside the existing Logscan environment on the control-plane host. Use
 --app logscan_web.app people_jobs worker-status WORKER_ID --disabled
 --app logscan_web.app people_jobs rotate-worker WORKER_ID
 --app logscan_web.app people_jobs worker-status WORKER_ID --enabled
+--app logscan_web.app people_jobs worker-head-chop-override WORKER_ID --enabled
 --app logscan_web.app people_jobs queue-status --paused
 --app logscan_web.app people_jobs queue-status --running
 ```
@@ -54,6 +55,23 @@ status; enabling alone never revives a revoked secret. Capabilities are assigned
 the trusted operator, never by polling requests. Register `high-memory` only after
 qualifying the worker's bounded memory allocation. Initial jobs require CPU,
 high-memory and People source processing capabilities.
+
+The head-chop exception capability is opt-in and must only be enabled after the
+matching worker implementation is installed and qualified. It lets a Maintainer
+authorize one previously evaluated, verified TMDb photo from an exhausted result.
+The exact result revision and source hash are recorded; colour and alpha checks
+remain mandatory. The resulting head-chop failure remains visible and does not
+approve or publish the output. Unsupported workers cannot lease these jobs. An
+exception at the head of the queue waits for a capable worker; cancel it to unblock
+the queue if necessary. The command also accepts `--disabled` when the worker has
+no active lease.
+
+This version migrates the input uniqueness index so an authorized exception can
+retain its earlier result while reprocessing the same source. Before rollback to
+an older Logscan version, stop admissions and workers and restore a consistent
+database and artifact backup taken before any exception jobs were admitted; older
+versions do not understand exception jobs. Restoring a backup loses changes made
+after it, so review the operational impact before doing so.
 
 ## Admission and transport
 
