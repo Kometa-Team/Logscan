@@ -628,7 +628,8 @@ def test_ready_view_excludes_unclaimed_and_submitted_but_does_not_trust_cached_p
     assert client.get("/api/people/processing?status=Ready+to+process&claim=unclaimed").json["total"] == 0
     counts = client.get("/api/people/processing?status=Completed").json["counts"]
     assert counts["all"] == 5 and counts["Ready to process"] == 3 and counts["Completed"] == 1
-    assert client.get("/api/people/processing?claim=unclaimed").json["counts"]["all"] == 1
+    assert client.get("/api/people/processing?claim=unclaimed").json["counts"]["all"] == 5
+    assert client.get("/api/people/processing?claim=unclaimed").json["counts"]["Unclaimed"] == 1
 
 
 @pytest.mark.parametrize(
@@ -934,3 +935,18 @@ def test_rejection_is_bound_to_the_latest_completed_result(console):
     assert client.post(f"/api/people/jobs/{job}/reject", json={"revision": revision}, headers=headers).status_code == 409
     with store.transaction(read=True) as db:
         assert db.execute("SELECT COUNT(*) FROM people_result_rejections").fetchone()[0] == 0
+
+
+def test_unclaimed_count_uses_full_matching_inventory_not_current_page_or_claim_filter(console):
+    app, store, _, _ = console
+    for number in range(800, 831):
+        add_person(store, number, owner=None)
+    client, _ = login(app)
+    first = client.get("/api/people/processing?status=Ready+to+process").json
+    assert first["counts"]["Unclaimed"] == 31
+    assert first["counts"]["all"] == 32
+    unclaimed = client.get("/api/people/processing?claim=unclaimed&status=all&page=2").json
+    assert unclaimed["total"] == 31 and len(unclaimed["people"]) == 6
+    assert unclaimed["counts"]["Unclaimed"] == 31 and unclaimed["counts"]["all"] == 32
+    filtered = client.get("/api/people/processing?claim=claimed&q=Person+80").json
+    assert filtered["counts"]["Unclaimed"] == 10 and filtered["total"] == 0

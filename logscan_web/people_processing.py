@@ -235,7 +235,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         for row in rows:
             latest.setdefault(row["tmdb_id"], job_summary(row))
         candidates = []
-        counts = {key: 0 for key in ("all", "Ready to process", *STATES.values(), "Not queued")}
+        counts = {key: 0 for key in ("all", "Unclaimed", "Ready to process", *STATES.values(), "Not queued")}
         seen = set()
         for person in store.people.list():
             person_id = person.get("tmdb_id")
@@ -247,15 +247,19 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             has_profile = bool(person.get("tmdb_profile_path"))
             status = job["status"] if job else "Not queued"
             name = person.get("name") or f"TMDb {person_id}"
-            if query not in f"{name} {person_id} {owner or ''}".casefold() or (claim == "claimed" and not owner) or (claim == "unclaimed" and owner):
+            if query not in f"{name} {person_id} {owner or ''}".casefold():
                 continue
             if (source == "profile" and not has_profile) or (source == "no_profile" and has_profile):
                 continue
             ready = bool(owner and (job is None or job.get("rejected")) and not person.get("manually_completed"))
             counts["all"] += 1
             counts[status] += 1
+            if not owner:
+                counts["Unclaimed"] += 1
             if ready:
                 counts["Ready to process"] += 1
+            if (claim == "claimed" and not owner) or (claim == "unclaimed" and owner):
+                continue
             if (state == "Ready to process" and not ready) or (state not in {"all", "Ready to process"} and status != state):
                 continue
             candidates.append(

@@ -104,6 +104,7 @@
   function count() { element("count").textContent = `${selected.ids().length} selected`; }
   function showCounts(counts) {
     for (const [id, status] of statusViews) element(`count-${id}`).textContent = String(counts?.[status] ?? "—");
+    element("count-unclaimed").textContent = String(counts?.Unclaimed ?? "\u2014");
   }
   function scheduleCounts() {
     clearTimeout(countsTimer);
@@ -336,9 +337,11 @@
       rows = data.people; totalPages = data.total_pages;
       activeCountQuery = query.toString();
       showCounts(data.counts);
+      const showingUnclaimed = element("claim").value === "unclaimed";
       for (const [id, status] of statusViews) {
-        element(id).setAttribute("aria-pressed", String(element("status").value === status));
+        element(id).setAttribute("aria-pressed", String(!showingUnclaimed && element("status").value === status));
       }
+      element("unclaimed").setAttribute("aria-pressed", String(showingUnclaimed));
       scheduleCounts();
       element("message").textContent = `${data.total} requests${data.paused ? " · Queue paused" : ""}. Eligibility is checked at review and submission.`;
     }
@@ -391,9 +394,18 @@
   element("close").addEventListener("click", () => { opened = false; ++generation; scheduleCounts(); sync(); });
   element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); invalidate(); await load(); }); });
   for (const [id, status] of statusViews) {
-    element(id).addEventListener("click", () => run(async () => { element("status").value = status; if (id === "ready" && element("claim").value === "unclaimed") element("claim").value = "all"; page = 1; selected.clear(); invalidate(); await load(); }));
+    element(id).addEventListener("click", () => run(async () => {
+      const alreadySelected = element("claim").value !== "unclaimed" && element("status").value === status;
+      element("status").value = alreadySelected ? "all" : status;
+      if (id === "all" || element("claim").value === "unclaimed") element("claim").value = "all";
+      page = 1; selected.clear(); invalidate(); await load();
+    }));
   }
-  element("unclaimed").addEventListener("click", () => run(async () => { element("status").value = "all"; element("claim").value = "unclaimed"; page = 1; selected.clear(); invalidate(); await load(); }));
+  element("unclaimed").addEventListener("click", () => run(async () => {
+    const alreadySelected = element("claim").value === "unclaimed";
+    element("status").value = "all"; element("claim").value = alreadySelected ? "all" : "unclaimed";
+    page = 1; selected.clear(); invalidate(); await load();
+  }));
   element("prev").addEventListener("click", () => run(async () => { page = Math.max(1, page - 1); await load(); }));
   element("next").addEventListener("click", () => run(async () => { page = Math.min(totalPages, page + 1); await load(); }));
   element("refresh").addEventListener("click", () => run(load));
