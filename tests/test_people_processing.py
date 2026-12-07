@@ -89,6 +89,17 @@ def test_maintainer_dispatch_preserves_owner_and_records_dispatcher(console):
     assert client.get("/api/people/processing").json["people"][0]["job"]["status"] == "Completed"
 
 
+def test_claim_cache_does_not_authorize_processing_review_or_submission(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    assert reviewed.json["people"][0]["eligible"]
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "gone", {}, None)))
+    assert review(client, headers).status_code == 403
+    assert submit(client, headers, reviewed).status_code == 403
+    assert not store.status(777)
+
+
 @pytest.mark.parametrize("mode", ["automatic_recovery", "strict_source"])
 def test_review_binds_explicit_policy_and_admission_cannot_silently_change_it(console, mode):
     app, store, _, _ = console

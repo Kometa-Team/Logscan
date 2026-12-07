@@ -2,7 +2,7 @@
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -73,7 +73,8 @@ def test_optional_membership_reports_safe_reason_and_claims_still_fail_closed(se
 def test_contributor_claim_eligibility_is_independent_of_maintainer_actions_and_roles_are_fresh(service, monkeypatch):
     _, create, root, _ = service
     PeopleStore(root).upsert({"key": "tmdb-777", "tmdb_id": 777, "name": "Person"})
-    client, headers = visitor(create(), {"id": "111", "username": "Contributor"})
+    app = create()
+    client, headers = visitor(app, {"id": "111", "username": "Contributor"})
     roles = ["54321"]
     monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: {"roles": roles[:]})
     maintainer = client.get("/api/people").json
@@ -86,20 +87,117 @@ def test_contributor_claim_eligibility_is_independent_of_maintainer_actions_and_
     assert person["ownership_visible"] and person["can_claim"]
     assert client.post("/api/people/tmdb-777/claim", json={}, headers=headers).status_code == 200
     monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "gone", {}, None)))
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_claim_verification SET expires=0")
     assert client.post("/api/people/tmdb-777/claim", json={}, headers=headers).status_code == 403
 
 
-def test_each_claim_still_checks_live_discord_membership(service, monkeypatch):
+def test_claims_share_a_non_sliding_five_minute_verification(service, monkeypatch):
+    _, create, root, _ = service
+    store = PeopleStore(root)
+    for person_id in range(777, 783):
+        store.upsert({"key": f"tmdb-{person_id}", "tmdb_id": person_id, "name": "Person"})
+    app = create()
+    client, headers = visitor(app, {"id": "111", "username": "Contributor"})
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+    assert client.post("/api/people/tmdb-777/claim", json={}, headers=headers).status_code == 200
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        expiry = db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0]
+    for person_id in range(778, 782):
+        assert client.post(f"/api/people/tmdb-{person_id}/claim", json={}, headers=headers).status_code == 200
+    assert calls == ["/users/@me/guilds/12345/member"]
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        assert db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0] == expiry
+        db.execute("UPDATE discord_claim_verification SET expires=0")
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "gone", {}, None)))
+    assert client.post("/api/people/tmdb-782/claim", json={}, headers=headers).status_code == 403
+
+
+def test_claim_cache_is_bound_to_session_and_does_not_authorize_maintenance(service, monkeypatch):
     _, create, root, _ = service
     store = PeopleStore(root)
     for person_id in (777, 778):
         store.upsert({"key": f"tmdb-{person_id}", "tmdb_id": person_id, "name": "Person"})
-    client, headers = visitor(create(), {"id": "111", "username": "Contributor"})
+    app = create()
+    first, first_headers = visitor(app, {"id": "111", "username": "First"})
+    second, second_headers = visitor(app, {"id": "222", "username": "Second"})
     calls = []
     monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+    assert first.post("/api/people/tmdb-777/claim", json={}, headers=first_headers).status_code == 200
+    assert second.post("/api/people/tmdb-778/claim", json={}, headers=second_headers).status_code == 200
+    assert len(calls) == 2
+    assert first.post("/api/people/tmdb-777/check", headers=first_headers).status_code == 404
+    assert len(calls) == 3
+    with first.session_transaction() as cookie:
+        reference = app.extensions["discord_oauth"].reference(cookie["discord_oauth"])
+    assert first.post("/support/logout").status_code in (302, 303)
+    assert first.post("/api/people/tmdb-777/claim", json={}, headers=first_headers).status_code in (401, 403)
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        assert db.execute("SELECT 1 FROM discord_claim_verification WHERE reference=?", (reference,)).fetchone() is None
+
+
+def test_claim_cache_is_shared_by_independent_application_instances(service, monkeypatch):
+    _, create, root, _ = service
+    store = PeopleStore(root)
     for person_id in (777, 778):
-        assert client.post(f"/api/people/tmdb-{person_id}/claim", json={}, headers=headers).status_code == 200
-    assert calls == ["/users/@me/guilds/12345/member"] * 2
+        store.upsert({"key": f"tmdb-{person_id}", "tmdb_id": person_id, "name": "Person"})
+    first_app, second_app = create(), create()
+    first, headers = visitor(first_app, {"id": "111", "username": "Member"})
+    second = second_app.test_client()
+    with first.session_transaction() as cookie:
+        saved = dict(cookie)
+    with second.session_transaction() as cookie:
+        cookie.update(saved)
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+    assert first.post("/api/people/tmdb-777/claim", json={}, headers=headers).status_code == 200
+    assert second.post("/api/people/tmdb-778/claim", json={}, headers=headers).status_code == 200
+    assert len(calls) == 1
+
+
+def test_concurrent_claims_share_one_verification(service, monkeypatch):
+    _, create, root, _ = service
+    store = PeopleStore(root)
+    for person_id in range(777, 782):
+        store.upsert({"key": f"tmdb-{person_id}", "tmdb_id": person_id, "name": "Person"})
+    app = create()
+    original, headers = visitor(app, {"id": "111", "username": "Member"})
+    with original.session_transaction() as cookie:
+        saved = dict(cookie)
+    barrier = Barrier(5)
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+
+    def claim(person_id):
+        client = app.test_client()
+        with client.session_transaction() as cookie:
+            cookie.update(saved)
+        barrier.wait(timeout=10)
+        return client.post(f"/api/people/tmdb-{person_id}/claim", json={}, headers=headers).status_code
+
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        assert list(executor.map(claim, range(777, 782))) == [200] * 5
+    assert len(calls) == 1
+
+
+def test_claim_cache_is_invalidated_by_oauth_token_rotation(service, monkeypatch):
+    _, create, root, _ = service
+    store = PeopleStore(root)
+    for person_id in (777, 778):
+        store.upsert({"key": f"tmdb-{person_id}", "tmdb_id": person_id, "name": "Person"})
+    app = create()
+    client, headers = visitor(app, {"id": "111", "username": "Member"})
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: {"roles": []})
+    assert client.post("/api/people/tmdb-777/claim", json={}, headers=headers).status_code == 200
+    with client.session_transaction() as cookie:
+        sid = cookie["discord_oauth"]
+    oauth = app.extensions["discord_oauth"]
+    grant = oauth.get(sid, app.config)
+    lease = oauth.acquire_refresh(sid, grant["access_token"])
+    assert oauth.finish_refresh(sid, lease, {"access_token": "rotated", "refresh_token": "rotated-refresh", "expires_at": grant["expires_at"]})
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "gone", {}, None)))
+    assert client.post("/api/people/tmdb-778/claim", json={}, headers=headers).status_code == 403
 
 
 def test_repository_poll_completion_does_not_repeat_discord_verification(service, monkeypatch):
@@ -195,6 +293,8 @@ def test_fresh_mutations_ignore_preview_and_invalidate_it_on_guild_removal(servi
     assert not app.extensions["people_membership_preview"]["entries"]
     client.get("/api/people?background=1")
     monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "gone", {}, None)))
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_claim_verification SET expires=0")
     assert client.post("/api/people/tmdb-777/claim?background=1", json={}, headers=headers).status_code == 403
     final = client.get("/api/people?background=1").json
     assert final["authorization"]["state"] == "membership_denied" and "can_claim" not in final["people"][0]
@@ -270,7 +370,7 @@ def test_late_poll_success_cannot_repopulate_preview_after_newer_mutation_denial
         pending = executor.submit(first.get, "/api/people?background=1")
         try:
             assert started.wait(5)
-            mutation = executor.submit(second.post, "/api/people/tmdb-777/claim", headers=headers, json={})
+            mutation = executor.submit(second.post, "/api/people/tmdb-777/check", headers=headers)
             assert waiting.wait(5)
         finally:
             release.set()
