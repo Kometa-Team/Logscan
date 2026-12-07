@@ -195,6 +195,9 @@
         });
         choice.setAttribute("aria-pressed", String(selectedPaths.get(person.tmdb_id) === photo.path));
         const image = node("img"); image.src = photo.preview_url; image.alt = `TMDb photo ${index + 1} of ${person.name}`; image.loading = "lazy";
+        const validSize = Number.isSafeInteger(photo.width) && photo.width > 0 && Number.isSafeInteger(photo.height) && photo.height > 0;
+        const size = validSize ? `${photo.width} × ${photo.height} px${photo.width < 1000 || photo.height < 1500 ? " · May need upscaling" : ""}` : "Dimensions unavailable";
+        choice.append(node("span", size, "processing-photo-size"));
         choices.push([choice, photo.path]); choice.prepend(image); grid.append(choice);
       });
     };

@@ -17,7 +17,7 @@ from PIL import Image, ImageOps
 from .discord_avatar import NoRedirect
 from .people_images import tmdb_image_path
 from .people_jobs import IMAGE_SLOTS, MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
-from .people_sources import verified_tmdb_profiles
+from .people_sources import verified_tmdb_profile_details, verified_tmdb_profiles
 from .support import discord_session_user
 
 MAX_BATCH = 20
@@ -267,7 +267,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "tmdb_id": person_id,
                     "name": name,
                     "claimant": owner,
-                    "source_readiness": "TMDb profile recorded; recheck required" if has_profile else "No TMDb profile recorded; add a photograph on TMDb or recheck",
+                    "source_readiness": (
+                        "TMDb profile recorded; recheck required" if has_profile else "No profile photo recorded here; check the TMDb photograph picker for available photos"
+                    ),
                     "job": job,
                 }
             )
@@ -299,8 +301,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         person, status = verify_person(person_id)
         if not person or person.get("id") != person_id:
             raise JobError("TMDb identity could not be independently verified.", status if status >= 400 else 409)
-        paths = verified_tmdb_profiles(person_id)
-        return jsonify(tmdb_id=person_id, name=person["name"], profiles=[{"path": path, "preview_url": "https://image.tmdb.org/t/p/w185" + path} for path in paths])
+        profiles = verified_tmdb_profile_details(person_id)
+        return jsonify(tmdb_id=person_id, name=person["name"], profiles=[{**profile, "preview_url": "https://image.tmdb.org/t/p/w185" + profile["path"]} for profile in profiles])
 
     @blueprint.post("/api/people/tmdb-<int:person_id>/processing/source")
     def stage_source(person_id):
@@ -380,9 +382,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 require_tmdb_source(person_id, person, source)
                 with store.transaction(read=True) as db:
                     quality_result = db.execute(
-                        "SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status IN ('requires_review','processed')", (person_id, source["sha"])
+                        "SELECT status FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status IN ('requires_review','processed') ORDER BY created DESC LIMIT 1",
+                        (person_id, source["sha"]),
                     ).fetchone()
                 if quality_result:
+                    if quality_result["status"] == "requires_review":
+                        raise JobError("This photograph was already processed and needs review. Choose a different verified TMDb photograph or review the existing result.")
                     raise JobError("This photograph already has a completed result. Choose a different verified TMDb photograph before submitting again.")
                 item = {
                     "tmdb_id": person_id,

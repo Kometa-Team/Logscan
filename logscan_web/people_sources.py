@@ -13,7 +13,7 @@ from .people_images import tmdb_image_path
 urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
 
 
-def verified_tmdb_profiles(person_id):
+def verified_tmdb_profile_details(person_id):
     # Import locally to keep the protocol's storage module independent.
     from .people_jobs import JobError
 
@@ -31,15 +31,22 @@ def verified_tmdb_profiles(person_id):
             metadata = json.loads(raw)
         if not isinstance(metadata, dict) or type(metadata.get("id")) is not int or metadata["id"] != person_id or not isinstance(metadata.get("profiles"), list):
             raise JobError("TMDb person identity does not match this job.", 409)
-        paths, seen = [], set()
+        profiles, seen = [], set()
         for item in metadata["profiles"]:
             path = item.get("file_path") if isinstance(item, dict) else None
             if isinstance(path, str) and len(path) <= 128 and tmdb_image_path("https://image.tmdb.org/t/p/original" + path) == path and path not in seen:
-                paths.append(path)
+                width, height = item.get("width"), item.get("height")
+                if not (type(width) is int and type(height) is int and 0 < width <= 100000 and 0 < height <= 100000):
+                    width, height = None, None
+                profiles.append({"path": path, "width": width, "height": height})
                 seen.add(path)
-        return paths
+        return profiles
     except (OSError, ValueError, TypeError):
         raise JobError("TMDb source verification is temporarily unavailable.", 503) from None
+
+
+def verified_tmdb_profiles(person_id):
+    return [profile["path"] for profile in verified_tmdb_profile_details(person_id)]
 
 
 def verified_tmdb_source(person_id, path, expected_sha):
