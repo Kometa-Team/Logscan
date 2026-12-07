@@ -181,6 +181,16 @@ def people_display_member():
         return people_session_member()  # Preserve the existing fail-closed diagnostic.
     if remaining > 0:
         raise _membership_limited(remaining)
+    # Reuse the shared, non-sliding claim verification for read-only polls as
+    # well. Its original expiry bounds both the preview and claim authority.
+    if grant.get("expires_at", 0) > time.time() + 30:
+        cached = _oauth_store().claim_verification(session.get("discord_oauth"), _claim_cache_binding(grant), with_expiry=True)
+        if cached:
+            member, expires = cached
+            g.people_display_member = member
+            g.people_display_cached = True
+            g.people_display_deadline = time.monotonic() + max(0, expires - time.time())
+            return member
     member = None
     if grant.get("expires_at", 0) <= time.time() + 30:
         member = people_session_member()
@@ -202,7 +212,7 @@ def people_display_member():
             g.people_display_cached = True
             g.people_display_deadline = cached[0]
             return cached[2]
-    member = member or people_session_member()
+    member = member or people_session_member(claim_cache=True)
     # Only successful verification is cached. Fresh checks invalidate the old
     # entry first, so a denial cannot leave a previously authorized preview.
     with preview["lock"]:

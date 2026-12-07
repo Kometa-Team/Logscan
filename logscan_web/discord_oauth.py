@@ -75,7 +75,7 @@ class DiscordOAuthStore:
             row = connection.execute("SELECT retry_at FROM discord_membership_gate WHERE id=1").fetchone()
         return max(0, row[0] - time.time())
 
-    def claim_verification(self, sid, binding):
+    def claim_verification(self, sid, binding, *, with_expiry=False):
         reference = self.reference(sid)
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
             row = connection.execute(
@@ -83,7 +83,10 @@ class DiscordOAuthStore:
                 "WHERE c.reference=? AND c.binding=? AND c.expires>? AND o.expires>? AND (o.lease_until IS NULL OR o.lease_until<=?)",
                 (reference, binding, time.time(), time.time(), time.time()),
             ).fetchone()
-        return self.require_cipher().decrypt("claim:" + reference, row[0], row[1])["user"] if row else None
+        if not row:
+            return None
+        member = self.require_cipher().decrypt("claim:" + reference, row[0], row[1])["user"]
+        return (member, row[0]) if with_expiry else member
 
     def save_claim_verification(self, sid, binding, expires, member):
         reference = self.reference(sid)

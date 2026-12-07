@@ -156,6 +156,37 @@ def test_claim_cache_is_shared_by_independent_application_instances(service, mon
     assert len(calls) == 1
 
 
+def test_display_polls_and_claim_share_non_sliding_verification_across_processes(service, monkeypatch):
+    _, create, root, _ = service
+    PeopleStore(root).upsert({"key": "tmdb-777", "tmdb_id": 777, "name": "Person"})
+    first_app, second_app = create(), create()
+    first, headers = visitor(first_app, {"id": "111", "username": "Member"})
+    second = second_app.test_client()
+    with first.session_transaction() as cookie:
+        saved = dict(cookie)
+    with second.session_transaction() as cookie:
+        cookie.update(saved)
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+    assert first.get("/api/people/ownership?ids=777").json["authorization"]["state"] == "verified"
+    with first_app.extensions["discord_oauth"].store._transaction() as db:
+        expiry = db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0]
+    for _ in range(5):
+        assert second.get("/api/people/ownership?ids=777").json["authorization"]["state"] == "verified"
+    assert first.post("/api/people/tmdb-777/claim", json={}, headers=headers).status_code == 200
+    assert len(calls) == 1
+    with first_app.extensions["discord_oauth"].store._transaction() as db:
+        assert db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0] == expiry
+        db.execute("UPDATE discord_claim_verification SET expires=0")
+    # A new process has no in-memory preview and must verify again after expiry.
+    third_app = create()
+    third = third_app.test_client()
+    with third.session_transaction() as cookie:
+        cookie.update(saved)
+    assert third.get("/api/people/ownership?ids=777").json["authorization"]["state"] == "verified"
+    assert len(calls) == 2
+
+
 def test_concurrent_claims_share_one_verification(service, monkeypatch):
     _, create, root, _ = service
     store = PeopleStore(root)
@@ -259,6 +290,8 @@ def test_poll_expiry_reports_authorization_failure_without_changing_ownership(se
     entries = app.extensions["people_membership_preview"]["entries"]
     for key, value in list(entries.items()):
         entries[key] = (0, *value[1:])  # Simulate TTL expiry without sleeping.
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_claim_verification SET expires=0")
     mode[0] = failure
     if failure == "refresh":
         with client.session_transaction() as cookie:
