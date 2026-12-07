@@ -247,7 +247,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     def staged_preview(stage_id):
         # A private preview of one's own upload grants no processing authority.
         # Check the live encrypted account session, avoiding one Discord request
-        # per review thumbnail. All queue mutations still verify fresh roles.
+        # per review thumbnail. Queue actions check their own authorization.
         user = discord_session_user()
         if not user:
             abort(401)

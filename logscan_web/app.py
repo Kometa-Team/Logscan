@@ -74,7 +74,6 @@ from .support import (
     people_session_member,
     people_display_member,
     support_role_refresh_required,
-    support_session_authorized,
     support_session_role_hint,
 )
 
@@ -1649,11 +1648,10 @@ def create_app() -> Flask:
             stats["tracking_since"] = started.strftime("%B %d, %Y").replace(" 0", " ")
         except (KeyError, TypeError, ValueError):
             stats["tracking_since"] = "tracking began"
-        # Public People HTML must not block on Discord before its independent
-        # verifier can start. This hint only renders navigation/help; all live
-        # controls and protected routes still obtain current server authority.
-        support_access = support_session_role_hint() if request.endpoint == "people_page" else support_session_authorized()
-        support_menu_access = support_access or support_session_role_hint()
+        # Navigation is only a hint; protected routes obtain their own current
+        # server authority. Rendering public pages must not contact Discord.
+        support_access = support_session_role_hint()
+        support_menu_access = support_access
         support_refresh_url = None
         if support_menu_access and support_role_refresh_required():
             support_refresh_url = url_for("support.authorize", next=url_for("support.logs", view="all"))

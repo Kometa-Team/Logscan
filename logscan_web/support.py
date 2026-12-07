@@ -108,7 +108,7 @@ def _discord_retry_delay(error):
 
 
 def people_session_member(*, claim_cache=False) -> dict:
-    """Fresh membership by default; the claim endpoint may reuse a five-minute verification."""
+    """Fresh membership by default; opted-in People actions may reuse it for five minutes."""
     if hasattr(g, "people_member"):
         return g.people_member
     if hasattr(g, "people_authorization_error"):
@@ -181,8 +181,8 @@ def people_display_member():
         return people_session_member()  # Preserve the existing fail-closed diagnostic.
     if remaining > 0:
         raise _membership_limited(remaining)
-    # Reuse the shared, non-sliding claim verification for read-only polls as
-    # well. Its original expiry bounds both the preview and claim authority.
+    # Reuse the shared, non-sliding verification for read-only polls as well.
+    # Its original expiry bounds the preview and opted-in action authority.
     if grant.get("expires_at", 0) > time.time() + 30:
         cached = _oauth_store().claim_verification(session.get("discord_oauth"), _claim_cache_binding(grant), with_expiry=True)
         if cached:
