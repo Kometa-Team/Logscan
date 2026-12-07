@@ -171,7 +171,7 @@
     for (const [value, label] of [["strict_source", "Use only my selected photo"], ["automatic_recovery", "Allow another verified TMDb photo"]]) {
       const option = node("option", label); option.value = value; policy.append(option);
     }
-    policy.value = sourceModes.get(person.tmdb_id) || "strict_source";
+    policy.value = sourceModes.get(person.tmdb_id) || "automatic_recovery";
     policy.disabled = !sourceModes.has(person.tmdb_id);
     policy.addEventListener("change", () => { sourceModes.set(person.tmdb_id, policy.value); invalidate(); sync(); });
     policyLabel.append(policy);
@@ -185,11 +185,12 @@
       data.profiles.forEach((photo, index) => {
         const choice = button(`Choose photo ${index + 1}`, async () => {
           const result = await post(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { source: "tmdb", path: photo.path });
-          stages.set(person.tmdb_id, result.stage_id); sourceModes.set(person.tmdb_id, "strict_source");
+          stages.set(person.tmdb_id, result.stage_id); sourceModes.set(person.tmdb_id, "automatic_recovery");
           selectedPaths.set(person.tmdb_id, photo.path);
           choices.forEach(([item, path]) => item.setAttribute("aria-pressed", String(path === photo.path)));
-          policy.value = "strict_source"; policy.disabled = false; invalidate();
-          notice.textContent = `Photo ${index + 1} selected. Review the exact image before submitting.`;
+          policy.value = "automatic_recovery"; policy.disabled = false; invalidate();
+          const hint = result.colour_hint === "low_saturation" ? " This photo may be monochrome." : result.colour_hint === "colour_detected" ? " Colour detected in the source." : "";
+          notice.textContent = `Photo ${index + 1} selected.${hint} The worker will check quality.`;
         });
         choice.setAttribute("aria-pressed", String(selectedPaths.get(person.tmdb_id) === photo.path));
         const image = node("img"); image.src = photo.preview_url; image.alt = `TMDb photo ${index + 1} of ${person.name}`; image.loading = "lazy";
@@ -357,6 +358,8 @@
         if (person.eligible) {
           const image = node("img"); image.src = `/api/people/processing/sources/${person.stage_id}`; image.alt = `Selected source for ${person.name}`; image.loading = "lazy";
           card.append(node("p", `Claimant: ${person.claimant} · Source: ${person.origin === "tmdb" ? "TMDb profile" : "replacement"}`), image);
+          if (person.colour_hint === "low_saturation") card.append(node("p", "This source may be monochrome; the worker will check it."));
+          else if (person.colour_hint === "colour_detected") card.append(node("p", "Colour detected in the source; worker quality checks still apply."));
           card.append(node("p", person.processing_mode === "strict_source" ? "Only this photograph will be used." : "If needed, another verified TMDb photograph may be used."));
           const details = node("details"); details.append(node("summary", "Technical details"), node("code", person.sha256), node("p", `Original JPEG: ${person.inventory.primary.status} · Transparent PNG: ${person.inventory.transparent.status}`), node("p", person.tmdb_path || "Source path not recorded")); card.append(details);
         } else card.append(node("p", `Not eligible: ${person.error}`));

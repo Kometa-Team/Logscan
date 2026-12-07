@@ -137,11 +137,11 @@ test("default review requests verified TMDb import without upload or advanced in
   assert.ok(all(h.get("review-rows")).some((item) => item.textContent.includes("TMDb profile")));
 });
 
-test("explicit TMDb photograph is reviewed and defaults to no substitutions", async () => {
+test("explicit TMDb photograph defaults to automatic recovery", async () => {
   const h = harness((path) => {
     if (path.endsWith("/processing/photos")) return { profiles: [{ path: "/first.jpg", preview_url: "https://image.tmdb.org/t/p/w185/first.jpg" }, { path: "/chosen.jpg", preview_url: "https://image.tmdb.org/t/p/w185/chosen.jpg" }] };
     if (path.endsWith("/processing/source")) return { stage_id: "b".repeat(32) };
-    if (path.endsWith("/processing/review")) return { ...reviewed, people: [{ ...reviewed.people[0], origin: "tmdb", tmdb_path: "/chosen.jpg", processing_mode: "strict_source" }] };
+    if (path.endsWith("/processing/review")) return { ...reviewed, people: [{ ...reviewed.people[0], origin: "tmdb", tmdb_path: "/chosen.jpg", processing_mode: "automatic_recovery", colour_hint: "low_saturation" }] };
     return listed;
   });
   h.ui.authorization(verified); await h.click("open");
@@ -154,20 +154,20 @@ test("explicit TMDb photograph is reviewed and defaults to no substitutions", as
   await h.click("select-page"); await h.click("review");
   const body = JSON.parse(h.calls.find((call) => call.path.endsWith("/processing/review")).options.body);
   assert.equal(body.stages["777"], "b".repeat(32));
-  assert.equal(body.source_modes["777"], "strict_source");
-  assert.ok(all(h.get("review-rows")).some((item) => item.textContent === "Only this photograph will be used."));
+  assert.equal(body.source_modes["777"], "automatic_recovery");
+  assert.ok(all(h.get("review-rows")).some((item) => item.textContent.includes("may be monochrome")));
 });
 
-test("reviewer can explicitly allow recovery from a selected TMDb photo", async () => {
+test("reviewer can explicitly prevent recovery from a selected TMDb photo", async () => {
   const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/chosen.jpg", preview_url: "https://image.tmdb.org/t/p/w185/chosen.jpg" }] } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32) } : path.endsWith("/processing/review") ? reviewed : listed);
   h.ui.authorization(verified); await h.click("open");
   const card = h.get("rows").children[0];
   await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
   await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
   const policy = all(card).find((item) => item.tag === "select");
-  policy.value = "automatic_recovery"; policy.events.change();
+  policy.value = "strict_source"; policy.events.change();
   await h.click("select-page"); await h.click("review");
-  assert.equal(JSON.parse(h.calls.find((call) => call.path.endsWith("/processing/review")).options.body).source_modes["777"], "automatic_recovery");
+  assert.equal(JSON.parse(h.calls.find((call) => call.path.endsWith("/processing/review")).options.body).source_modes["777"], "strict_source");
 });
 
 test("review shows the exact source and claimant without dispatching; submission is separate", async () => {
