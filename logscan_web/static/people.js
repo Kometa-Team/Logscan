@@ -432,11 +432,39 @@ function renderPeoplePage({ people, page: currentPage, total: totalResults, tota
     });
     canManagePeople = false;
   }
-  const signature = JSON.stringify([people, currentPage, totalResults, totalPages, canManagePeople, availableTags, !people.length && loading?.refreshing]);
-  // Keep loaded portraits and expanded cards in place during progress polling.
-  if (signature === renderedPeople) return;
-  renderedPeople = signature;
+  const ownershipKeys = ["owner", "ownership_visible", "is_owner", "can_claim", "ownership_stale", "processing_status"];
+  const publicPeople = people.map((person) => Object.fromEntries(Object.entries(person).filter(([key]) => !ownershipKeys.includes(key))));
+  const signature = JSON.stringify([publicPeople, currentPage, totalResults, totalPages, availableTags, !people.length && loading?.refreshing]);
+  const accessSignature = JSON.stringify([people.map((person) => ownershipKeys.map((key) => person[key])), canManagePeople, authorization?.state]);
   actionsEnabled = canManagePeople;
+  if (signature === renderedPeople) {
+    if (accessSignature === renderPeoplePage.accessSignature) return;
+    renderPeoplePage.accessSignature = accessSignature;
+    people.forEach((person, index) => {
+      const card = gallery.children[index];
+      const controls = card?.querySelector(".person-controls");
+      if (controls) {
+        controls.hidden = !canManagePeople;
+        const preserveLayout = authorization?.state === "verifying" && card.classList.contains("has-person-controls");
+        card.classList.toggle("has-person-controls", Boolean(canManagePeople) || preserveLayout);
+      }
+      const previous = card?.querySelector(".people-ownership");
+      if (previous) {
+        const replacement = ownershipControls(person);
+        // During verification, remove private data immediately while retaining
+        // the old control's space so every card above the reader stays stable.
+        if (authorization?.state === "verifying" && replacement.hidden && !previous.hidden) {
+          replacement.hidden = false;
+          replacement.style.visibility = "hidden";
+          replacement.style.minHeight = `${previous.getBoundingClientRect().height}px`;
+        }
+        previous.replaceWith(replacement);
+      }
+    });
+    return;
+  }
+  renderedPeople = signature;
+  renderPeoplePage.accessSignature = accessSignature;
   renderDynamicTagFilters(availableTags);
   if (tagQuery) tagCount.textContent = `${totalResults} ${totalResults === 1 ? "result" : "results"}`;
   gallery.replaceChildren();

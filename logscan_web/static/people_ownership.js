@@ -69,7 +69,10 @@
       authorization = data.authorization;
       if (authorization.state === "verified") {
         if (requestedSignature !== signature) { pending = true; return; }
-        receipt = new Map(data.people.map((person) => [person.tmdb_id, person]));
+        // Ownership responses may contain unrelated public fields. Only overlay
+        // the verified ownership projection onto the separately loaded cards.
+        const keys = ["owner", "ownership_visible", "is_owner", "can_claim", "processing_status"];
+        receipt = new Map(data.people.map((person) => [person.tmdb_id, Object.fromEntries(keys.filter((key) => Object.hasOwn(person, key)).map((key) => [key, person[key]]))]));
         for (const [id, change] of recentClaims) {
           if (change.version > requestClaimVersion && receipt.has(id)) receipt.set(id, { ...receipt.get(id), ...change.data });
           if (change.version <= requestClaimVersion) recentClaims.delete(id);
