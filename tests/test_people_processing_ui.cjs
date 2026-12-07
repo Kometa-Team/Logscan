@@ -12,6 +12,10 @@ function harness(reply = () => ({})) {
     replaceChildren(...items) { this.children = items; }
     addEventListener(name, callback) { this.events[name] = callback; }
     setAttribute(name, value) { this[name] = value; }
+    removeAttribute(name) { delete this[name]; }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    focus() { this.focused = true; }
     scrollIntoView() {}
   }
   const elements = new Map();
@@ -202,7 +206,56 @@ test("result review explains substitution and shows exact sources, candidate QA 
     assert.ok(content.some((item) => item.src === `/api/people/jobs/job/${suffix}`));
   }
   assert.ok(content.some((item) => item.textContent.includes("Any later approval must bind")));
+  const technical = content.find((item) => item.className === "processing-technical");
+  assert.equal(technical.open, undefined);
+  assert.ok(all(technical).some((item) => item.textContent.includes("exact-revision")));
+  assert.ok(content.some((item) => item.textContent.includes("Quality failures: head chop")));
+  assert.equal(all(technical).some((item) => item.textContent.includes("Quality failures:")), false);
   assert.equal(h.calls.some((call) => call.path.includes("approve") || call.path.includes("publish")), false);
+});
+
+test("output viewer opens both same-origin artifacts and closes without changing review state", async () => {
+  const result = { tmdb_id: 777, outcome: "succeeded", source_changed: false, sources: [], candidate_evaluations: [], outputs: { original: { sha256: "a".repeat(64) }, transparent: { sha256: "b".repeat(64) } } };
+  const h = harness((path) => path.endsWith("/review") ? result : { ...listed, people: [{ ...person, job: { id: "job", status: "Completed" } }] });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  h.get("query").value = "preserved filter";
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review processing evidence").events.click();
+  const grid = all(card).find((item) => item.className === "processing-output-grid");
+  for (const kind of ["original", "transparent"]) {
+    const preview = all(grid).find((item) => item["aria-label"] === `Enlarge ${kind === "original" ? "Original JPEG" : "Transparent PNG"}`);
+    assert.equal(preview.children[0].src, `/api/people/jobs/job/outputs/${kind}`);
+    preview.events.click();
+    assert.equal(h.get("image-viewer").open, true);
+    assert.equal(h.get("image-full").src, `/api/people/jobs/job/outputs/${kind}`);
+    assert.equal(h.get("image-close").focused, true);
+    if (kind === "original") h.get("image-close").events.click();
+    else h.get("image-viewer").events.cancel({ preventDefault() {} }); // Native dialog Escape event.
+    assert.equal(h.get("image-viewer").open, false);
+  }
+  assert.match(all(grid).find((item) => item["aria-label"] === "Enlarge Transparent PNG").className, /checkerboard/);
+  assert.equal(h.get("query").value, "preserved filter");
+  assert.equal(h.get("count").textContent, "1 selected");
+  assert.equal(h.get("rows").children[0], card);
+  assert.equal(all(card).some((item) => item.tag === "a" && item.textContent.startsWith("View ")), false);
+});
+
+test("missing or failed output previews show a message and allow retry", async () => {
+  const result = { tmdb_id: 777, outcome: "succeeded", sources: [], candidate_evaluations: [], outputs: { original: { sha256: "a".repeat(64) } } };
+  const h = harness((path) => path.endsWith("/review") ? result : { ...listed, people: [{ ...person, job: { id: "job", status: "Completed" } }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review processing evidence").events.click();
+  const grid = all(card).find((item) => item.className === "processing-output-grid");
+  assert.ok(all(grid).some((item) => item.textContent === "Image unavailable."));
+  const image = all(grid).find((item) => item.tag === "img");
+  const retry = all(grid).find((item) => item.textContent === "Retry preview");
+  image.events.error(); assert.equal(retry.hidden, false);
+  retry.events.click(); assert.equal(retry.hidden, true);
+  assert.equal(image.src, "/api/people/jobs/job/outputs/original");
+  all(grid).find((item) => item["aria-label"] === "Enlarge Original JPEG").events.click();
+  h.get("image-full").events.error();
+  assert.equal(h.get("image-error").hidden, false);
 });
 
 test("quality exhaustion offers review evidence rather than infrastructure retry or defective output", async () => {

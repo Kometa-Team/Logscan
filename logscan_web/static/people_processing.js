@@ -49,6 +49,42 @@
     item.addEventListener("click", () => run(action));
     return item;
   }
+  function outputUrl(job, kind) { return `/api/people/jobs/${job.id}/outputs/${kind}`; }
+  function outputLabel(kind) { return kind === "original" ? "Original JPEG" : "Transparent PNG"; }
+  function openImage(job, kind) {
+    const viewer = element("image-viewer");
+    const image = element("image-full");
+    const label = outputLabel(kind);
+    element("image-title").textContent = label;
+    element("image-background").className = `processing-image-background${kind === "transparent" ? " processing-checkerboard" : ""}`;
+    element("image-error").hidden = true;
+    image.hidden = false; image.alt = label; image.src = outputUrl(job, kind);
+    viewer.showModal();
+    element("image-close").focus();
+  }
+  element("image-close").addEventListener("click", () => element("image-viewer").close());
+  element("image-viewer").addEventListener("cancel", (event) => { event.preventDefault(); element("image-viewer").close(); });
+  element("image-full").addEventListener("error", () => {
+    element("image-full").hidden = true;
+    element("image-error").hidden = false;
+  });
+  function outputPreview(job, kind, output) {
+    const label = outputLabel(kind);
+    const figure = node("figure", undefined, "processing-output");
+    figure.append(node("figcaption", label));
+    if (!output) { figure.append(node("p", "Image unavailable.")); return figure; }
+    const preview = node("button", undefined, `processing-output-button${kind === "transparent" ? " processing-checkerboard" : ""}`);
+    preview.type = "button"; preview.setAttribute("aria-label", `Enlarge ${label}`); preview.setAttribute("aria-haspopup", "dialog");
+    const image = node("img"); image.alt = label;
+    const error = node("p", "Image unavailable. Retry preview.", "processing-image-error"); error.hidden = true;
+    const retry = node("button", "Retry preview", "secondary-button"); retry.type = "button"; retry.hidden = true;
+    const loadPreview = () => { error.hidden = true; retry.hidden = true; preview.hidden = false; image.removeAttribute("src"); image.src = outputUrl(job, kind); };
+    image.addEventListener("error", () => { preview.hidden = true; error.hidden = false; retry.hidden = false; });
+    preview.addEventListener("click", () => openImage(job, kind));
+    retry.addEventListener("click", loadPreview);
+    preview.append(image); figure.append(preview, error, retry); loadPreview();
+    return figure;
+  }
   function count() { element("count").textContent = `${selected.ids().length} selected`; }
   function invalidate() { reviews = []; element("review-panel").hidden = true; }
   function filters() {
@@ -129,10 +165,10 @@
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
     }));
     if (job.status === "Completed") {
-      area.append(node("p", `Completed, not approved. Revision: ${job.result_revision}`));
+      area.append(node("p", "Completed, not approved."));
       for (const kind of ["original", "transparent"]) {
-        const link = node("a", `View ${kind}`); link.href = `/api/people/jobs/${job.id}/outputs/${kind}`;
-        link.target = "_blank"; link.rel = "noopener"; area.append(link);
+        const view = node("button", `View ${kind}`, "secondary-button"); view.type = "button"; view.setAttribute("aria-haspopup", "dialog");
+        view.addEventListener("click", () => openImage(job, kind)); area.append(view);
       }
     }
     if (["Completed", "Requires review"].includes(job.status)) {
@@ -145,11 +181,16 @@
           : data.outcome === "succeeded" ? "The submitted photograph passed the required quality checks."
             : "No photograph was accepted. Recovery exhausted or requires review; no defective output was selected.";
         evidence.append(node("p", explanation), node("p", "Worker QA is evidence for review, never Maintainer approval or publication."));
+        const outputs = node("div", undefined, "processing-output-grid");
+        for (const kind of ["original", "transparent"]) outputs.append(outputPreview(job, kind, data.outputs[kind]));
+        evidence.append(outputs);
+        const technical = node("details", undefined, "processing-technical");
+        technical.append(node("summary", "Technical details"));
         function sourcePreview(label, source) {
           if (!source) return;
           const figure = node("figure");
           const image = node("img"); image.src = `/api/people/jobs/${job.id}/sources/${source.sha256}`; image.alt = label; image.loading = "lazy";
-          figure.append(node("figcaption", label), image, node("code", source.sha256)); evidence.append(figure);
+          figure.append(node("figcaption", label), image, node("code", source.sha256)); technical.append(figure);
         }
         sourcePreview("Originally submitted photograph", data.original_source);
         sourcePreview("Final selected source photograph", data.sources.find((source) => source.sha256 === data.selected_source_sha256));
@@ -158,18 +199,17 @@
           const source = data.sources.find((candidate) => candidate.sha256 === item.source_sha256);
           const origin = source?.provenance;
           const line = node("li");
-          line.append(node("p", `${origin?.kind || "Submitted source"} · TMDb ${origin?.tmdb_id || data.tmdb_id}${origin?.path ? ` · ${origin.path}` : ""}`), node("code", item.source_sha256), node("p", `${item.decision}: ${item.reason.replaceAll("_", " ")}`));
-          line.append(node("p", Object.entries(item.qa).map(([key, value]) => `${key === "head_chop" ? "head chop after background removal" : key === "face_crop" ? "face/crop diagnostic (report-only)" : key}: ${value}`).join(" · ")));
+          line.append(node("p", `${origin?.kind || "Submitted source"}: ${item.decision} · ${item.reason.replaceAll("_", " ")}`));
+          const failures = Object.entries(item.qa).filter(([key, value]) => key !== "face_crop" && value === "failed");
+          if (failures.length) line.append(node("p", `Quality failures: ${failures.map(([key]) => key.replaceAll("_", " ")).join(", ")}`));
+          const raw = node("p", `${item.source_sha256} · TMDb ${origin?.tmdb_id || data.tmdb_id}${origin?.path ? ` · ${origin.path}` : ""} · ${Object.entries(item.qa).map(([key, value]) => `${key === "head_chop" ? "head chop after background removal" : key === "face_crop" ? "face/crop diagnostic (report-only)" : key}: ${value}`).join(" · ")}`);
+          technical.append(raw);
           list.append(line);
         }
         evidence.append(node("h3", "Evaluated photographs (worker-reported QA)"), list);
-        for (const kind of ["original", "transparent"]) {
-          if (!data.outputs[kind]) continue;
-          const figure = node("figure"); const image = node("img"); image.src = `/api/people/jobs/${job.id}/outputs/${kind}`;
-          image.alt = kind === "original" ? "Final Original JPEG" : "Final Transparent PNG"; image.loading = "lazy";
-          figure.append(node("figcaption", image.alt), image, node("code", data.outputs[kind].sha256)); evidence.append(figure);
-        }
-        evidence.append(node("p", `Immutable revision: ${data.revision}`), node("p", "Any later approval must bind this revision and its exact original source, selected source and output hashes."), node("code", JSON.stringify(data.approval_binding)));
+        for (const kind of ["original", "transparent"]) if (data.outputs[kind]) technical.append(node("p", `${outputLabel(kind)} SHA-256: ${data.outputs[kind].sha256}`));
+        technical.append(node("p", `Immutable revision: ${data.revision}`), node("p", "Any later approval must bind this revision and its exact original source, selected source and output hashes."), node("code", JSON.stringify(data.approval_binding)));
+        evidence.append(technical);
       }), evidence);
     }
   }

@@ -180,6 +180,24 @@ def test_source_substitution_review_binds_previews_provenance_qa_and_output_hash
     assert "grant_reference" not in json.dumps(data) and '"111"' not in json.dumps(data) and '"999"' not in json.dumps(data)
 
 
+def test_output_previews_are_private_validated_images_for_authorized_people(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    worker = FakeWorker(app, store)
+    worker.lease()
+    assert worker.result().status_code == 200
+    outsider, _ = login(app, "222")
+    for kind, mimetype in (("original", "image/jpeg"), ("transparent", "image/png")):
+        path = f"/api/people/jobs/{worker.job}/outputs/{kind}"
+        response = client.get(path, headers={"Accept": "image/avif,image/webp,image/*,*/*;q=0.8", "Sec-Fetch-Dest": "image"})
+        assert response.status_code == 200 and response.mimetype == mimetype
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert outsider.get(path).status_code == 403
+        assert app.test_client().get(path).status_code == 401
+
+
 def test_exhausted_quality_has_review_evidence_no_previews_and_no_infrastructure_retry(console):
     app, store, _, _ = console
     client, headers = login(app)
