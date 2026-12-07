@@ -12,10 +12,11 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from flask import abort, current_app, jsonify, request, send_file, session
+from PIL import Image, ImageOps
 
 from .discord_avatar import NoRedirect
 from .people_images import tmdb_image_path
-from .people_jobs import MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
+from .people_jobs import IMAGE_SLOTS, MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
 from .people_sources import verified_tmdb_profiles
 from .support import discord_session_user
 
@@ -56,6 +57,27 @@ def import_tmdb_profile(person):
         return bytes(data)
     except (OSError, URLError, ValueError):
         raise JobError("TMDb image download is unavailable. No source was staged.", 503) from None
+
+
+def source_colour_hint(data):
+    """Cheap advisory check of verified source bytes; worker QA remains decisive."""
+    if not IMAGE_SLOTS.acquire(blocking=False):
+        return "unknown"
+    try:
+        with Image.open(io.BytesIO(data), formats=["JPEG", "PNG"]) as image:
+            image = ImageOps.exif_transpose(image)
+            image.thumbnail((128, 192))
+            saturation = image.convert("RGB").convert("HSV").getchannel("S").histogram()
+        total = sum(saturation)
+        if not total:
+            return "unknown"
+        # Match the worker's 95th-percentile saturation threshold approximately;
+        # this bounded thumbnail deliberately provides guidance, not a QA result.
+        return "low_saturation" if sum(saturation[:36]) / total >= 0.95 else "colour_detected"
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return "unknown"
+    finally:
+        IMAGE_SLOTS.release()
 
 
 def tmdb_origin(path):
@@ -278,7 +300,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 raise JobError("Stage one JPEG or PNG; URL and identity overrides are forbidden.", 400)
             data, origin = upload("source"), "upload"
         stage_id = stage(person_id, member, data, origin)
-        return jsonify(stage_id=stage_id, sha256=digest(data), expires_in=STAGE_SECONDS), 201
+        return jsonify(stage_id=stage_id, sha256=digest(data), expires_in=STAGE_SECONDS, colour_hint=source_colour_hint(data)), 201
 
     @blueprint.get("/api/people/processing/sources/<stage_id>")
     def staged_preview(stage_id):
@@ -372,6 +394,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                         "inventory": identity,
                         "processing_mode": item["processing_mode"],
                         "tmdb_path": source.get("tmdb_path"),
+                        "colour_hint": source_colour_hint(store.blob(source["sha"])),
                     }
                 )
             except JobError as error:

@@ -804,3 +804,30 @@ def test_fixed_tmdb_import_rejects_paths_redirects_types_and_overflow(monkeypatc
     monkeypatch.setattr(people_processing, "urlopen", open_image)
     with pytest.raises(JobError, match="limit"):
         people_processing.import_tmdb_profile({"profile_path": "/verified.jpg"})
+
+
+def test_source_colour_hint_is_bounded_advisory_and_handles_invalid_input():
+    stream = io.BytesIO()
+    Image.new("RGB", (200, 300), (127, 127, 127)).save(stream, "JPEG")
+    assert people_processing.source_colour_hint(stream.getvalue()) == "low_saturation"
+    assert people_processing.source_colour_hint(image_bytes(color="blue")) == "colour_detected"
+    assert people_processing.source_colour_hint(b"invalid") == "unknown"
+
+
+def test_review_and_selected_photo_include_advisory_colour_hint(console):
+    app, _, _, _ = console
+    client, headers = login(app)
+    selected = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    assert selected.status_code == 201 and selected.json["colour_hint"] == "colour_detected"
+    reviewed = review(client, headers, stages={"777": selected.json["stage_id"]})
+    assert reviewed.json["people"][0]["colour_hint"] == "colour_detected"
+
+
+def test_colour_hint_fails_open_to_unknown_when_image_slots_busy():
+    assert people_processing.IMAGE_SLOTS.acquire(blocking=False)
+    assert people_processing.IMAGE_SLOTS.acquire(blocking=False)
+    try:
+        assert people_processing.source_colour_hint(image_bytes()) == "unknown"
+    finally:
+        people_processing.IMAGE_SLOTS.release()
+        people_processing.IMAGE_SLOTS.release()
