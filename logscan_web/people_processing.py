@@ -267,7 +267,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "tmdb_id": person_id,
                     "name": name,
                     "claimant": owner,
-                    "source_readiness": "TMDb profile recorded; recheck required" if has_profile else "No profile photo recorded here; check the TMDb photograph picker for available photos",
+                    "source_readiness": (
+                        "TMDb profile recorded; recheck required" if has_profile else "No profile photo recorded here; check the TMDb photograph picker for available photos"
+                    ),
                     "job": job,
                 }
             )
@@ -380,7 +382,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 require_tmdb_source(person_id, person, source)
                 with store.transaction(read=True) as db:
                     quality_result = db.execute(
-                        "SELECT status FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status IN ('requires_review','processed') ORDER BY created DESC LIMIT 1", (person_id, source["sha"])
+                        "SELECT status FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status IN ('requires_review','processed') ORDER BY created DESC LIMIT 1",
+                        (person_id, source["sha"]),
                     ).fetchone()
                 if quality_result:
                     if quality_result["status"] == "requires_review":

@@ -668,7 +668,11 @@ def test_explicit_verified_tmdb_choice_is_bound_to_preview_manifest_and_worker(c
     app, store, _, _ = console
     client, headers = login(app)
     monkeypatch.setattr(people_processing, "verified_tmdb_profiles", lambda person_id: ["/first.jpg", "/chosen.jpg"] if person_id == 777 else [])
-    monkeypatch.setattr(people_processing, "verified_tmdb_profile_details", lambda person_id: [{"path": "/first.jpg", "width": 500, "height": 750}, {"path": "/chosen.jpg", "width": None, "height": None}])
+    monkeypatch.setattr(
+        people_processing,
+        "verified_tmdb_profile_details",
+        lambda person_id: [{"path": "/first.jpg", "width": 500, "height": 750}, {"path": "/chosen.jpg", "width": None, "height": None}],
+    )
     monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda person: image_bytes(color="red" if person["profile_path"] == "/chosen.jpg" else "blue"))
     photos = client.get("/api/people/tmdb-777/processing/photos")
     assert [item["path"] for item in photos.json["profiles"]] == ["/first.jpg", "/chosen.jpg"]
