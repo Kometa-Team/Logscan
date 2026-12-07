@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import re
 import secrets
 import sqlite3
@@ -67,10 +68,43 @@ def discord_public_user():
 
 
 class PeopleAuthorizationError(Exception):
-    def __init__(self, message: str, status: int, code: str | None = None):
+    def __init__(self, message: str, status: int, code: str | None = None, retry_after: int | None = None):
         super().__init__(message)
         self.status = status
         self.code = code or {401: "reauthorization_required", 403: "membership_denied"}.get(status, "service_unavailable")
+        self.retry_after = retry_after
+
+
+def _membership_limited(delay):
+    seconds = max(1, min(300, math.ceil(delay)))
+    return PeopleAuthorizationError(f"Discord verification is rate limited. Retrying in {seconds} seconds.", 503, "rate_limited", seconds)
+
+
+def _discord_retry_delay(error):
+    """Read only bounded numeric Discord hints; never expose or log the body."""
+    values = []
+    headers = error.headers or {}
+    for name in ("Retry-After", "X-RateLimit-Reset-After"):
+        try:
+            value = float(headers.get(name, ""))
+            if math.isfinite(value) and value >= 0:
+                values.append(value)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    try:
+        value = float(headers.get("X-RateLimit-Reset", "")) - time.time()
+        if math.isfinite(value) and value >= 0:
+            values.append(value)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    try:
+        body = json.loads(error.read(4097)) if error.fp else {}
+        value = body.get("retry_after") if isinstance(body, dict) else None
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            values.append(value)
+    except (OSError, ValueError, TypeError, OverflowError):
+        pass
+    return max(1, min(300, math.ceil(max(values, default=30))))
 
 
 def people_session_member() -> dict:
@@ -131,6 +165,12 @@ def people_display_member():
         return people_session_member()  # Existing typed, fail-closed diagnostics.
     if not grant or grant["refreshing"]:
         return people_session_member()
+    try:
+        remaining = _oauth_store().membership_cooldown()
+    except (sqlite3.Error, OSError):
+        return people_session_member()  # Preserve the existing fail-closed diagnostic.
+    if remaining > 0:
+        raise _membership_limited(remaining)
     member = None
     if grant.get("expires_at", 0) <= time.time() + 30:
         member = people_session_member()
@@ -194,6 +234,36 @@ def _refresh_oauth(sid, grant, *, server_reference=None):
 
 
 def _people_oauth_member(*, server_reference=None):
+    store = _oauth_store()
+    sid = session.get("discord_oauth") if server_reference is None else None
+    binding = {"server_reference": server_reference} if server_reference is not None else {}
+    grant = store.get(sid, current_app.config, **binding) if sid or binding else None
+    # Invalid or legacy sessions cannot contact Discord, so retain their exact
+    # authorization diagnostics even while another user's request is cooling down.
+    if not grant or not grant.get("refresh_token") or grant["refreshing"]:
+        return _people_oauth_member_checked(server_reference=server_reference)
+    deadline = time.monotonic() + 15
+    while True:
+        lease, delay = store.acquire_membership()
+        if lease:
+            break
+        if delay > 0:
+            raise _membership_limited(delay)
+        if time.monotonic() >= deadline:
+            raise PeopleAuthorizationError("Discord verification is busy. Please try again.", 503)
+        time.sleep(0.05)
+    cooldown = 0
+    try:
+        return _people_oauth_member_checked(server_reference=server_reference)
+    except PeopleAuthorizationError as error:
+        if error.code == "rate_limited":
+            cooldown = error.retry_after
+        raise
+    finally:
+        store.finish_membership(lease, cooldown)
+
+
+def _people_oauth_member_checked(*, server_reference=None):
     sid = session.get("discord_oauth") if server_reference is None else None
     binding = {"server_reference": server_reference} if server_reference is not None else {}
     grant = _oauth_store().get(sid, current_app.config, **binding) if sid or binding else None
@@ -228,6 +298,8 @@ def _people_oauth_member(*, server_reference=None):
             _reauthorize()
     except HTTPError as error:
         current_app.logger.warning("People guild membership failed: Discord HTTP %s", error.code)
+        if error.code == 429:
+            raise _membership_limited(_discord_retry_delay(error)) from None
         if error.code in {401, 403}:
             _oauth_store().delete(sid, **binding)
             _reauthorize()
@@ -263,6 +335,8 @@ def people_authorization_status(*, display=False):
         return result
     except PeopleAuthorizationError as error:
         result = {"state": error.code, "message": str(error)}
+        if error.retry_after is not None:
+            result["retry_after"] = error.retry_after
         if error.code == "reauthorization_required":
             result["reauthorize_url"] = url_for("support.authorize", next="/people")
         return result

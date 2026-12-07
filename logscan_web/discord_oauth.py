@@ -45,6 +45,10 @@ class DiscordOAuthStore:
         self._cipher = None
         with self.store._transaction() as connection:
             connection.execute("CREATE TABLE IF NOT EXISTS discord_oauth (reference TEXT PRIMARY KEY, expires REAL NOT NULL, payload TEXT NOT NULL, lease TEXT, lease_until REAL)")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS discord_membership_gate (id INTEGER PRIMARY KEY CHECK(id=1), retry_at REAL NOT NULL, lease TEXT, lease_until REAL NOT NULL)"
+            )
+            connection.execute("INSERT OR IGNORE INTO discord_membership_gate VALUES (1,0,NULL,0)")
         try:
             cipher = CredentialCipher.from_environment(scan_store.root)
             # No plaintext migration. Refuse to mix new encrypted writes with
@@ -62,6 +66,30 @@ class DiscordOAuthStore:
         if self._cipher is None:
             raise CredentialStorageError()
         return self._cipher
+
+    def membership_cooldown(self):
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+            row = connection.execute("SELECT retry_at FROM discord_membership_gate WHERE id=1").fetchone()
+        return max(0, row[0] - time.time())
+
+    def acquire_membership(self):
+        now = time.time()
+        with self.store._transaction() as connection:
+            retry_at, lease_until = connection.execute("SELECT retry_at,lease_until FROM discord_membership_gate WHERE id=1").fetchone()
+            if retry_at > now:
+                return None, retry_at - now
+            if lease_until > now:
+                return None, -1
+            lease = secrets.token_hex(16)
+            connection.execute("UPDATE discord_membership_gate SET lease=?,lease_until=? WHERE id=1", (lease, now + 60))
+            return lease, 0
+
+    def finish_membership(self, lease, delay=0):
+        with self.store._transaction() as connection:
+            connection.execute(
+                "UPDATE discord_membership_gate SET retry_at=MAX(retry_at,?),lease=NULL,lease_until=0 WHERE id=1 AND lease=?",
+                (time.time() + delay if delay else 0, lease),
+            )
 
     @staticmethod
     def reference(sid):

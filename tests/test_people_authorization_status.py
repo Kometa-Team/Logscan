@@ -19,7 +19,7 @@ from test_people_search import service as service, visitor
         ("legacy", "reauthorization_required", 401),
         (403, "reauthorization_required", 401),
         (404, "membership_denied", 403),
-        (429, "service_unavailable", 503),
+        (429, "rate_limited", 503),
         ("offline", "service_unavailable", 503),
         ("key", "credential_storage_unavailable", 503),
     ],
@@ -60,6 +60,9 @@ def test_optional_membership_reports_safe_reason_and_claims_still_fail_closed(se
     result = client.post("/api/people/tmdb-777/claim", json={}, headers=headers)
     assert result.status_code == status
     assert result.json["authorization"]["state"] == expected
+    if mode == 429:
+        assert 1 <= int(result.headers["Retry-After"]) <= 30
+        assert result.json["authorization"]["retry_after"] <= 30
     assert store.ownership([777])[777]["owner"] is None
     if mode == "key":
         with client.session_transaction() as cookie:
@@ -114,7 +117,7 @@ def test_repository_poll_completion_does_not_repeat_discord_verification(service
 
 @pytest.mark.parametrize(
     "failure,expected",
-    [("offline", "service_unavailable"), (429, "service_unavailable"), (404, "membership_denied"), (403, "reauthorization_required"), ("refresh", "service_unavailable")],
+    [("offline", "service_unavailable"), (429, "rate_limited"), (404, "membership_denied"), (403, "reauthorization_required"), ("refresh", "service_unavailable")],
 )
 def test_poll_expiry_reports_authorization_failure_without_changing_ownership(service, monkeypatch, caplog, failure, expected):
     _, create, root, _ = service
@@ -228,7 +231,7 @@ def test_late_poll_success_cannot_repopulate_preview_after_newer_mutation_denial
     with second.session_transaction() as cookie:
         cookie.update(saved)
     monkeypatch.setattr(app.extensions["people_loader"], "read", lambda **kw: ([], {"refreshing": True}))
-    started, release = Event(), Event()
+    started, release, waiting = Event(), Event(), Event()
     calls = []
 
     def member(*args, **kwargs):
@@ -240,12 +243,24 @@ def test_late_poll_success_cannot_repopulate_preview_after_newer_mutation_denial
         raise HTTPError("https://discord.com", 404, "gone", {}, None)
 
     monkeypatch.setattr(support, "_discord_request", member)
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    oauth = app.extensions["discord_oauth"]
+    acquire = oauth.acquire_membership
+
+    def observe_gate():
+        result = acquire()
+        if result[1] == -1:
+            waiting.set()
+        return result
+
+    monkeypatch.setattr(oauth, "acquire_membership", observe_gate)
+    with ThreadPoolExecutor(max_workers=2) as executor:
         pending = executor.submit(first.get, "/api/people?background=1")
         try:
             assert started.wait(5)
-            assert second.post("/api/people/tmdb-777/claim", headers=headers, json={}).status_code == 403
+            mutation = executor.submit(second.post, "/api/people/tmdb-777/claim", headers=headers, json={})
+            assert waiting.wait(5)
         finally:
             release.set()
         assert pending.result(timeout=5).status_code == 200
+        assert mutation.result(timeout=5).status_code == 403
     assert not app.extensions["people_membership_preview"]["entries"]

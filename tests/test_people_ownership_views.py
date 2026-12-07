@@ -138,7 +138,7 @@ def test_unresolved_identity_never_becomes_claimable_or_verified_unclaimed(view)
 def test_another_users_concurrent_verification_cannot_suppress_initial_claim_eligibility(view, monkeypatch):
     app, client, _, _, _, _ = view
     second, _ = visitor(app, {"id": "222", "username": "Another"})
-    started, release = Event(), Event()
+    started, release, waiting = Event(), Event(), Event()
     calls = []
 
     def member(*args, **kwargs):
@@ -149,12 +149,24 @@ def test_another_users_concurrent_verification_cannot_suppress_initial_claim_eli
         return {"roles": []}
 
     monkeypatch.setattr(support, "_discord_request", member)
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    oauth = app.extensions["discord_oauth"]
+    acquire = oauth.acquire_membership
+
+    def observe_gate():
+        result = acquire()
+        if result[1] == -1:
+            waiting.set()
+        return result
+
+    monkeypatch.setattr(oauth, "acquire_membership", observe_gate)
+    with ThreadPoolExecutor(max_workers=2) as executor:
         pending = executor.submit(client.get, "/api/people/ownership?ids=703")
         try:
             assert started.wait(5)
-            assert second.get("/api/people/ownership?ids=703").json["authorization"]["state"] == "verified"
+            other = executor.submit(second.get, "/api/people/ownership?ids=703")
+            assert waiting.wait(5)
         finally:
             release.set()
         result = pending.result(timeout=5).json
+        assert other.result(timeout=5).json["authorization"]["state"] == "verified"
     assert result["people"][0]["can_claim"] and result["authorization"]["valid_for_seconds"] > 0
