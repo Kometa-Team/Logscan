@@ -10,7 +10,7 @@ import pytest
 
 from logscan_web import people_sources
 from logscan_web.people_jobs import MAX_CANDIDATES, QA_CHECKS, JobError, encoded
-from test_people_jobs import FakeWorker, admit, digest, human, image_bytes, service as queue_service
+from test_people_jobs import FakeWorker, admit, digest, human, image_bytes, seed_job, service as queue_service
 
 
 @pytest.fixture
@@ -63,7 +63,7 @@ def test_four_rejected_photographs_and_success_use_only_one_execution_attempt(se
 def test_strict_source_rejects_discovery_and_returns_durable_quality_review(service):
     app, store, _ = service
     client, headers = human(app)
-    response = client.post("/api/people/tmdb-777/jobs", data={"source": (io.BytesIO(image_bytes()), "source.jpg"), "processing_mode": "strict_source"}, headers=headers)
+    response = seed_job(service, client, mode="strict_source")
     assert response.status_code == 201
     worker = FakeWorker(app, store)
     lease = worker.lease()

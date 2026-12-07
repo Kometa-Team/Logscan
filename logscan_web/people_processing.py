@@ -30,7 +30,7 @@ def import_tmdb_profile(person):
     """Only a profile resolved by the server's verified TMDb person lookup."""
     path = tmdb_image_path("https://image.tmdb.org/t/p/original" + str(person.get("profile_path") or ""))
     if not path:
-        raise JobError("No verified TMDb profile is available. Stage a JPEG or PNG instead.", 409)
+        raise JobError("No verified TMDb profile is available. Add a photograph on TMDb and try again after it appears.", 409)
     url = "https://image.tmdb.org/t/p/original" + path
     deadline = time.monotonic() + 15
     try:
@@ -211,7 +211,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "tmdb_id": person_id,
                     "name": name,
                     "claimant": owner,
-                    "source_readiness": "TMDb profile recorded; recheck required" if has_profile else "Upload or TMDb recheck required",
+                    "source_readiness": "TMDb profile recorded; recheck required" if has_profile else "No TMDb profile recorded; add a photograph on TMDb or recheck",
                     "job": job,
                 }
             )
@@ -241,14 +241,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         member = human(mutate=True)
         person_owner(person_id, member)
         person, _availability, _identity = verified(person_id)
-        if request.is_json:
-            if payload({"source"})["source"] != "tmdb":
-                raise JobError("Only server-resolved TMDb profiles may be imported.", 400)
-            data, origin = import_tmdb_profile(person), "tmdb"
-        else:
-            if set(request.files) != {"source"} or request.form or len(request.files.getlist("source")) != 1:
-                raise JobError("Stage one JPEG or PNG; URL and identity overrides are forbidden.", 400)
-            data, origin = upload("source"), "upload"
+        if not request.is_json or payload({"source"})["source"] != "tmdb":
+            raise JobError("Only photographs imported from TMDb are accepted. Add a photo on TMDb first.", 400)
+        data, origin = import_tmdb_profile(person), "tmdb"
         stage_id = stage(person_id, member, data, origin)
         return jsonify(stage_id=stage_id, sha256=digest(data), expires_in=STAGE_SECONDS), 201
 
@@ -306,11 +301,13 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 if not stage_id:
                     stage_id = stage(person_id, member, import_tmdb_profile(person), "tmdb")
                 source = stage_record(stage_id, person_id, member)
+                if source["origin"] != "tmdb" or not person.get("profile_path"):
+                    raise JobError("A current TMDb photograph is required. Add a photo on TMDb first.", 409)
                 with store.transaction(read=True) as db:
                     quality_result = db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND status='requires_review'", (person_id, source["sha"])).fetchone()
                 if quality_result:
                     raise JobError(
-                        "This exact source already requires quality review. Inspect its evidence and stage a different photograph; infrastructure retry cannot replace that result."
+                        "This exact source already requires quality review. Inspect its evidence and update the photograph on TMDb and review again; infrastructure retry cannot replace that result."
                     )
                 item = {
                     "tmdb_id": person_id,
@@ -383,6 +380,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 if person["name"] != item["name"] or identity != item["inventory"]:
                     raise JobError("Identity or canonical inventory changed after review. Review again.")
                 source = stage_record(item["stage_id"], person_id, member)
+                if source["origin"] != "tmdb" or not person.get("profile_path"):
+                    raise JobError("A current TMDb photograph is required. Add a photo on TMDb first.", 409)
                 if source["sha"] != item["sha"]:
                     raise JobError("The reviewed source identity changed.")
                 data = store.blob(source["sha"])
