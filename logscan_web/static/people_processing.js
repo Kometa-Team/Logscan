@@ -34,6 +34,7 @@
   let busy = false;
   let generation = 0;
   const selected = selection();
+  let pendingOwnership = null;
   const stages = new Map();
   const sourceModes = new Map();
   const selectedPaths = new Map();
@@ -124,18 +125,27 @@
   }
   function invalidate() { reviews = []; element("review-panel").hidden = true; }
   function filters() {
-    return new URLSearchParams({ q: element("query").value, claim: element("claim").value, status: element("status").value, source: element("source").value });
+    return new URLSearchParams({ q: element("query").value, claim: element("claim").value, ...(maintainer ? { status: element("status").value, source: element("source").value } : {}) });
   }
+  function inventoryPath() { return maintainer ? "/api/people/processing" : "/api/people/ownership/inventory"; }
   function sync() {
-    element("open").hidden = !maintainer;
-    panel.hidden = !member || !opened || (!individual && !maintainer);
+    element("open").hidden = !member;
+    element("open").textContent = maintainer ? "Processing Console" : "Manage claims";
+    element("title").textContent = maintainer || individual ? "Processing Console" : "Manage claims";
+    element("instructions").hidden = !maintainer && !individual;
+    panel.hidden = !member || !opened;
     element("filters").hidden = Boolean(individual);
-    element("views").hidden = Boolean(individual);
+    element("views").hidden = Boolean(individual) || !maintainer;
+    element("status-label").hidden = !maintainer;
+    element("source-label").hidden = !maintainer;
+    element("options").hidden = !maintainer && !individual;
+    element("review").hidden = !maintainer && !individual;
     element("controls").disabled = busy || !member;
     element("selection").hidden = Boolean(individual);
     element("prev").disabled = busy || Boolean(individual) || page <= 1;
     element("next").disabled = busy || Boolean(individual) || page >= totalPages;
-    ["review", "select-page", "select-all", "clear", "refresh"].forEach((id) => { element(id).disabled = busy || !member; });
+    ["review", "select-page", "select-all", "clear", "refresh", "claim-selected", "unclaim-selected"].forEach((id) => { element(id).disabled = busy || !member; });
+    ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = !member || Boolean(individual); element(id).disabled ||= !selected.ids().length; });
     element("submit").disabled = busy || !member || !reviews.some((review) => review.people.some((person) => person.eligible));
     panel.setAttribute("aria-busy", String(busy));
   }
@@ -312,23 +322,29 @@
       const title = node("label");
       if (!individual) {
         const checkbox = node("input"); checkbox.type = "checkbox"; checkbox.checked = selected.has(person.tmdb_id);
-        checkbox.addEventListener("change", () => { try { selected.toggle(person.tmdb_id, checkbox.checked); invalidate(); count(); } catch (error) { checkbox.checked = false; element("message").textContent = error.message; } });
+        checkbox.addEventListener("change", () => { try { selected.toggle(person.tmdb_id, checkbox.checked); invalidate(); count(); sync(); } catch (error) { checkbox.checked = false; element("message").textContent = error.message; } });
         title.append(checkbox);
       }
       title.append(node("strong", `${person.name} · TMDb ${person.tmdb_id}`));
-      card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"} · ${person.job?.status || "Not queued"}`));
+      card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${person.job?.status || "Not queued"}` : ""}`));
       if (!person.claimant) card.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
         const result = await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {});
         window.PeopleOwnership?.claimed?.(person.tmdb_id, result);
-        person.claimant = result.owner.name;
-        if (element("claim").value === "unclaimed") rows = rows.filter((row) => row.tmdb_id !== person.tmdb_id);
-        invalidate(); render();
+        invalidate(); await load();
       }));
-      card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
-      const advanced = node("details"); const picker = photoPicker(person);
-      advanced.append(node("summary", "Choose a TMDb photograph"), picker.section);
-      advanced.addEventListener("toggle", () => advanced.open ? picker.open() : undefined); card.append(advanced);
+      if (person.claimant && (person.is_owner || maintainer)) card.append(button(person.is_owner ? "Unclaim work" : "Release another user's claim", async () => {
+        const action = person.is_owner ? "unclaim" : "maintainer_unclaim";
+        const actionTitle = person.is_owner ? "Unclaim work" : "Release another user's claim";
+        if (!await window.ConfirmDialog.show({ title: actionTitle, message: `${actionTitle}: ${person.name}? Active processing jobs will not be cancelled.`, confirmText: actionTitle })) return;
+        await changeOwnership(action, [person.tmdb_id], person.is_owner ? undefined : person.claim_version);
+      }));
+      if (maintainer || individual) {
+        card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
+        const advanced = node("details"); const picker = photoPicker(person);
+        advanced.append(node("summary", "Choose a TMDb photograph"), picker.section);
+        advanced.addEventListener("toggle", () => advanced.open ? picker.open() : undefined); card.append(advanced);
+      }
       if (person.job) {
         const details = node("details"); details.append(node("summary", "Results and troubleshooting"));
         details.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
@@ -348,8 +364,8 @@
       element("message").textContent = "Stage an image or review the current TMDb profile before submitting your claimed work.";
     } else {
       const query = filters(); query.set("page", page);
-      const data = await api(`/api/people/processing?${query}`);
-      if (current !== generation || !member || !maintainer) return;
+      const data = await api(`${inventoryPath()}?${query}`);
+      if (current !== generation || !member) return;
       rows = data.people; totalPages = data.total_pages;
       activeCountQuery = query.toString();
       showCounts(data.counts);
@@ -359,7 +375,7 @@
       }
       element("unclaimed").setAttribute("aria-pressed", String(showingUnclaimed));
       scheduleCounts();
-      element("message").textContent = `${data.total} requests${data.paused ? " · Queue paused" : ""}. Eligibility is checked at review and submission.`;
+      element("message").textContent = maintainer ? `${data.total} requests${data.paused ? " · Queue paused" : ""}. Eligibility is checked at review and submission.` : `${data.total} requests. Select requests to manage claims.`;
     }
     render();
   }
@@ -406,7 +422,26 @@
     invalidate(); selected.clear(); await load();
     element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
   }
-  element("open").addEventListener("click", () => run(async () => { if (!maintainer) return; individual = null; opened = true; sync(); await load(); panel.scrollIntoView({ block: "start", behavior: "smooth" }); }));
+  async function changeOwnership(action, ids, expected) {
+    const operation = { ids, action, ...(expected ? { expected_claimed_at: expected } : {}) };
+    const signature = JSON.stringify(operation);
+    if (!pendingOwnership || pendingOwnership.signature !== signature) pendingOwnership = { signature, key: crypto.randomUUID().replaceAll("-", "") };
+    const result = await post("/api/people/ownership/batch", { ...operation, idempotency_key: pendingOwnership.key });
+    pendingOwnership = null;
+    invalidate();
+    if (individual) { individual = null; opened = false; rows = []; sync(); }
+    else await load();
+    element("message").textContent = result.people.map((person) => `TMDb ${person.tmdb_id}: ${person.error || (person.changed ? "Updated" : "Already claimed")}`).join(" · ");
+    window.PeopleOwnership?.retry?.();
+  }
+  async function changeSelected(action) {
+    const ids = selected.ids();
+    if (!ids.length) throw new Error("Select at least one request.");
+    const title = action === "claim" ? "Claim selected" : "Unclaim selected";
+    if (!await window.ConfirmDialog.show({ title, message: `${title}: ${ids.length} requests? Only eligible requests will change. Active jobs will not be cancelled.`, confirmText: title })) return;
+    await changeOwnership(action, ids);
+  }
+  element("open").addEventListener("click", () => run(async () => { if (!member) return; individual = null; opened = true; sync(); await load(); panel.scrollIntoView({ block: "start", behavior: "smooth" }); }));
   element("close").addEventListener("click", () => { opened = false; ++generation; scheduleCounts(); sync(); });
   element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); invalidate(); await load(); }); });
   for (const [id, status] of statusViews) {
@@ -426,18 +461,22 @@
   element("next").addEventListener("click", () => run(async () => { page = Math.min(totalPages, page + 1); await load(); }));
   element("refresh").addEventListener("click", () => run(load));
   element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); render(); }));
-  element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`/api/people/processing?${query}`); selected.add(data.ids); invalidate(); render(); }));
+  element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`${inventoryPath()}?${query}`); selected.add(data.ids); invalidate(); render(); }));
   element("clear").addEventListener("click", () => { selected.clear(); invalidate(); render(); });
+  element("claim-selected").addEventListener("click", () => run(() => changeSelected("claim")));
+  element("unclaim-selected").addEventListener("click", () => run(() => changeSelected("unclaim")));
   element("review").addEventListener("click", () => run(reviewSelected));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });
   element("submit").addEventListener("click", () => run(submitReviewed));
   element("back").addEventListener("click", () => { invalidate(); sync(); });
   window.PeopleProcessing = {
     authorization(value) {
+      const previouslyMaintainer = maintainer;
       member = value.state === "verified" && Boolean(value.contributor);
       maintainer = member && Boolean(value.maintainer);
+      if (previouslyMaintainer && !maintainer) { ++generation; opened = false; rows = []; selected.clear(); invalidate(); }
       if (!member) ++generation;
-      if (!maintainer && !individual) panel.hidden = true;
+      if (!member) panel.hidden = true;
       if (!member || !maintainer) scheduleCounts();
       sync();
     },

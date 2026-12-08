@@ -203,9 +203,69 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         if row:
             raise JobError("An active job or a completed result awaiting rejection already exists.")
 
+    @blueprint.post("/api/people/ownership/batch")
+    def change_ownership():
+        member = human(mutate=True)
+        value = request.get_json(silent=True)
+        if not isinstance(value, dict) or set(value) not in ({"ids", "action", "idempotency_key"}, {"ids", "action", "idempotency_key", "expected_claimed_at"}):
+            raise JobError("Provide the documented ownership fields.", 400)
+        ids, action, key = value["ids"], value["action"], value["idempotency_key"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_SELECTION or any(type(i) is not int or not 0 < i < 2**31 for i in ids) or len(set(ids)) != len(ids):
+            raise JobError("Select between 1 and 100 distinct requests.", 400)
+        if not isinstance(action, str) or action not in {"claim", "unclaim", "maintainer_unclaim"} or not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
+            raise JobError("Invalid ownership action or request key.", 400)
+        expected = value.get("expected_claimed_at")
+        if action == "maintainer_unclaim":
+            if not member.get("maintainer"):
+                abort(403)
+            if len(ids) != 1 or not isinstance(expected, str) or not expected or len(expected) > 64:
+                raise JobError("Review one exact claim before releasing it.", 400)
+        elif "expected_claimed_at" in value:
+            raise JobError("Unexpected claim binding.", 400)
+        try:
+            results = store.people.change_ownership(ids, member, action, key, expected=expected)
+        except ValueError as error:
+            raise JobError(str(error), 409) from None
+        return jsonify(people=results)
+
+    @blueprint.get("/api/people/ownership/inventory")
+    def ownership_inventory():
+        member = human()
+        allowed = {"q", "claim", "page", "select_all"}
+        if set(request.args) - allowed or any(len(request.args.getlist(key)) != 1 for key in request.args):
+            raise JobError("Unsupported ownership filter.", 400)
+        query, claim = request.args.get("q", "").strip().casefold(), request.args.get("claim", "all")
+        try:
+            page = int(request.args.get("page", "1"))
+            if len(query) > 100 or claim not in {"all", "claimed", "unclaimed"} or not 1 <= page <= 100000 or request.args.get("select_all", "0") not in {"0", "1"}:
+                raise ValueError()
+        except ValueError:
+            raise JobError("Invalid ownership filter.", 400) from None
+        with store.transaction(read=True) as db:
+            claims = {row["tmdb_id"]: row for row in db.execute("SELECT tmdb_id,discord_id,name FROM people_claims")}
+        candidates, seen = [], set()
+        for person in store.people.list():
+            person_id = person.get("tmdb_id")
+            if type(person_id) is not int or not 0 < person_id < 2**31 or person_id in seen:
+                continue
+            seen.add(person_id)
+            owner = claims.get(person_id)
+            name = person.get("name") or f"TMDb {person_id}"
+            if query not in f"{name} {person_id} {owner['name'] if owner else ''}".casefold():
+                continue
+            if (claim == "claimed" and not owner) or (claim == "unclaimed" and owner):
+                continue
+            candidates.append({"tmdb_id": person_id, "name": name, "claimant": owner["name"] if owner else None, "is_owner": bool(owner and owner["discord_id"] == member["id"])})
+        candidates.sort(key=lambda item: (item["name"].casefold(), item["tmdb_id"]))
+        if request.args.get("select_all") == "1":
+            if len(candidates) > MAX_SELECTION:
+                raise JobError(f"Narrow the filter to at most {MAX_SELECTION} requests before selecting all.", 413)
+            return jsonify(ids=[item["tmdb_id"] for item in candidates], total=len(candidates))
+        return jsonify(people=candidates[(page - 1) * 25 : page * 25], total=len(candidates), page=page, total_pages=max(1, (len(candidates) + 24) // 25))
+
     @blueprint.get("/api/people/processing")
     def processing_inventory():
-        maintainer()
+        member = maintainer()
         allowed = {"q", "status", "claim", "source", "page", "select_all"}
         if set(request.args) - allowed or any(len(request.args.getlist(key)) != 1 for key in request.args):
             raise JobError("Unsupported processing filter.", 400)
@@ -227,7 +287,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         except ValueError:
             raise JobError("Invalid processing page.", 400) from None
         with store.transaction(read=True) as db:
-            claims = {row["tmdb_id"]: row["name"] for row in db.execute("SELECT tmdb_id,name FROM people_claims")}
+            claims = {row["tmdb_id"]: row for row in db.execute("SELECT tmdb_id,discord_id,name,claimed_at FROM people_claims")}
             rows = db.execute(
                 "SELECT j.*,s.name AS submitter_name,s.owner_name, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id ORDER BY j.created DESC"
             ).fetchall()
@@ -243,7 +303,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             if type(person_id) is not int or person_id <= 0 or person_id in seen:
                 continue
             seen.add(person_id)
-            owner = claims.get(person_id)
+            claim_row = claims.get(person_id)
+            owner = claim_row["name"] if claim_row else None
             job = latest.get(person_id)
             has_profile = bool(person.get("tmdb_profile_path"))
             status = job["status"] if job else "Not queued"
@@ -268,6 +329,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "tmdb_id": person_id,
                     "name": name,
                     "claimant": owner,
+                    "is_owner": bool(claim_row and claim_row["discord_id"] == member["id"]),
+                    "claim_version": claim_row["claimed_at"] if claim_row else None,
                     "source_readiness": (
                         "TMDb profile recorded; recheck required" if has_profile else "No profile photo recorded here; check the TMDb photograph picker for available photos"
                     ),

@@ -31,6 +31,7 @@ function harness(responses) {
     show: (data) => sandbox.window.PeopleOwnership.show(data),
     failure: (state) => sandbox.window.PeopleOwnership.failure(state),
     claimed: (id, data) => sandbox.window.PeopleOwnership.claimed(id, data),
+    unclaimed: (id) => sandbox.window.PeopleOwnership.unclaimed(id),
     settle: () => new Promise(setImmediate),
     latest: () => renders.at(-1),
     reloads: () => reloads,
@@ -88,6 +89,18 @@ test("a slower ownership response cannot overwrite a claim completed while it wa
   assert.equal(h.latest().people[0].is_owner, true);
   assert.equal(h.latest().people[0].can_claim, false);
   assert.equal(h.calls.length, 2);
+});
+
+test("a slower ownership response cannot restore a released claim", async () => {
+  let resolve;
+  const owned = { people: [{ tmdb_id: 703, ownership_visible: true, owner: { name: "Member" }, is_owner: true }], authorization: verified().authorization };
+  const h = harness([owned, new Promise((done) => { resolve = done; })]);
+  h.show(page()); await h.settle();
+  const checking = h.retry.click(); h.unclaimed(703);
+  resolve(owned); await checking; await h.settle();
+  assert.equal(h.latest().people[0].is_owner, false);
+  assert.equal(h.latest().people[0].can_claim, true);
+  assert.equal(h.latest().people[0].owner, null);
 });
 
 test("slow authorization leaves inventory responsive, then reveals claims without a manual poster refresh", async () => {

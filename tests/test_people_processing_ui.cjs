@@ -44,6 +44,41 @@ const listed = { people: [person], total: 1, total_pages: 1, paused: false };
 const reviewed = { review_id: "a".repeat(32), people: [{ ...person, eligible: true, stage_id: "b".repeat(32), sha256: "c".repeat(64), origin: "tmdb", inventory: { primary: { status: "missing" }, transparent: { status: "missing" } } }] };
 function all(element) { return [element, ...element.children.flatMap(all)]; }
 
+test("bulk ownership confirms selection, preserves partial results and retries the same key", async () => {
+  let attempts = 0;
+  const h = harness((path) => {
+    if (path.endsWith("/ownership/batch")) {
+      if (++attempts === 1) throw new Error("network lost");
+      return { people: [{ tmdb_id: 777, changed: true }, { tmdb_id: 778, error: "Already claimed" }] };
+    }
+    return path.includes("select_all=1") ? { ids: [777, 778] } : listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all");
+  let confirmation;
+  h.context.window.ConfirmDialog.show = async (value) => { confirmation = value; return true; };
+  await h.click("claim-selected");
+  assert.match(confirmation.message, /2 requests/);
+  assert.match(h.get("message").textContent, /network lost/);
+  await h.click("claim-selected");
+  const calls = h.calls.filter((call) => call.path.endsWith("/ownership/batch"));
+  assert.equal(calls[0].options.body, calls[1].options.body);
+  assert.match(h.get("message").textContent, /TMDb 777: Updated.*TMDb 778: Already claimed/);
+  assert.equal(h.get("count").textContent, "2 selected");
+  await h.click("clear"); assert.equal(h.get("count").textContent, "0 selected");
+});
+
+test("maintainer release is a separate confirmed version-bound action", async () => {
+  const h = harness((path) => path.endsWith("/ownership/batch") ? { people: [{ tmdb_id: 777, changed: true }] } : { ...listed, people: [{ ...person, claimant: "Other", is_owner: false, claim_version: "v1" }] });
+  h.ui.authorization(verified); await h.click("open");
+  const button = all(h.get("rows")).find((item) => item.textContent === "Release another user's claim");
+  h.context.window.ConfirmDialog.show = async () => false;
+  await button.events.click(); assert.equal(h.calls.some((call) => call.path.endsWith("/ownership/batch")), false);
+  h.context.window.ConfirmDialog.show = async () => true;
+  await button.events.click();
+  const body = JSON.parse(h.calls.find((call) => call.path.endsWith("/ownership/batch")).options.body);
+  assert.equal(body.action, "maintainer_unclaim"); assert.equal(body.expected_claimed_at, "v1");
+});
+
 test("selection spans pages, supports single/multiple selection, and fails atomically at its cap", () => {
   const { model } = harness();
   const selected = model.selection();
@@ -56,9 +91,9 @@ test("selection spans pages, supports single/multiple selection, and fails atomi
   selected.clear(); assert.equal(selected.ids().length, 0);
 });
 
-test("anonymous, Contributor and failed verification never expose the Maintainer console", async () => {
+test("anonymous and failed verification never expose ownership controls", async () => {
   const h = harness(() => listed);
-  for (const value of [{ state: "anonymous" }, { state: "service_unavailable" }, { state: "membership_denied" }, { ...verified, maintainer: false }]) {
+  for (const value of [{ state: "anonymous" }, { state: "service_unavailable" }, { state: "membership_denied" }]) {
     h.ui.authorization(value);
     assert.equal(h.get("open").hidden, true);
     await h.click("open");
@@ -69,6 +104,18 @@ test("anonymous, Contributor and failed verification never expose the Maintainer
   assert.equal(h.get("console").hidden, false);
   h.ui.authorization({ ...verified, maintainer: false });
   assert.equal(h.get("console").hidden, true);
+});
+
+test("contributors can manage bulk claims without the Maintainer processing console", async () => {
+  const h = harness((path) => path.includes("select_all=1") ? { ids: [777, 778], total: 2 } : listed);
+  h.ui.authorization({ ...verified, maintainer: false });
+  assert.equal(h.get("open").textContent, "Manage claims");
+  await h.click("open");
+  assert.equal(h.get("review").hidden, true); assert.equal(h.get("views").hidden, true); assert.equal(h.get("options").hidden, true);
+  assert.match(h.calls.at(-1).path, /^\/api\/people\/ownership\/inventory\?/);
+  await h.click("select-all"); assert.equal(h.get("count").textContent, "2 selected");
+  assert.equal(h.get("claim-selected").hidden, false); assert.equal(h.get("unclaim-selected").hidden, false);
+  assert.equal(h.calls.some((call) => call.path.startsWith("/api/people/processing?")), false);
 });
 
 test("select-all uses the full server-filtered result, not just the visible page", async () => {
@@ -93,7 +140,7 @@ test("ready and unclaimed views are explicit and claiming requires confirmation"
   h.context.window.ConfirmDialog.show = async () => true;
   await claim.events.click();
   assert.ok(h.calls.some((call) => call.path === "/api/people/tmdb-777/claim" && call.options.headers["X-CSRF-Token"] === "csrf-fixture"));
-  assert.equal(h.calls.at(-1).path, "/api/people/tmdb-777/claim");
+  assert.match(h.calls.at(-1).path, /^\/api\/people\/processing\?/);
   await h.click("ready");
   assert.match(h.calls.at(-1).path, /claim=all&status=Ready\+to\+process/);
 });

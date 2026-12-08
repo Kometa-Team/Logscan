@@ -749,6 +749,7 @@ class PeopleStore:
             "CREATE TABLE IF NOT EXISTS people_ownership_history (sequence INTEGER PRIMARY KEY, tmdb_id INTEGER NOT NULL, discord_id TEXT NOT NULL, name TEXT NOT NULL, occurred_at TEXT NOT NULL, source TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_submission_events (sequence INTEGER PRIMARY KEY, tmdb_id INTEGER NOT NULL, request_json TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_json_pending (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_ownership_batches (id TEXT PRIMARY KEY, actor TEXT NOT NULL, payload TEXT NOT NULL, outcome TEXT NOT NULL)",
         ):
             connection.execute(statement)
         for table in ("people_ownership_history", "people_submission_events"):
@@ -796,7 +797,7 @@ class PeopleStore:
         return result
 
     def claim(self, person_key: str, actor: dict) -> dict:
-        """Only unclaimed -> claimed; no release/reassignment operation exists."""
+        """Atomically claim unclaimed work without transferring an existing claim."""
         with self.transactions._transaction() as connection:
             self._recover_projection(connection)
             person = next((item for item in self._read() if item["key"] == person_key or person_key == f"tmdb-{item.get('tmdb_id')}"), None)
@@ -809,6 +810,49 @@ class PeopleStore:
             if owner[0] != actor["id"]:
                 raise ValueError("This work is already claimed. Refresh People to see its owner.")
             return {"id": owner[0], "name": owner[1], "claimed_at": owner[2]}
+
+    def change_ownership(self, ids, actor, action, key, *, expected=None):
+        """Apply a bounded, replay-safe batch under the admission write lock."""
+        payload = json.dumps({"ids": ids, "action": action, "expected": expected}, sort_keys=True, separators=(",", ":"))
+        with self.transactions._transaction() as connection:
+            self._recover_projection(connection)
+            prior = connection.execute("SELECT actor,payload,outcome FROM people_ownership_batches WHERE id=?", (key,)).fetchone()
+            if prior:
+                if prior[:2] != (actor["id"], payload):
+                    raise ValueError("This request key is bound to another operation.")
+                return json.loads(prior[2])
+            present = {item.get("tmdb_id") for item in self._read()}
+            has_jobs = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='people_jobs'").fetchone()
+            results = []
+            for person_id in ids:
+                row = connection.execute("SELECT discord_id,name,claimed_at FROM people_claims WHERE tmdb_id=?", (person_id,)).fetchone()
+                result = {"tmdb_id": person_id}
+                if person_id not in present:
+                    result.update(status=404, error="Request not found.")
+                elif action == "claim":
+                    if row and row[0] != actor["id"]:
+                        result.update(status=409, error="This work is already claimed.")
+                    else:
+                        self._claim(connection, person_id, actor, "claim")
+                        result.update(status=200, changed=not bool(row))
+                elif not row:
+                    result.update(status=409, error="This work is no longer claimed.")
+                elif action == "unclaim" and row[0] != actor["id"]:
+                    result.update(status=403, error="Only the owner can unclaim this work.")
+                elif action == "maintainer_unclaim" and (not actor.get("maintainer") or expected != row[2]):
+                    result.update(status=409, error="The claim changed or is not authorized. Refresh and review it again.")
+                elif has_jobs and connection.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND status IN ('queued','leased') LIMIT 1", (person_id,)).fetchone():
+                    result.update(status=409, error="An active processing job must finish or be cancelled before unclaiming.")
+                else:
+                    connection.execute("DELETE FROM people_claims WHERE tmdb_id=?", (person_id,))
+                    connection.execute(
+                        "INSERT INTO people_ownership_history VALUES (NULL, ?, ?, ?, ?, ?)",
+                        (person_id, actor["id"], actor["name"], datetime.now(UTC).isoformat(), action),
+                    )
+                    result.update(status=200, changed=True)
+                results.append(result)
+            connection.execute("INSERT INTO people_ownership_batches VALUES (?,?,?,?)", (key, actor["id"], payload, json.dumps(results)))
+            return results
 
     def allow_lookup(self, actor: str, action: str, limit: int, window: int) -> bool:
         """Bound public TMDb traffic across workers without storing visitor addresses."""
