@@ -15,6 +15,8 @@
   let pending = false;
   let activeSignature = null;
   let claimVersion = 0;
+  let processingAuthorizationKey = null;
+  let processingTarget = null;
   const recentClaims = new Map();
 
   function cooldown(state) {
@@ -27,7 +29,12 @@
   function render() {
     if (stopped) return;
     updatePeopleAuthorization(authorization);
-    window.PeopleProcessing?.authorization(authorization);
+    const processing = window.PeopleProcessing;
+    const key = JSON.stringify([authorization.state, Boolean(authorization.contributor), Boolean(authorization.maintainer)]);
+    if (processing && (processing !== processingTarget || key !== processingAuthorizationKey)) {
+      processing.authorization(authorization);
+      processingTarget = processing; processingAuthorizationKey = key;
+    }
     if (!page) {
       if (authorization.state === "verified") loadPeoplePage();
       return;
@@ -78,7 +85,7 @@
           if (change.version <= requestClaimVersion) recentClaims.delete(id);
         }
         // Subtract the entire round trip. A cached server result must never
-        // gain another 60 seconds simply because a browser received it later.
+        // gain additional time simply because a browser received it later.
         const lifetime = Math.max(0, Math.min(60000, (Number(authorization.valid_for_seconds) || 0) * 1000) - (Date.now() - started));
         verifiedUntil = Date.now() + lifetime;
         if (!lifetime) authorization = { state: "verifying", message: "Refreshing expired ownership verification…" };

@@ -1,6 +1,7 @@
 """Safe diagnostic states do not replace current server-side authorization."""
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from urllib.error import HTTPError, URLError
@@ -196,6 +197,84 @@ def test_display_polls_and_claim_share_non_sliding_verification_across_processes
         cookie.update(saved)
     assert third.get("/api/people/ownership?ids=777").json["authorization"]["state"] == "verified"
     assert len(calls) == 2
+
+
+def test_valid_display_cache_is_reused_during_other_users_discord_cooldown(service, monkeypatch):
+    _, create, root, _ = service
+    PeopleStore(root).upsert({"key": "tmdb-777", "tmdb_id": 777, "name": "Person"})
+    app = create()
+    client, _ = visitor(app, {"id": "111", "username": "Member"})
+    other, _ = visitor(app, {"id": "222", "username": "Other"})
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+    first = client.get("/api/people/ownership?ids=777").json["authorization"]
+    assert first["state"] == "verified" and 0 < first["valid_for_seconds"] <= 60
+    oauth = app.extensions["discord_oauth"]
+    with oauth.store._transaction() as db:
+        expiry = db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0]
+        db.execute("UPDATE discord_membership_gate SET retry_at=? WHERE id=1", (time.time() + 268,))
+    cached = client.get("/api/people/ownership?ids=777").json["authorization"]
+    assert cached["state"] == "verified"
+    assert 0 < cached["valid_for_seconds"] <= first["valid_for_seconds"]
+    denied = other.get("/api/people/ownership?ids=777").json["authorization"]
+    assert denied["state"] == "rate_limited" and 1 <= denied["retry_after"] <= 268
+    assert len(calls) == 1
+    with oauth.store._transaction() as db:
+        assert db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0] == expiry
+
+
+def test_changing_visible_people_reuses_same_verification_without_sliding(service, monkeypatch):
+    _, create, root, _ = service
+    store = PeopleStore(root)
+    for person_id in (777, 778, 779):
+        store.upsert({"key": f"tmdb-{person_id}", "tmdb_id": person_id, "name": "Person"})
+    app = create()
+    client, _ = visitor(app, {"id": "111", "username": "Member"})
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": []})
+    oauth = app.extensions["discord_oauth"]
+    for ids in ("777", "778,779", "779", "777,778"):
+        response = client.get(f"/api/people/ownership?ids={ids}").json
+        assert response["authorization"]["state"] == "verified"
+        assert len(response["people"]) == len(ids.split(","))
+        with oauth.store._transaction() as db:
+            expiry = db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0]
+        if ids == "777":
+            original_expiry = expiry
+        assert expiry == original_expiry
+    assert len(calls) == 1
+
+
+def test_concurrent_cache_arrival_cannot_extend_preview_past_original_expiry(service, monkeypatch):
+    _, create, root, _ = service
+    PeopleStore(root).upsert({"key": "tmdb-777", "tmdb_id": 777, "name": "Person"})
+    app = create()
+    client, _ = visitor(app, {"id": "111", "username": "Member"})
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: {"roles": []})
+    assert client.get("/api/people/ownership?ids=777").json["authorization"]["state"] == "verified"
+    oauth = app.extensions["discord_oauth"]
+    with client.session_transaction() as cookie:
+        sid = cookie["discord_oauth"]
+    with app.app_context():
+        grant = oauth.get(sid, app.config)
+        binding = support._claim_cache_binding(grant)
+        member = oauth.claim_verification(sid, binding)
+        oauth.save_claim_verification(sid, binding, time.time() + 4, member)
+    app.extensions["people_membership_preview"]["entries"].clear()
+    original = oauth.claim_verification
+    first = True
+
+    def concurrent_arrival(*args, **kwargs):
+        nonlocal first
+        if first:
+            first = False
+            return None
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(oauth, "claim_verification", concurrent_arrival)
+    authorization = client.get("/api/people/ownership?ids=777").json["authorization"]
+    assert authorization["state"] == "verified"
+    assert 0 < authorization["valid_for_seconds"] <= 4
 
 
 def test_concurrent_claims_share_one_verification(service, monkeypatch):

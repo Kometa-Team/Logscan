@@ -175,12 +175,6 @@ def people_display_member():
         return people_session_member()  # Existing typed, fail-closed diagnostics.
     if not grant or grant["refreshing"]:
         return people_session_member()
-    try:
-        remaining = _oauth_store().membership_cooldown()
-    except (sqlite3.Error, OSError):
-        return people_session_member()  # Preserve the existing fail-closed diagnostic.
-    if remaining > 0:
-        raise _membership_limited(remaining)
     # Reuse the shared, non-sliding verification for read-only polls as well.
     # Its original expiry bounds the preview and opted-in action authority.
     if grant.get("expires_at", 0) > time.time() + 30:
@@ -191,6 +185,12 @@ def people_display_member():
             g.people_display_cached = True
             g.people_display_deadline = time.monotonic() + max(0, expires - time.time())
             return member
+    try:
+        remaining = _oauth_store().membership_cooldown()
+    except (sqlite3.Error, OSError):
+        return people_session_member()  # Preserve the existing fail-closed diagnostic.
+    if remaining > 0:
+        raise _membership_limited(remaining)
     member = None
     if grant.get("expires_at", 0) <= time.time() + 30:
         member = people_session_member()
@@ -213,12 +213,19 @@ def people_display_member():
             g.people_display_deadline = cached[0]
             return cached[2]
     member = member or people_session_member(claim_cache=True)
+    # A concurrent request may have populated the shared non-sliding cache
+    # while this request waited. Never give that result a new preview lifetime.
+    current_grant = _oauth_store().get(session.get("discord_oauth"), current_app.config)
+    shared = None
+    if current_grant and not current_grant["refreshing"] and current_grant.get("expires_at", 0) > time.time() + 30:
+        shared = _oauth_store().claim_verification(session.get("discord_oauth"), _claim_cache_binding(current_grant), with_expiry=True)
     # Only successful verification is cached. Fresh checks invalidate the old
     # entry first, so a denial cannot leave a previously authorized preview.
     with preview["lock"]:
         # A slower read cannot restore a preview after a newer fresh denial.
         if preview["revisions"].get(reference) == g.people_preview_revision:
-            g.people_display_deadline = time.monotonic() + min(60, grant["expires_at"] - time.time() - 30)
+            remaining = max(0, shared[1] - time.time()) if shared else min(60, grant["expires_at"] - time.time() - 30)
+            g.people_display_deadline = time.monotonic() + max(0, remaining)
             preview["entries"][reference] = (g.people_display_deadline, identity, member)
             preview["entries"].move_to_end(reference)
             while len(preview["entries"]) > 128:
