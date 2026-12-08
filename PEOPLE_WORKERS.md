@@ -73,6 +73,109 @@ database and artifact backup taken before any exception jobs were admitted; olde
 versions do not understand exception jobs. Restoring a backup loses changes made
 after it, so review the operational impact before doing so.
 
+### Planned Logscan-first rollout on kometatest
+
+These commands are for an operator after review and merge, not automatic deployment.
+Replace `MERGE_SHA` with the reviewed follow-up PR's actual merge commit; a squash
+merge has a different SHA from its PR head. Confirm the configured Compose service
+is `logscan` and the configured scan store is local persistent storage. Keep the
+queue paused throughout the server update and worker replacement.
+
+```bash
+set -euo pipefail
+cd /opt/logscan
+compose=(docker compose --env-file /opt/logscan/.env -f /opt/logscan/compose.yml)
+test "$(git branch --show-current)" = main
+test "$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}')" = origin/main
+test -z "$(git status --porcelain)"
+git fetch origin main
+git merge-base --is-ancestor MERGE_SHA origin/main
+"${compose[@]}" exec -T logscan python -m flask --app logscan_web.app people_jobs queue-status --paused
+```
+
+Wait for the active attempt to finish. The following check must print `0` and
+exit successfully before stopping the container; if it does not, investigate
+the active or stale lease rather than revoking it or consuming another attempt.
+
+```bash
+"${compose[@]}" exec -T logscan python -c 'import os,sqlite3,pathlib,sys; p=pathlib.Path(os.environ.get("SCAN_STORE","/data/scans"),"dedup.sqlite3").resolve(); c=sqlite3.connect(p.as_uri()+"?mode=ro",uri=True); n=c.execute("SELECT count(*) FROM people_jobs WHERE status=\x27leased\x27").fetchone()[0]; print("leased jobs:",n); sys.exit(n != 0)'
+```
+
+Create a restricted backup outside the checkout and tag the current image before
+the update. The service is stopped while the complete scan store (including the
+SQLite database, WAL if present, and artifacts) is copied. The backup contains
+private data and the copied `.env` contains secrets; protect and retain it as such.
+The scan-store path below is read from the running container, not guessed from a
+host path. Ensure the backup destination has enough space.
+
+```bash
+umask 077
+backup_dir="/opt/logscan-backups/headchop-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$backup_dir/scans"
+container_id=$("${compose[@]}" ps -q logscan)
+test -n "$container_id"
+scan_dir=$("${compose[@]}" exec -T logscan python -c 'import os; p=os.environ.get("SCAN_STORE","/data/scans"); assert p.startswith("/") and p != "/"; print(p)' | tr -d '\r')
+old_image=$(docker inspect --format '{{.Image}}' "$container_id")
+old_tag=$(docker inspect --format '{{.Config.Image}}' "$container_id")
+case "$old_tag" in ''|sha256:*) echo 'Configured image tag unavailable; stop and investigate.' >&2; exit 1;; esac
+rollback_tag="logscan-headchop-rollback:$(date -u +%Y%m%d%H%M%S)"
+git rev-parse HEAD > "$backup_dir/git-sha"
+printf '%s\n' "$old_image" > "$backup_dir/image-id"
+printf '%s\n' "$old_tag" > "$backup_dir/image-tag"
+printf '%s\n' "$rollback_tag" > "$backup_dir/rollback-tag"
+docker image tag "$old_image" "$rollback_tag"
+cp -a /opt/logscan/.env /opt/logscan/compose.yml "$backup_dir/"
+"${compose[@]}" stop logscan
+docker cp -a "$container_id:$scan_dir/." "$backup_dir/scans/"
+logscan update
+```
+
+The normal updater pulls and rebuilds independently of the worker. Verify that
+the running checkout contains the reviewed merge and the migrated database is
+healthy; do not resume the queue if either check fails.
+
+```bash
+git merge-base --is-ancestor MERGE_SHA HEAD
+"${compose[@]}" exec -T logscan python -c 'import os,sqlite3,pathlib; p=pathlib.Path(os.environ.get("SCAN_STORE","/data/scans"),"dedup.sqlite3").resolve(); c=sqlite3.connect(p.as_uri()+"?mode=ro",uri=True); assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"; assert "override_of" in {r[1] for r in c.execute("PRAGMA table_info(people_jobs)")}; assert c.execute("SELECT 1 FROM sqlite_master WHERE type=\x27index\x27 AND name=\x27people_job_override_input\x27").fetchone(); assert c.execute("SELECT paused FROM people_queue_control WHERE id=1").fetchone()[0] == 1; print("integrity, migration and paused queue: OK")'
+```
+
+Only then switch the existing Unraid worker to the independently built and
+qualified image containing `fc8b4406f5a24930560c344d0e386c45755eceb8` using
+that deployment's own instructions. The current production worker deployment
+path and Compose service are not established by this repository; do not use the
+staging qualification Compose file as a production substitute. Confirm the
+worker identity and installed image, then explicitly grant that worker the new
+capability and resume the queue (replace `WORKER_ID` with the verified ID):
+
+```bash
+"${compose[@]}" exec -T logscan python -m flask --app logscan_web.app people_jobs worker-head-chop-override WORKER_ID --enabled
+"${compose[@]}" exec -T logscan python -m flask --app logscan_web.app people_jobs queue-status --running
+```
+
+If the server update fails, keep the queue paused. Preserve the stopped or failed
+container, the tagged previous image and the backup; investigate before retrying.
+If the migrated database is readable and **no** exception job was admitted, an
+operator can restore the previous image while retaining the paused database:
+
+```bash
+"${compose[@]}" exec -T logscan python -c 'import os,sqlite3,pathlib,sys; p=pathlib.Path(os.environ.get("SCAN_STORE","/data/scans"),"dedup.sqlite3").resolve(); c=sqlite3.connect(p.as_uri()+"?mode=ro",uri=True); n=c.execute("SELECT count(*) FROM people_jobs WHERE override_of IS NOT NULL").fetchone()[0]; print("exception jobs:",n); sys.exit(n != 0)'
+old_tag=$(cat "$backup_dir/image-tag")
+rollback_tag=$(cat "$backup_dir/rollback-tag")
+docker image tag "$rollback_tag" "$old_tag"
+"${compose[@]}" up -d --no-deps --no-build --pull never logscan
+```
+
+This restores the image, not the Git checkout: do not run `logscan update` again
+until the checkout and intended version are reconciled. Verify the old service
+and queue state before resuming. If the check cannot run or reports any exception
+job, stop and use the coordinated restore process below.
+
+After any exception job has been admitted, rolling back only the image is unsafe:
+the older server does not understand the new job/index semantics. A consistent
+database and artifact restore requires stopping the service and worker, restoring
+the pre-update snapshot, and accepting the loss of all post-backup data. Plan and
+authorize that recovery explicitly; do not overwrite production data blindly.
+
 ## Admission and transport
 
 A claimant or Maintainer reviews and submits through the People processing
