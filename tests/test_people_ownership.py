@@ -382,15 +382,15 @@ def test_legacy_metadata_upgrade_does_not_rewrite_requesters_or_claim(service):
 
 
 @pytest.mark.parametrize("action", ["check", "exclude", "flag"])
-def test_maintainer_controls_require_csrf_and_remain_functional(service, monkeypatch, action):
+def test_retired_maintainer_controls_are_not_available(service, monkeypatch, action):
     _, create, root, _ = service
     discovered(root)
     client, headers = visitor(create(), {"id": "111", "username": "Maintainer"})
     monkeypatch.setattr(support, "_discord_request", lambda *args, **kwargs: {"user": {"id": "111", "username": "Maintainer"}, "roles": ["54321"]})
     endpoint = f"/api/people/tmdb-777/{action}"
     payload = {"reason": "Needs review"} if action == "flag" else None
-    assert client.post(endpoint, json=payload).status_code == 403
-    assert client.post(endpoint, headers=headers, json=payload).status_code in {200, 204}
+    assert client.post(endpoint, json=payload).status_code == 404
+    assert client.post(endpoint, headers=headers, json=payload).status_code == 404
 
 
 def test_public_scan_page_and_cookie_do_not_expose_account_identity(service):

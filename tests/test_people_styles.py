@@ -898,13 +898,25 @@ def test_ambiguous_name_does_not_select_one_existing_identity(tmp_path):
     assert created and record["key"] == "name-shared" and len(store.list()) == 3
 
 
-def test_manual_missing_completion_survives_return_of_trending_source(service):
+def test_legacy_manual_completion_does_not_hide_missing_work(service):
     _state, create, root = service
     app = create()
     upload(app)
     PeopleStore(root).upsert({"key": "tmdb-909", "manually_completed": True})
     person = app.test_client().get("/api/people").json["people"][0]
-    assert person["sources"] == ["trending"]
+    assert "missing" in person["sources"]
+
+
+def test_legacy_flag_and_exclusion_files_do_not_hide_or_flag_requests(service):
+    _state, create, root = service
+    app = create()
+    upload(app)
+    (root / "popular_people_exclusions.json").write_text("[909]", encoding="utf-8")
+    (root / "popular_people_checked.json").write_text('{"909":"2099-01-01T00:00:00+00:00"}', encoding="utf-8")
+    (root / "popular_people_flags.json").write_text('{"909":{"reason":"old flag"}}', encoding="utf-8")
+    person = app.test_client().get("/api/people").json["people"][0]
+    assert person["tmdb_id"] == 909
+    assert "flag_reason" not in person
 
 
 def test_distinct_style_path_conventions(monkeypatch):
@@ -916,8 +928,8 @@ def test_distinct_style_path_conventions(monkeypatch):
     assert "bruce langley" in inventory
 
 
-@pytest.mark.parametrize("action", ["check", "exclude"])
-def test_manual_completion_and_exclusion_survive_later_upload_and_backfill(service, action, monkeypatch):
+@pytest.mark.parametrize("action", ["check", "exclude", "flag"])
+def test_retired_actions_do_not_remove_requests_during_later_backfill(service, action, monkeypatch):
     _state, create, root = service
     app = create()
     first = upload(app)
@@ -933,11 +945,11 @@ def test_manual_completion_and_exclusion_survive_later_upload_and_backfill(servi
             {"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": datetime.now(UTC).timestamp() + 3600},
         )
         csrf = session["people_csrf"]
-    assert client.post(f"/api/people/tmdb-909/{action}", headers={"X-CSRF-Token": csrf}).status_code == 204
+    assert client.post(f"/api/people/tmdb-909/{action}", headers={"X-CSRF-Token": csrf}).status_code == 404
     upload(app, poster_error("signature"))
     ScanStore(root).update_metadata(first["id"], analysis_version=8)
     app.extensions["backfill_scan_analysis"]()
-    assert client.get("/api/people").json["people"] == []
+    assert any(person["tmdb_id"] == 909 for person in client.get("/api/people").json["people"])
 
 
 def test_historical_reanalysis_enqueues_new_candidates_without_receipts_or_statistics_changes(service):

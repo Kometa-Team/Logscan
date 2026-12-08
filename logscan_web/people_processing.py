@@ -134,8 +134,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         if not owner or (owner[0] != member["id"] and not member["maintainer"]):
             raise JobError("This request needs a current claim and its owner or a Maintainer.", 403)
         record = next((item for item in store.people._read() if item.get("tmdb_id") == person_id), None)
-        if record is None or record.get("manually_completed"):
-            raise JobError("The canonical request is absent or already marked complete.")
+        if record is None:
+            raise JobError("The canonical request is absent.")
         return {"id": owner[0], "name": owner[1]}
 
     def verified(person_id, *, allow_replacement=False):
@@ -348,7 +348,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             cached_statuses = [cached_styles[kind].get("status") if isinstance(cached_styles.get(kind), dict) else None for kind in ("primary", "transparent")]
             cached_existing = person.get("people_image_status") == "complete" or cached_statuses == ["present", "present"]
             cached_partial = cached_statuses in (["present", "missing"], ["missing", "present"])
-            ready = bool(owner and (job is None or job.get("rejected")) and not person.get("manually_completed") and not cached_existing and not cached_partial)
+            ready = bool(owner and (job is None or job.get("rejected")) and not cached_existing and not cached_partial)
             if job and job.get("approval_integrity_failed"):
                 workflow = "Failed / Needs attention"
             elif job and not job.get("rejected"):
@@ -995,3 +995,35 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 (person_id,),
             ).fetchall()
         return jsonify(tmdb_id=person_id, claimant=owner["name"], jobs=[job_summary(row, owner["name"]) for row in rows])
+
+    def card_statuses(ids):
+        """Project only lifecycle state; use the same approval integrity checks as the console."""
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with store.transaction(read=True) as db:
+            rows = db.execute(
+                f"SELECT j.*, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected, "
+                f"EXISTS(SELECT 1 FROM people_result_approvals a WHERE a.job=j.id) AS approved "
+                f"FROM people_jobs j WHERE j.tmdb_id IN ({placeholders}) AND j.rowid=(SELECT latest.rowid FROM people_jobs latest "
+                "WHERE latest.tmdb_id=j.tmdb_id ORDER BY latest.created DESC,latest.rowid DESC LIMIT 1)",
+                ids,
+            ).fetchall()
+            statuses = {}
+            for row in rows:
+                status = row["status"]
+                if row["rejected"]:
+                    status = "rejected"
+                elif status == "processed" and row["approved"]:
+                    try:
+                        _, result = verified_approval_result(db, row["id"], verify_images=False)
+                        approval = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (row["id"],)).fetchone()
+                        if approval["revision"] != result["revision"] or approval["binding"] != encoded(result["approval_binding"]):
+                            raise JobError("Saved approval binding failed verification.")
+                        status = "approved"
+                    except (JobError, KeyError, ValueError, TypeError):
+                        status = "approval_integrity_failed"
+                statuses[row["tmdb_id"]] = status
+            return statuses
+
+    blueprint.card_statuses = card_statuses

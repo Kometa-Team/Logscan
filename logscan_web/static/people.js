@@ -10,7 +10,6 @@ const { googleImageSearchTile, imageCard, noImage } = window.PeopleImages;
 const query = new URLSearchParams(location.search);
 let tagQuery = query.get("tag") || "";
 const selectedTags = new Set(query.getAll("tags"));
-let actionsEnabled = false;
 let ownershipFilter = query.get("ownership") || "all";
 const page = Number(query.get("page")) || 1;
 
@@ -129,20 +128,6 @@ function updatePeopleAuthorization(authorization) {
   if (filter) [...filter.options].forEach((option) => { option.disabled = option.value !== "all" && authorization.state !== "verified"; });
 }
 
-async function runAction(person, action, card) {
-  const response = await fetch(`/api/people/${encodeURIComponent(person.person_key)}/${action}`, {
-    method: "POST", headers: { "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf },
-  });
-  if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    updatePeopleAuthorization(data.authorization);
-    if (data.authorization?.state === "rate_limited") window.PeopleOwnership?.failure(data.authorization);
-    return alert(`That person could not be ${action === "check" ? "marked complete" : "excluded"}.`);
-  }
-  card.remove();
-  if (!gallery.children.length) gallery.textContent = "No people match these filters.";
-}
-
 function styleAvailability(person) {
   const availability = document.createElement("details");
   availability.className = "people-variant-section people-style-availability";
@@ -167,6 +152,40 @@ function styleAvailability(person) {
     availability.append(summary, statuses);
   } else availability.hidden = true;
   return availability;
+}
+
+function workflowDisplay(person) {
+  const area = document.createElement("section");
+  area.className = "people-card-workflow";
+  area.setAttribute("aria-label", "Artwork workflow");
+  const existing = person.people_image_status === "complete";
+  const states = {
+    queued: ["Queued for worker", "Waiting for a worker.", 1],
+    leased: ["Processing", "Worker generating artwork.", 1],
+    requires_review: ["Requires QA intervention", "Review the quality findings.", 2],
+    processed: ["Awaiting human review", "Review processed artwork.", 2],
+    approved: ["Approved — awaiting publication", "Waiting for GitHub publication.", 3],
+    approval_integrity_failed: ["Approval needs attention", "Review the result and its integrity evidence.", 2],
+    dead: ["Processing failed", "Review the processing failure.", 1],
+    cancelled: ["Processing cancelled", "Review the cancelled job.", 1],
+    rejected: ["Result rejected", "Select a photograph and review the request again.", 1],
+  };
+  const fallback = existing ? ["Existing artwork available", "Review the existing GitHub artwork.", 3]
+    : !person.ownership_visible ? ["Sign in to view workflow", "Verify Discord membership to see ownership.", -1]
+      : !person.owner ? ["Unclaimed", person.can_claim ? "Claim work to begin." : "A request is needed before claiming.", 0]
+        : person.is_owner ? ["Claimed — awaiting processing", "Select a photograph and prepare processing.", 1]
+          : ["Claimed", "The claimant or a Maintainer can manage this request.", 0];
+  const [label, next, step] = states[person.processing_status] || fallback;
+  const heading = document.createElement("strong"); heading.textContent = label;
+  const explanation = document.createElement("p"); explanation.textContent = next;
+  const progress = document.createElement("ol"); progress.className = "people-card-workflow-steps";
+  ["Claim", "Process", "Review", "Publish"].forEach((name, index) => {
+    const item = document.createElement("li"); item.textContent = name;
+    if (index === step) item.setAttribute("aria-current", "step");
+    progress.append(item);
+  });
+  area.append(heading, explanation, progress);
+  return area;
 }
 
 function ownershipControls(person) {
@@ -212,7 +231,7 @@ function ownershipControls(person) {
     });
     area.append(unclaim);
   }
-  if (person.is_owner && person.tmdb_id && person.people_image_status !== "complete") {
+  if (person.is_owner && person.tmdb_id && (person.people_image_status !== "complete" || person.processing_status)) {
     const prepare = document.createElement("button");
     prepare.type = "button";
     prepare.className = "secondary-button";
@@ -220,6 +239,7 @@ function ownershipControls(person) {
       queued: "Queued for processing",
       leased: "Processing artwork",
       processed: "Review processed artwork",
+      approved: "Review approved artwork",
       requires_review: "Review required",
       dead: "Processing failed",
       cancelled: "Processing cancelled",
@@ -270,46 +290,6 @@ function addPerson(person, targetGallery = gallery, searchResult = false) {
   const card = document.createElement("article");
   card.className = "person-card";
   if (person.sources?.includes("missing")) card.classList.add("missing-kometa-person");
-  if (person.flag_reason) card.classList.add("flagged-person");
-
-  const controls = document.createElement("div");
-  controls.className = "person-controls";
-  const check = document.createElement("button");
-  check.className = "ok-person";
-  check.type = "button";
-  check.title = "Mark complete";
-  check.setAttribute("aria-label", `Mark ${person.name} complete`);
-  check.innerHTML = '<i class="fa-solid fa-check" aria-hidden="true"></i>';
-  check.addEventListener("click", () => runAction(person, "check", card));
-
-  const flag = document.createElement("button");
-  flag.className = "flag-person";
-  flag.type = "button";
-  flag.title = "Flag for review";
-  flag.setAttribute("aria-label", `Flag ${person.name} for review`);
-  flag.innerHTML = '<i class="fa-solid fa-flag" aria-hidden="true"></i>';
-  flag.disabled = !person.tmdb_id;
-  flag.addEventListener("click", async () => {
-    const reason = await window.FlagDialog.show(person.name);
-    if (!reason) return;
-    const response = await fetch(`/api/people/${encodeURIComponent(person.person_key)}/flag`, {
-      method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf }, body: JSON.stringify({ reason }),
-    });
-    if (!response.ok) return alert("That person could not be flagged.");
-    navigate(1);
-  });
-
-  const exclude = document.createElement("button");
-  exclude.className = "danger-button exclude-person";
-  exclude.type = "button";
-  exclude.title = "Exclude this person";
-  exclude.setAttribute("aria-label", `Exclude ${person.name}`);
-  exclude.innerHTML = '<i class="fa-solid fa-ban" aria-hidden="true"></i>';
-  exclude.addEventListener("click", () => runAction(person, "exclude", card));
-  controls.append(check, flag, exclude);
-  controls.hidden = searchResult || !actionsEnabled;
-  if (!controls.hidden) card.classList.add("has-person-controls");
-
   const heading = document.createElement("h2");
   if (person.tmdb_person_url) {
     const link = document.createElement("a");
@@ -392,13 +372,7 @@ function addPerson(person, targetGallery = gallery, searchResult = false) {
     variantSection.append(summary, window.PeopleImages.styleGallery(person));
   } else variantSection.hidden = true;
 
-  const flagReason = document.createElement("aside");
-  flagReason.className = "flag-reason";
-  if (person.flag_reason) {
-    const label = document.createElement("strong"); label.textContent = "Flag Reason";
-    flagReason.append(label, document.createTextNode(person.flag_reason));
-  } else flagReason.hidden = true;
-  card.append(controls, identity, detail, knownFor, guidance, flagReason, ownershipControls(person), images, styleAvailability(person), variantSection);
+  card.append(identity, detail, knownFor, guidance, workflowDisplay(person), ownershipControls(person), images, styleAvailability(person), variantSection);
   card.append(imageSearch);
   targetGallery.append(card);
   return card;
@@ -457,18 +431,13 @@ function renderPeoplePage({ people, page: currentPage, total: totalResults, tota
   const publicPeople = people.map((person) => Object.fromEntries(Object.entries(person).filter(([key]) => !ownershipKeys.includes(key))));
   const signature = JSON.stringify([publicPeople, currentPage, totalResults, totalPages, availableTags, !people.length && loading?.refreshing]);
   const accessSignature = JSON.stringify([people.map((person) => ownershipKeys.map((key) => person[key])), canManagePeople, authorization?.state]);
-  actionsEnabled = canManagePeople;
   if (signature === renderedPeople) {
     if (accessSignature === renderPeoplePage.accessSignature) return;
     renderPeoplePage.accessSignature = accessSignature;
     people.forEach((person, index) => {
       const card = gallery.children[index];
-      const controls = card?.querySelector(".person-controls");
-      if (controls) {
-        controls.hidden = !canManagePeople;
-        const preserveLayout = authorization?.state === "verifying" && card.classList.contains("has-person-controls");
-        card.classList.toggle("has-person-controls", Boolean(canManagePeople) || preserveLayout);
-      }
+      const oldWorkflow = card?.querySelector(".people-card-workflow");
+      if (oldWorkflow) oldWorkflow.replaceWith(workflowDisplay(person));
       const previous = card?.querySelector(".people-ownership");
       if (previous) {
         const replacement = ownershipControls(person);

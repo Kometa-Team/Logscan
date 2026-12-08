@@ -107,6 +107,7 @@ def completed_for_approval(console):
 def test_approval_is_durable_exact_and_publication_free(console):
     app, store, _, _ = console
     client, headers, job, result = completed_for_approval(console)
+    assert app.blueprints["people_jobs"].card_statuses([777])[777] == "processed"
     body = {"revision": result["revision"], "approval_binding": result["approval_binding"]}
     path = f"/api/people/jobs/{job}/approve"
     contributor, contributor_headers = login(app, "111")
@@ -118,6 +119,7 @@ def test_approval_is_durable_exact_and_publication_free(console):
         assert client.post(path, json={**body, "approval_binding": bad_binding}, headers=headers).status_code == 409
     approved = client.post(path, json=body, headers=headers)
     assert approved.json["approved"] and not approved.json["published"]
+    assert app.blueprints["people_jobs"].card_statuses([777])[777] == "approved"
     assert client.post(path, json=body, headers=headers).json == approved.json
     projection = client.get(f"/api/people/jobs/{job}/publication-ready")
     assert projection.status_code == 200 and projection.json["approval_binding"] == body["approval_binding"]
@@ -140,7 +142,7 @@ def test_approval_is_durable_exact_and_publication_free(console):
 
 
 def test_approval_and_projection_reject_changed_or_missing_artifacts(console):
-    _, store, _, _ = console
+    app, store, _, _ = console
     client, headers, job, result = completed_for_approval(console)
     body = {"revision": result["revision"], "approval_binding": result["approval_binding"]}
     output = store.root / result["outputs"]["transparent"]["sha256"]
@@ -151,6 +153,7 @@ def test_approval_and_projection_reject_changed_or_missing_artifacts(console):
     assert client.post(f"/api/people/jobs/{job}/approve", json=body, headers=headers).status_code == 200
     output.unlink()
     assert client.get(f"/api/people/jobs/{job}/publication-ready").status_code == 409
+    assert app.blueprints["people_jobs"].card_statuses([777])[777] == "approval_integrity_failed"
     inventory = client.get("/api/people/processing?status=Approved+%2F+Ready+to+publish").json
     assert inventory["total"] == 0 and inventory["counts"]["Failed / Needs attention"] == 1
 
