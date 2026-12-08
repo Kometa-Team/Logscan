@@ -163,6 +163,22 @@ def _reauthorize():
     raise PeopleAuthorizationError("Sign in with Discord again to verify your current Kometa membership.", 401)
 
 
+def people_cached_member():
+    """Read existing, bound authority only; background status reads never call Discord."""
+    sid = session.get("discord_oauth")
+    try:
+        grant = _oauth_store().get(sid, current_app.config) if sid else None
+        if grant and not grant["refreshing"] and grant.get("expires_at", 0) > time.time() + 30:
+            member = _oauth_store().claim_verification(sid, _claim_cache_binding(grant))
+            if member:
+                return member
+    except (CredentialStorageError, sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+        pass
+    error = PeopleAuthorizationError("Discord verification expired or is unavailable. Verify membership before refreshing status.", 503, "service_unavailable")
+    g.people_authorization_error = error
+    raise error
+
+
 def people_display_member():
     """Short-lived display authority for repository polls, NEVER mutations."""
     if request.method != "GET" or not (request.endpoint == "people_ownership" or (request.endpoint == "people" and request.args.get("background") == "1")):

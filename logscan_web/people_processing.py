@@ -114,8 +114,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 f"CREATE TRIGGER IF NOT EXISTS people_result_approvals_no_{operation.lower()} BEFORE {operation} ON people_result_approvals BEGIN SELECT RAISE(ABORT, 'People approvals are immutable'); END"
             )
 
-    def maintainer(*, mutate=False):
-        member = human(mutate=mutate)
+    def maintainer(*, mutate=False, cache_only=False):
+        member = human(mutate=mutate, **({"cache_only": True} if cache_only else {}))
         if not member["maintainer"]:
             abort(403)
         return member
@@ -283,8 +283,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
 
     @blueprint.get("/api/people/processing")
     def processing_inventory():
-        member = maintainer()
-        allowed = {"q", "status", "claim", "source", "page", "select_all"}
+        member = maintainer(cache_only=request.args.get("counts_only") == "1")
+        allowed = {"q", "status", "claim", "source", "page", "select_all", "counts_only"}
         if set(request.args) - allowed or any(len(request.args.getlist(key)) != 1 for key in request.args):
             raise JobError("Unsupported processing filter.", 400)
         query = request.args.get("q", "").strip().casefold()
@@ -300,7 +300,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             raise JobError("Invalid processing filter.", 400)
         try:
             page = int(request.args.get("page", "1"))
-            if not 1 <= page <= 100000 or request.args.get("select_all", "0") not in {"0", "1"}:
+            if not 1 <= page <= 100000 or request.args.get("select_all", "0") not in {"0", "1"} or request.args.get("counts_only", "0") not in {"0", "1"}:
                 raise ValueError()
         except ValueError:
             raise JobError("Invalid processing page.", 400) from None

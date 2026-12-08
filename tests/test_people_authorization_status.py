@@ -277,6 +277,22 @@ def test_concurrent_cache_arrival_cannot_extend_preview_past_original_expiry(ser
     assert 0 < authorization["valid_for_seconds"] <= 4
 
 
+def test_status_counts_never_start_discord_verification(service, monkeypatch):
+    _, create, root, _ = service
+    PeopleStore(root).upsert({"key": "tmdb-777", "tmdb_id": 777, "name": "Person"})
+    app = create()
+    client, _ = visitor(app, {"id": "111", "username": "Maintainer"})
+    calls = []
+    monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: calls.append(a[0]) or {"roles": ["54321"]})
+    assert client.get("/api/people/ownership?ids=777").json["authorization"]["state"] == "verified"
+    assert len(calls) == 1
+    assert client.get("/api/people/processing?counts_only=1").status_code == 200
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("UPDATE discord_claim_verification SET expires=0")
+    assert client.get("/api/people/processing?counts_only=1").status_code == 503
+    assert len(calls) == 1
+
+
 def test_concurrent_claims_share_one_verification(service, monkeypatch):
     _, create, root, _ = service
     store = PeopleStore(root)
