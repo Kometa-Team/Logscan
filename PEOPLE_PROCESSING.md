@@ -43,6 +43,14 @@ Claim, queue status and recorded-profile filters apply before pagination. There
 are 25 rows per page. Recorded profile/inventory data never proves present-day
 asset absence; Unknown stays Unknown until independently checked at review.
 
+Verified Contributors can open **Manage claims** to search and select requests
+across pages. Maintainers use the same selection controls in the console. Claim
+and unclaim actions report each result; unclaim affects only the current user's
+work. A Maintainer may separately confirm release of another user's exact claim.
+An active queued or leased job blocks release and is never cancelled by it.
+Ownership changes and their replay keys are recorded in SQLite, while existing
+job records and the append-only ownership history remain intact.
+
 Select individual requests, the current page or every filtered result across
 pages (at most 100; narrow the filter above that limit). Selection survives page
 changes. Changing filters clears selection. Admission requests contain at most

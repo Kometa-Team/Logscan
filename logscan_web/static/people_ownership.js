@@ -130,6 +130,13 @@
       recentClaims.set(id, { version: ++claimVersion, data: change });
       if (authorization.state === "verified") render();
     },
+    unclaimed(id) {
+      if (!["verified", "verifying"].includes(authorization.state) || Date.now() >= verifiedUntil || !receipt.has(id)) return;
+      const change = { owner: null, ownership_visible: true, can_claim: true, is_owner: false, processing_status: null };
+      receipt.set(id, { ...receipt.get(id), ...change });
+      recentClaims.set(id, { version: ++claimVersion, data: change });
+      if (authorization.state === "verified") render();
+    },
     retry: verify,
   };
 })();

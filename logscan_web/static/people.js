@@ -191,6 +191,27 @@ function ownershipControls(person) {
   if (person.is_owner) showOwned();
   else if (person.owner) label.textContent = `Claimed by ${person.owner.name}`;
   area.append(label);
+  if (person.is_owner && person.tmdb_id) {
+    const unclaim = document.createElement("button");
+    unclaim.type = "button"; unclaim.className = "secondary-button"; unclaim.textContent = "Unclaim work";
+    let key = null;
+    unclaim.addEventListener("click", async () => {
+      if (!await window.ConfirmDialog.show({ title: "Unclaim work", message: `Unclaim ${person.name}? An active processing job will not be cancelled.`, confirmText: "Unclaim work" })) return;
+      unclaim.disabled = true;
+      key ||= crypto.randomUUID().replaceAll("-", "");
+      try {
+        const response = await fetch("/api/people/ownership/batch", {
+          method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf },
+          body: JSON.stringify({ ids: [person.tmdb_id], action: "unclaim", idempotency_key: key }),
+        });
+        const data = await response.json();
+        key = null;
+        if (!response.ok || data.people?.[0]?.error) throw new Error(data.people?.[0]?.error || data.error || "Unable to unclaim work.");
+        window.PeopleOwnership?.unclaimed?.(person.tmdb_id);
+      } catch (error) { alert(error.message); unclaim.disabled = false; }
+    });
+    area.append(unclaim);
+  }
   if (person.is_owner && person.tmdb_id && person.people_image_status !== "complete") {
     const prepare = document.createElement("button");
     prepare.type = "button";

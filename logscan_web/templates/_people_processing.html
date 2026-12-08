@@ -1,7 +1,7 @@
 <button id="processing-open" type="button" class="secondary-button" hidden>Processing Console</button>
 <section id="processing-console" class="processing-console" aria-labelledby="processing-title" hidden>
   <div class="processing-toolbar"><h2 id="processing-title">Processing Console</h2><button id="processing-close" type="button" class="secondary-button">Close</button></div>
-  <p>Ready to process → Select requests → Review → Submit for processing</p>
+  <p id="processing-instructions">Ready to process → Select requests → Review → Submit for processing</p>
   <fieldset id="processing-controls">
   <div id="processing-views">
     <div class="processing-status-dashboard" role="group" aria-label="Filter requests by processing status">
@@ -21,8 +21,8 @@
     <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>
     <details><summary>Advanced filters</summary>
       <label>Claim<select id="processing-claim"><option value="all">All</option><option value="claimed">Claimed</option><option value="unclaimed">Unclaimed</option></select></label>
-      <label>View<select id="processing-status"><option selected>Ready to process</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option>Failed</option><option>Cancelled</option></select></label>
-      <label>Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
+      <label id="processing-status-label">View<select id="processing-status"><option selected>Ready to process</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option>Failed</option><option>Cancelled</option></select></label>
+      <label id="processing-source-label">Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
     </details>
     <button type="submit" class="secondary-button">Filter</button>
     <button id="processing-refresh" type="button" class="secondary-button">Refresh status</button>
@@ -32,11 +32,13 @@
     <button id="processing-select-page" type="button" class="secondary-button">Select page</button>
     <button id="processing-select-all" type="button" class="secondary-button">Select all filtered results</button>
     <button id="processing-clear" type="button" class="secondary-button">Clear selection</button>
+    <button id="processing-claim-selected" type="button" class="secondary-button">Claim selected</button>
+    <button id="processing-unclaim-selected" type="button" class="secondary-button">Unclaim selected</button>
     <output id="processing-count" aria-live="polite">0 selected</output>
   </div>
   <div id="processing-rows" class="processing-rows"></div>
   <nav class="processing-toolbar" aria-label="Processing pages"><button id="processing-prev" type="button" class="secondary-button">Previous</button><output id="processing-page"></output><button id="processing-next" type="button" class="secondary-button">Next</button></nav>
-  <details><summary>Advanced processing options</summary>
+  <details id="processing-options"><summary>Advanced processing options</summary>
     <label>Photograph policy<select id="processing-mode"><option value="automatic_recovery">Automatic recovery (default)</option><option value="strict_source">Strict source — never substitute</option></select></label>
     <p>Automatic recovery may use another verified TMDb photograph if quality checks fail. Strict source never substitutes.</p>
     <p>Selection is limited to 100, submitted in batches of 20. Eligibility is rechecked at review and submission. Results require separate approval and publication.</p>

@@ -780,8 +780,9 @@ test("claimed cards show the actual processing step and open individual review",
   for (const [status, label] of [[undefined, "Prepare artwork"], ["queued", "Queued for processing"], ["leased", "Processing artwork"], ["processed", "Review processed artwork"], ["requires_review", "Review required"], ["dead", "Processing failed"], ["cancelled", "Processing cancelled"]]) {
     const person = { tmdb_id: 777, ownership_visible: true, is_owner: true, processing_status: status };
     const area = h.sandbox.ownershipControls(person);
-    assert.equal(area.children[1].textContent, label);
-    area.children[1].events.click();
+    const prepare = area.children.find((child) => child.textContent === label);
+    assert.ok(prepare);
+    prepare.events.click();
     assert.equal(opened.at(-1), person);
   }
 });

@@ -93,6 +93,133 @@ def test_maintainer_dispatch_preserves_owner_and_records_dispatcher(console):
     assert client.get("/api/people/processing").json["people"][0]["job"]["status"] == "Completed"
 
 
+def ownership_batch(client, headers, ids, action, key=None, **extra):
+    return client.post("/api/people/ownership/batch", json={"ids": ids, "action": action, "idempotency_key": key or uuid.uuid4().hex, **extra}, headers=headers)
+
+
+def test_bulk_claim_unclaim_conflicts_and_idempotent_history(console):
+    app, store, _, _ = console
+    add_person(store, 778, owner=None)
+    add_person(store, 779, owner="222")
+    client, headers = login(app, "111")
+    key = uuid.uuid4().hex
+    first = ownership_batch(client, headers, [778, 779], "claim", key)
+    assert [(x["tmdb_id"], x["status"]) for x in first.json["people"]] == [(778, 200), (779, 409)]
+    assert ownership_batch(client, headers, [778, 779], "claim", key).json == first.json
+    released = ownership_batch(client, headers, [777, 778, 779], "unclaim")
+    assert [x["status"] for x in released.json["people"]] == [200, 200, 403]
+    assert ownership_batch(client, headers, [778, 779], "unclaim", key).status_code == 409
+    assert store.people.ownership([779])[779]["owner"]["id"] == "222"
+    assert [item["source"] for item in store.people.ownership([778])[778]["ownership_history"]] == ["claim", "unclaim"]
+
+
+def test_unclaim_replay_does_not_release_a_new_claim(console):
+    app, store, _, _ = console
+    client, headers = login(app, "111")
+    key = uuid.uuid4().hex
+    result = ownership_batch(client, headers, [777], "unclaim", key)
+    store.people.claim("tmdb-777", {"id": "222", "name": "New owner"})
+    assert ownership_batch(client, headers, [777], "unclaim", key).json == result.json
+    ownership = store.people.ownership([777])[777]
+    assert ownership["owner"]["id"] == "222"
+    assert [item["source"] for item in ownership["ownership_history"]] == ["claim", "unclaim", "claim"]
+
+
+def test_concurrent_bulk_claims_cannot_transfer_ownership(console):
+    _, store, _, _ = console
+    add_person(store, 778, owner=None)
+    barrier = Barrier(2)
+
+    def claim(identity):
+        barrier.wait(timeout=10)
+        return store.people.change_ownership([778], {"id": identity, "name": "Contributor"}, "claim", uuid.uuid4().hex)[0]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(claim, ["111", "222"]))
+    assert sorted(item["status"] for item in results) == [200, 409]
+    assert len(store.people.ownership([778])[778]["ownership_history"]) == 1
+
+
+def test_unclaim_racing_admission_never_leaves_an_active_job_without_its_claim(console):
+    _, store, availability, _ = console
+    actor = {"id": "111", "name": "Owner"}
+    barrier = Barrier(2)
+
+    def release():
+        barrier.wait(timeout=10)
+        return store.people.change_ownership([777], actor, "unclaim", uuid.uuid4().hex)[0]["status"]
+
+    def admit():
+        barrier.wait(timeout=10)
+        try:
+            store.admit({"id": 777, "name": "Verified Person"}, actor, image_bytes(), availability)
+            return 200
+        except JobError as error:
+            return error.status
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        release_result, admit_result = executor.submit(release), executor.submit(admit)
+        assert (release_result.result(), admit_result.result()) in {(200, 403), (409, 200)}
+    ownership = store.people.ownership([777])[777]["owner"]
+    assert bool(store.status(777)) == bool(ownership)
+
+
+def test_maintainer_release_binds_claim_and_records_actor(console):
+    app, store, _, _ = console
+    maintainer, headers = login(app)
+    original = store.people.ownership([777])[777]["owner"]
+    assert ownership_batch(maintainer, headers, [777], "unclaim").json["people"][0]["status"] == 403
+    assert ownership_batch(maintainer, headers, [777], "maintainer_unclaim", expected_claimed_at="old").json["people"][0]["status"] == 409
+    contributor, contributor_headers = login(app, "111")
+    assert ownership_batch(contributor, contributor_headers, [777], "maintainer_unclaim", expected_claimed_at=original["claimed_at"]).status_code == 403
+    assert ownership_batch(maintainer, headers, [777], "maintainer_unclaim", expected_claimed_at=original["claimed_at"]).json["people"][0]["changed"]
+    history = store.people.ownership([777])[777]["ownership_history"]
+    assert history[-1]["source"] == "maintainer_unclaim" and history[-1]["id"] == "999"
+
+
+@pytest.mark.parametrize("leased", [False, True])
+def test_unclaim_blocks_active_jobs_without_changing_job_or_history(console, leased):
+    app, store, _, _ = console
+    maintainer, headers = login(app)
+    assert submit(maintainer, headers, review(maintainer, headers)).json["people"][0]["status"] == "Queued"
+    if leased:
+        FakeWorker(app, store).lease()
+    before = store.status(777)
+    history = store.people.ownership([777])[777]["ownership_history"]
+    owner, owner_headers = login(app, "111")
+    result = ownership_batch(owner, owner_headers, [777], "unclaim")
+    assert result.json["people"][0]["status"] == 409
+    assert store.status(777) == before
+    assert store.people.ownership([777])[777]["ownership_history"] == history
+
+
+def test_ownership_batch_csrf_bounds_and_revoked_member(console):
+    app, _, _, state = console
+    client, headers = login(app, "111")
+    assert ownership_batch(client, {}, [777], "unclaim").status_code == 403
+    assert ownership_batch(client, headers, list(range(1, 102)), "claim").status_code == 400
+    assert ownership_batch(client, headers, [777, 777], "claim").status_code == 400
+    state["removed"].add("111")
+    with app.extensions["discord_oauth"].store._transaction() as db:
+        db.execute("DELETE FROM discord_claim_verification")
+    assert ownership_batch(client, headers, [777], "unclaim").status_code == 403
+
+
+def test_contributor_ownership_inventory_is_paginated_and_processing_stays_private(console):
+    app, store, _, _ = console
+    for person_id in range(800, 830):
+        add_person(store, person_id, owner=None)
+    client, _ = login(app, "111")
+    first = client.get("/api/people/ownership/inventory?claim=unclaimed&page=1").json
+    second = client.get("/api/people/ownership/inventory?claim=unclaimed&page=2").json
+    selected = client.get("/api/people/ownership/inventory?claim=unclaimed&select_all=1").json
+    assert first["total"] == selected["total"] == 30 and len(first["people"]) == 25 and len(second["people"]) == 5
+    assert set(selected["ids"]) == {item["tmdb_id"] for item in first["people"] + second["people"]}
+    assert all(set(item) == {"tmdb_id", "name", "claimant", "is_owner"} for item in first["people"])
+    assert client.get("/api/people/processing").status_code == 403
+    assert app.test_client().get("/api/people/ownership/inventory").status_code == 401
+
+
 def test_console_reuses_verification_for_filters_review_and_submission(console, monkeypatch):
     app, store, _, _ = console
     client, headers = login(app)
