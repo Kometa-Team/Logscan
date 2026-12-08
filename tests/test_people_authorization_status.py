@@ -138,7 +138,7 @@ def test_claim_cache_is_bound_to_session_and_does_not_authorize_maintenance(serv
     assert first.post("/api/people/tmdb-777/claim", json={}, headers=first_headers).status_code == 200
     assert second.post("/api/people/tmdb-778/claim", json={}, headers=second_headers).status_code == 200
     assert len(calls) == 2
-    assert first.post("/api/people/tmdb-777/check", headers=first_headers).status_code == 404
+    assert first.post("/api/people/tmdb-778/jobs", json={}, headers=first_headers).status_code == 403
     assert len(calls) == 3
     with first.session_transaction() as cookie:
         reference = app.extensions["discord_oauth"].reference(cookie["discord_oauth"])
@@ -333,7 +333,7 @@ def test_fresh_mutations_ignore_preview_and_invalidate_it_on_guild_removal(servi
     # Losing a Maintainer role immediately denies maintenance, even with a
     # cached Maintainer preview and the polling query supplied to the mutation.
     monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: {"roles": []})
-    assert client.post("/api/people/tmdb-777/check?background=1", headers=headers).status_code == 404  # Existing concealed-maintenance denial.
+    assert client.post("/api/people/tmdb-777/jobs?background=1", json={}, headers=headers).status_code == 403
     assert not app.extensions["people_membership_preview"]["entries"]
     client.get("/api/people?background=1")
     monkeypatch.setattr(support, "_discord_request", lambda *a, **kw: (_ for _ in ()).throw(HTTPError("https://discord.com", 404, "gone", {}, None)))
