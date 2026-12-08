@@ -57,9 +57,6 @@ from .storage import (
     AnonymousAnalyticsStore,
     PeopleStore,
     PopularPeopleCacheStore,
-    PopularPeopleCheckStore,
-    PopularPeopleExclusionStore,
-    PopularPeopleFlagStore,
     ScanStore,
     TMDbFindCacheStore,
     UsageStatsStore,
@@ -256,7 +253,6 @@ KOMETA_IMAGE_CACHE_SECONDS = 60 * 60
 KOMETA_IMAGE_RETRY_SECONDS = 5 * 60
 POPULAR_PEOPLE_CACHE_SECONDS = 24 * 60 * 60
 POPULAR_PEOPLE_LIMIT = 250
-POPULAR_PEOPLE_CHECK_SECONDS = 30 * 24 * 60 * 60
 AUTOMATED_TOP_PEOPLE_REQUESTER = {"name": "Automation", "id": "automation:top-250"}
 AUTOMATED_TOP_PEOPLE_TAG = "Automated Top 250"
 KOMETA_VERSION_CACHE_SECONDS = 60 * 60
@@ -442,9 +438,6 @@ def create_app() -> Flask:
     analytics = AnonymousAnalyticsStore(app.config["SCAN_STORE"])
     usage_stats.ensure_people_baseline(len(people_store.list()))
     analytics.import_legacy_baseline(usage_stats.snapshot())
-    popular_people_exclusions = PopularPeopleExclusionStore(app.config["SCAN_STORE"])
-    popular_people_checks = PopularPeopleCheckStore(app.config["SCAN_STORE"])
-    popular_people_flags = PopularPeopleFlagStore(app.config["SCAN_STORE"])
     popular_people_store = PopularPeopleCacheStore(app.config["SCAN_STORE"])
     tmdb_find_cache = TMDbFindCacheStore(app.config["SCAN_STORE"])
     app.register_blueprint(create_support_blueprint(store, RETENTION_SECONDS))
@@ -553,7 +546,7 @@ def create_app() -> Flask:
 
     def refresh_person_identity(record: dict) -> dict:
         lookup = record.get("tmdb_lookup") or {}
-        if record.get("tmdb_id") or record.get("manually_completed") or record.get("people_image_status") == "complete":
+        if record.get("tmdb_id") or record.get("people_image_status") == "complete":
             return record
         if lookup and (lookup.get("status") != "unavailable" or lookup.get("retry_at", 0) > time.time()):
             return record
@@ -825,23 +818,6 @@ def create_app() -> Flask:
                 people.append({**match, "imdb_id": imdb_id})
         return people
 
-    def order_popular_people(people: list[dict], flags: dict[int, dict[str, str]]) -> list[dict]:
-        """Keep StarMeter order ahead of the TMDb fill-in, then surface flags."""
-        return sorted(
-            people,
-            key=lambda person: (
-                person.get("starmeter_rank", POPULAR_PEOPLE_LIMIT),
-                person["id"] not in flags,
-            ),
-        )
-
-    def _filtered_popular_people(people: list[dict]) -> list[dict]:
-        excluded_ids = popular_people_exclusions.list()
-        checked_ids = popular_people_checks.active_ids(POPULAR_PEOPLE_CHECK_SECONDS)
-        flags = popular_people_flags.list()
-        people = [person for person in people if person.get("id") not in excluded_ids | checked_ids]
-        return order_popular_people(people, flags)
-
     def _install_popular_people_snapshot(snapshot: dict) -> None:
         try:
             updated_at = datetime.fromisoformat(snapshot["updated_at"]).timestamp()
@@ -889,12 +865,12 @@ def create_app() -> Flask:
     def record_automated_popular_requests(people: list[dict], progress=None) -> int:
         # Only verified inventory gaps can create requests. Unknown fallback
         # images need not delay publishing a fresh trending snapshot.
-        images = _kometa_image_urls(progress, candidates=_filtered_popular_people(people))
+        images = _kometa_image_urls(progress, candidates=people)
         if not images:
             app.logger.warning("Automated Top 250 requests skipped; people-image sources are unavailable.")
             return 0
         created = 0
-        for person in _filtered_popular_people(people):
+        for person in people:
             person_id = person.get("id")
             name = person.get("name", "Unknown person")
             assessment = assess_people_images({"name": name}, images)
@@ -960,7 +936,7 @@ def create_app() -> Flask:
         if cached_people:
             if not fresh:
                 _refresh_popular_people_in_background()
-            return _filtered_popular_people(english_trending_names(cached_people))
+            return english_trending_names(cached_people)
 
         with popular_people_lock:
             if popular_people_refreshing:
@@ -969,14 +945,9 @@ def create_app() -> Flask:
         _refresh_popular_people(progress)
         with popular_people_lock:
             refreshed_people = list(popular_people_cache["people"])
-        return _filtered_popular_people(refreshed_people)
+        return refreshed_people
 
-    def clear_popular_people_payload_cache() -> None:
-        with popular_people_payload_lock:
-            popular_people_payload_cache.clear()
-        people_loader.invalidate()
-
-    def popular_people_payload(people: list[dict], flags: dict[int, dict[str, str]], *, inventories=None) -> list[dict]:
+    def popular_people_payload(people: list[dict], *, inventories=None) -> list[dict]:
         """Build display data only for the currently requested page of people."""
         kometa_images = kometa_image_urls() if inventories is None else inventories
         payload = []
@@ -1027,7 +998,6 @@ def create_app() -> Flask:
                     "kometa_image": repo_image,
                     "kometa_variant_images": variant_images,
                     **{key: value for key, value in assess_people_images(person, kometa_images).items() if key in {"style_availability", "people_image_status"}},
-                    "flag_reason": flags.get(person_id, {}).get("reason") if person_id else None,
                 }
             )
         return payload
@@ -1142,21 +1112,17 @@ def create_app() -> Flask:
                 trending = list(popular_people_cache["people"])
             if not trending:
                 trending = (popular_people_store.load() or {}).get("people", [])
-            trending = _filtered_popular_people(trending)
             inventories = kometa_images_cache["images"]
         else:
             trending = popular_people(progress) if sources & {"missing", "trending"} and app.config["TMDB_API_KEY"] else []
             inventories = kometa_image_urls(records, progress=progress, probe_seconds=8 if progress else None)
         combined: dict[str, dict] = {}
-        excluded_ids = popular_people_exclusions.list()
-        checked_ids = popular_people_checks.active_ids(POPULAR_PEOPLE_CHECK_SECONDS)
-        manually_completed_ids = {record.get("tmdb_id") for record in records if record.get("manually_completed")}
 
         if sources & {"missing", "trending"} and app.config["TMDB_API_KEY"]:
             for person in trending:
                 if not _has_current_tmdb_image(person):
                     continue
-                missing_image = person["id"] not in manually_completed_ids and assess_people_images(person, inventories)["people_image_status"] == "incomplete"
+                missing_image = assess_people_images(person, inventories)["people_image_status"] == "incomplete"
                 if "trending" not in sources and not missing_image:
                     continue
                 person_sources = {"trending"}
@@ -1173,11 +1139,7 @@ def create_app() -> Flask:
             profile_ids = {
                 record["tmdb_id"]
                 for record in current_records
-                if record.get("tmdb_id")
-                and f"tmdb-{record['tmdb_id']}" not in combined
-                and record.get("people_image_status") != "complete"
-                and not record.get("manually_completed")
-                and record["tmdb_id"] not in excluded_ids | checked_ids
+                if record.get("tmdb_id") and f"tmdb-{record['tmdb_id']}" not in combined and record.get("people_image_status") != "complete"
             }
             profiles = {}
             if progress and profile_ids:
@@ -1189,8 +1151,6 @@ def create_app() -> Flask:
             for record in current_records:
                 if record.get("people_image_status") == "complete":
                     addressed_records.append(record)
-                    continue
-                if record.get("manually_completed") or record.get("tmdb_id") in excluded_ids or record.get("tmdb_id") in checked_ids:
                     continue
                 person_id = record.get("tmdb_id")
                 key = f"tmdb-{person_id}" if person_id else record["key"]
@@ -1211,7 +1171,6 @@ def create_app() -> Flask:
                 analytics.record_addressed(addressed_records)
 
         people = list(combined.values())
-        flags = popular_people_flags.list()
         people.sort(
             key=lambda person: (
                 0 if "missing" in person["sources"] else 1,
@@ -1221,7 +1180,7 @@ def create_app() -> Flask:
         )
         if progress:
             progress("preparing", "Preparing people and filter counts.")
-        payload = popular_people_payload(people, flags, inventories=inventories)
+        payload = popular_people_payload(people, inventories=inventories)
         for item, person in zip(payload, people):
             record = person.get("missing_record", {})
             sources = sorted(person["sources"])
@@ -1291,14 +1250,10 @@ def create_app() -> Flask:
                         existing_by_name[name_key] = record
                     elif (existing_by_name[name_key] or {}).get("key") != record["key"]:
                         existing_by_name[name_key] = None
-        excluded_ids = popular_people_exclusions.list()
-        checked_ids = popular_people_checks.active_ids(POPULAR_PEOPLE_CHECK_SECONDS)
         for candidate in candidates:
             name = candidate["name"]
             existing = existing_by_name.get(_person_name_key(name))
             log_image_path = candidate.get("log_tmdb_image_path")
-            if existing and existing.get("manually_completed"):
-                continue
             if existing and existing.get("tmdb_id"):
                 match = {"id": existing["tmdb_id"], "name": existing["name"]}
                 identity_ambiguous = False
@@ -1307,8 +1262,6 @@ def create_app() -> Flask:
                 match, lookup = lookup_person_identity(name, log_image_path)
                 identity_ambiguous = lookup["status"] == "ambiguous"
             tmdb_id = match.get("id") if match else None
-            if tmdb_id in excluded_ids or tmdb_id in checked_ids:
-                continue
             api_image_path = (match or {}).get("profile_path")
             if not api_image_path and tmdb_id and not log_image_path and (not existing or not existing.get("tmdb_id")):
                 image_data = tmdb_get(f"/person/{tmdb_id}/images")
@@ -2234,7 +2187,7 @@ def create_app() -> Flask:
         return isinstance(value, str) and bool(value.strip()) and len(value) <= 200 and not any(unicodedata.category(char) in {"Cc", "Cs"} or char == "|" for char in value)
 
     def poster_search_payload(details: dict) -> dict:
-        person = popular_people_payload([details], {})[0]
+        person = popular_people_payload([details])[0]
         record = next((item for item in people_store.list() if item.get("tmdb_id") == details["id"]), {})
         person["already_added"] = bool(record.get("manual_requests"))
         missing_styles = person["people_image_status"] == "incomplete"
@@ -2334,20 +2287,13 @@ def create_app() -> Flask:
         if any(not valid_person_id(person["tmdb_id"]) for person in people):
             return jsonify(error="Provide valid TMDb person IDs."), 400
         annotate_ownership(people)
-        # This is display-only and restricted to the verified current claimant.
+        # Display-only; preserve the claimant/Maintainer access boundary.
         # Fetch in one read alongside ownership, never one Discord call per card.
-        owned = [person for person in people if person.get("is_owner")]
-        if owned:
-            ids = [person["tmdb_id"] for person in owned]
-            placeholders = ",".join("?" for _ in ids)
-            with people_store._ownership_read() as db:
-                rows = db.execute(
-                    f"SELECT j.tmdb_id,j.status FROM people_jobs j WHERE j.tmdb_id IN ({placeholders}) "
-                    "AND j.rowid=(SELECT latest.rowid FROM people_jobs latest WHERE latest.tmdb_id=j.tmdb_id ORDER BY latest.created DESC,latest.rowid DESC LIMIT 1)",
-                    ids,
-                ).fetchall()
-            statuses = dict(rows)
-            for person in owned:
+        member = optional_people_member()
+        authorized = [person for person in people if person.get("is_owner") or (member and member.get("maintainer"))]
+        if authorized:
+            statuses = app.extensions["people_card_statuses"]([person["tmdb_id"] for person in authorized])
+            for person in authorized:
                 if person["tmdb_id"] in statuses:
                     person["processing_status"] = statuses[person["tmdb_id"]]
         return jsonify(people=people, authorization=people_authorization_status(display=True))
@@ -2557,55 +2503,6 @@ def create_app() -> Flask:
             download_name="people-to-process.txt",
         )
 
-    def people_identity(person_key: str) -> tuple[int | None, dict | None]:
-        record = people_store.get(person_key)
-        match = re.fullmatch(r"tmdb-(\d+)", person_key)
-        person_id = int(match.group(1)) if match else record.get("tmdb_id") if record else None
-        if record is None and person_id:
-            record = next((item for item in people_store.list() if item.get("tmdb_id") == person_id), None)
-        return person_id, record
-
-    def require_people_actions() -> None:
-        require_people_csrf()
-        if not people_session_member()["maintainer"]:
-            abort(404)
-
-    @app.post("/api/people/<person_key>/check")
-    def check_person(person_key):
-        require_people_actions()
-        person_id, record = people_identity(person_key)
-        if person_id:
-            popular_people_checks.mark(person_id)
-            popular_people_flags.delete(person_id)
-        if record:
-            people_store.upsert({"key": record["key"], "manually_completed": True})
-        clear_popular_people_payload_cache()
-        return "", 204
-
-    @app.post("/api/people/<person_key>/exclude")
-    def exclude_person(person_key):
-        require_people_actions()
-        person_id, record = people_identity(person_key)
-        if person_id:
-            popular_people_exclusions.add(person_id)
-        if record:
-            people_store.delete(record["key"])
-        clear_popular_people_payload_cache()
-        return "", 204
-
-    @app.post("/api/people/<person_key>/flag")
-    def flag_person(person_key):
-        require_people_actions()
-        person_id, _record = people_identity(person_key)
-        if not person_id:
-            return jsonify(error="This person does not have a resolved TMDb ID."), 400
-        payload = request.get_json(silent=True) or {}
-        reason = payload.get("reason", "")
-        if not isinstance(reason, str) or len(reason.strip()) > 500 or not popular_people_flags.upsert(person_id, reason):
-            return jsonify(error="Provide a flag reason of up to 500 characters."), 400
-        clear_popular_people_payload_cache()
-        return "", 204
-
     @app.get("/api/tmdb/image-download")
     def download_tmdb_image():
         """Proxy an original TMDb profile image with a useful download filename."""
@@ -2810,7 +2707,9 @@ def create_app() -> Flask:
 
     from .people_jobs import create_people_jobs_blueprint
 
-    app.register_blueprint(create_people_jobs_blueprint(app.config["SCAN_STORE"], verified_person, poster_search_payload))
+    people_jobs_blueprint = create_people_jobs_blueprint(app.config["SCAN_STORE"], verified_person, poster_search_payload)
+    app.extensions["people_card_statuses"] = people_jobs_blueprint.card_statuses
+    app.register_blueprint(people_jobs_blueprint)
     return app
 
 

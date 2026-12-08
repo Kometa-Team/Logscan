@@ -2585,7 +2585,7 @@ class PeopleUnionTests(unittest.TestCase):
             payload = self.client.get("/api/people", query_string={"sources": "trending"}).get_json()
         self.assertFalse(payload["actions_enabled"])
         for action in ("check", "flag", "exclude"):
-            self.assertEqual(self.client.post(f"/api/people/tmdb-1/{action}").status_code, 403)
+            self.assertEqual(self.client.post(f"/api/people/tmdb-1/{action}").status_code, 404)
 
     def test_people_actions_are_enabled_for_support_session(self):
         with (
@@ -2597,7 +2597,7 @@ class PeopleUnionTests(unittest.TestCase):
             payload = self.client.get("/api/people", query_string={"sources": "trending"}).get_json()
         self.assertTrue(payload["actions_enabled"])
 
-    def test_complete_removes_missing_and_temporarily_checks_trending(self):
+    def test_retired_complete_route_does_not_remove_requests(self):
         with (
             patch.dict(app.config, DISCORD_CLIENT_ID="client", DISCORD_CLIENT_SECRET="secret", DISCORD_GUILD_ID="12345", DISCORD_SUPPORT_ROLE_IDS={"54321"}),
             patch("logscan_web.support._discord_request", return_value={"user": {"id": "42"}, "roles": ["54321"]}),
@@ -2606,8 +2606,8 @@ class PeopleUnionTests(unittest.TestCase):
             with self.client.session_transaction() as session:
                 csrf = session["people_csrf"]
             response = self.client.post("/api/people/tmdb-1/check", headers={"X-CSRF-Token": csrf})
-        self.assertEqual(response.status_code, 204)
-        self.assertEqual([person["tmdb_id"] for person in self.request_people()], [3, 2])
+        self.assertEqual(response.status_code, 404)
+        self.assertIn(1, [person["tmdb_id"] for person in self.request_people()])
 
     def test_people_page_uses_card_level_tmdb_guidance(self):
         response = self.client.get("/people")
