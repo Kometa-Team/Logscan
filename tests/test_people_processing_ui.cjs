@@ -234,6 +234,20 @@ test("ambiguous submission retries the same durable idempotency key", async () =
   assert.equal(requests[0].options.body, requests[1].options.body);
 });
 
+test("daily and queue admission failures remain visible alongside successful submissions", async () => {
+  const h = harness((path) => path.endsWith("/review") ? reviewed : path.endsWith("/submit") ? {
+    people: [
+      { tmdb_id: 777, status: "Queued" },
+      { tmdb_id: 778, status: 429, error: "Daily artwork preparation limit reached (1,000 jobs per owner in a rolling 24 hours). Try again when earlier jobs age out." },
+      { tmdb_id: 779, status: 429, error: "The bounded processing queue is full." },
+    ],
+  } : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review"); await h.click("submit");
+  assert.match(h.get("message").textContent, /TMDb 777: Queued/);
+  assert.match(h.get("message").textContent, /TMDb 778: Daily artwork preparation limit reached.*1,000.*rolling 24 hours/);
+  assert.match(h.get("message").textContent, /TMDb 779: The bounded processing queue is full/);
+});
+
 test("Contributor individual flow reviews only their claimed person and has no inventory controls", async () => {
   const h = harness((path) => path.endsWith("/review") ? reviewed : { claimant: "Contributor", jobs: [] });
   h.ui.authorization({ ...verified, maintainer: false });

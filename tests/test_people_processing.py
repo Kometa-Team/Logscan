@@ -18,7 +18,7 @@ from PIL import Image
 from logscan_web import people_processing, support
 from logscan_web.discord_oauth import token_payload
 from logscan_web.people_jobs import JobError, PeopleJobStore
-from test_people_jobs import FakeWorker, image_bytes, service as queue_service
+from test_people_jobs import FakeWorker, image_bytes, seed_daily_history, service as queue_service
 from test_people_candidates import evaluation
 
 
@@ -478,6 +478,37 @@ def test_partial_admission_is_durable_and_same_key_never_duplicates(console):
         assert db.execute("SELECT COUNT(*) FROM people_processing_batch_items").fetchone()[0] == 2
     other = review(client, headers, [777])
     assert submit(client, headers, other, key).status_code == 409
+
+
+def test_batch_daily_limit_reports_partial_success_and_idempotent_retry(console):
+    app, store, _, _ = console
+    add_person(store, 778)
+    seed_daily_history(store)
+    client, headers = login(app)
+    reviewed = review(client, headers, [777, 778])
+    key = uuid.uuid4().hex
+    response = submit(client, headers, reviewed, key)
+    assert response.status_code == 200
+    first, second = response.json["people"]
+    assert first["tmdb_id"] == 777 and first["status"] == "Queued" and first["created"]
+    assert second["tmdb_id"] == 778 and second["status"] == 429 and "1,000 jobs per owner" in second["error"]
+    assert submit(client, headers, reviewed, key).json == response.json
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_jobs").fetchone()[0] == 1000
+        assert db.execute("SELECT COUNT(*) FROM people_processing_batch_items").fetchone()[0] == 2
+
+
+def test_batch_queue_limit_is_reported_and_replay_is_idempotent(console):
+    app, store, _, _ = console
+    seed_daily_history(store, 100)
+    with store.transaction() as db:
+        db.execute("UPDATE people_jobs SET status='queued'")
+    client, headers = login(app)
+    reviewed = review(client, headers)
+    key = uuid.uuid4().hex
+    response = submit(client, headers, reviewed, key)
+    assert response.json["people"] == [{"tmdb_id": 777, "status": 429, "error": "The bounded processing queue is full."}]
+    assert submit(client, headers, reviewed, key).json == response.json
 
 
 def test_concurrent_same_batch_has_one_job_and_one_outcome(console):

@@ -96,6 +96,58 @@ def admit(service, *, color="blue"):
     return seed_job(service, client, color=color)
 
 
+def seed_daily_history(store, count=999):
+    with store.transaction() as db:
+        db.executemany(
+            "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status) VALUES (?,?,?,?,?,?,?)",
+            [(f"history-{i}", 100000 + i, "111", "{}", f"{i:064x}", time.time(), "processed") for i in range(count)],
+        )
+
+
+def test_daily_limit_is_per_owner_rolling_and_duplicate_safe(service):
+    _, store, availability = service
+    seed_daily_history(store)
+    person = {"id": 777, "name": "Verified Person"}
+    member = {"id": "111", "name": "Owner"}
+    job, created = store.admit(person, member, image_bytes(), availability)
+    assert created
+    assert store.admit(person, member, image_bytes(), availability) == (job, False)
+    store.people.upsert({"key": "tmdb-778", "tmdb_id": 778, "name": "Another"})
+    store.people.claim("tmdb-778", member)
+    with pytest.raises(JobError, match="1,000 jobs per owner") as rejected:
+        store.admit({"id": 778, "name": "Another"}, member, image_bytes(), availability)
+    assert rejected.value.status == 429
+    other = {"id": "222", "name": "Other owner"}
+    store.people.upsert({"key": "tmdb-779", "tmdb_id": 779, "name": "Other person"})
+    store.people.claim("tmdb-779", other)
+    assert store.admit({"id": 779, "name": "Other person"}, other, image_bytes(), availability)[1]
+    with store.transaction() as db:
+        db.execute("UPDATE people_jobs SET created=? WHERE id='history-0'", (time.time() - 86401,))
+    assert store.admit({"id": 778, "name": "Another"}, member, image_bytes(), availability)[1]
+
+
+def test_concurrent_admissions_cannot_exceed_daily_limit(service):
+    _, store, availability = service
+    seed_daily_history(store)
+    member = {"id": "111", "name": "Owner"}
+    store.people.upsert({"key": "tmdb-778", "tmdb_id": 778, "name": "Another"})
+    store.people.claim("tmdb-778", member)
+    barrier = Barrier(2)
+
+    def attempt(person):
+        barrier.wait(timeout=10)
+        try:
+            return store.admit(person, member, image_bytes(), availability)[1]
+        except JobError as error:
+            return error.status
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(attempt, [{"id": 777, "name": "Verified Person"}, {"id": 778, "name": "Another"}]))
+    assert sorted(outcomes) == [True, 429]
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_jobs WHERE owner=?", ("111",)).fetchone()[0] == 1000
+
+
 class FakeWorker:
     """A worker uses bearer + fenced lease, never a Discord session or approver."""
 
