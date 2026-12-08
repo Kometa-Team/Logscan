@@ -37,6 +37,7 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 LEASE_SECONDS = 300
 MAX_ATTEMPT_SECONDS = 1800
 MAX_ATTEMPTS = 3
+MAX_DAILY_PEOPLE_JOBS = 1000
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE_SLOTS = BoundedSemaphore(2)
 # Unchanged weights measured in Phase 0. Expectations are not proof that an
@@ -366,8 +367,10 @@ class PeopleJobStore:
                 return previous[0], False
             if db.execute("SELECT COUNT(*) FROM people_jobs WHERE status IN ('queued','leased')").fetchone()[0] >= 100:
                 raise JobError("The bounded processing queue is full.", 429)
-            if db.execute("SELECT COUNT(*) FROM people_jobs WHERE owner=? AND created>?", (owner[0], time.time() - 86400)).fetchone()[0] >= 20:
-                raise JobError("Daily artwork preparation limit reached.", 429)
+            if db.execute("SELECT COUNT(*) FROM people_jobs WHERE owner=? AND created>?", (owner[0], time.time() - 86400)).fetchone()[0] >= MAX_DAILY_PEOPLE_JOBS:
+                raise JobError(
+                    f"Daily artwork preparation limit reached ({MAX_DAILY_PEOPLE_JOBS:,} jobs per owner in a rolling 24 hours). Try again when earlier jobs age out.", 429
+                )
             if db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND status IN ('queued','leased')", (person["id"],)).fetchone():
                 raise JobError("This person already has an active input. Finish or cancel it first.")
             job = uuid.uuid4().hex

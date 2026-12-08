@@ -185,7 +185,7 @@ are no longer accepted. If TMDb has no suitable photograph, add one on TMDb and
 wait until it is available before reviewing again. The server re-verifies
 membership, TMDb identity, ownership and both canonical inventories. Unknown
 inventory is rejected. One active input per person, 100 queued/leased jobs
-globally and 20 new inputs per owner per day bound admission. Owner or Maintainer
+globally and 1,000 new inputs per owner in a rolling 24-hour window bound admission. Owner or Maintainer
 can explicitly cancel an active job; cancellation fences outstanding uploads.
 Existing jobs, immutable manifests, historical alternatives and results remain
 available. Worker-discovered TMDb candidates must pass the fenced source
