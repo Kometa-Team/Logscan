@@ -174,6 +174,64 @@ test("background count updates preserve selection, results and the applied filte
   assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("q"), "");
 });
 
+test("polling, manual refresh and transient verification preserve an open photo and batch review", async () => {
+  let counts = 0;
+  const h = harness((path) => {
+    if (path.endsWith("/processing/photos")) return { profiles: [{ path: "/chosen.jpg", preview_url: "/preview" }] };
+    if (path.endsWith("/processing/source")) return { stage_id: "b".repeat(32) };
+    if (path.endsWith("/processing/review")) return reviewed;
+    return { ...listed, counts: { all: ++counts } };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const card = h.get("rows").children[0];
+  const picker = all(card).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
+  picker.open = true; await picker.events.toggle();
+  await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  await h.click("review");
+  const reviewCard = h.get("review-rows").children[0];
+  h.get("query").value = "unsaved search";
+  let scrollCalls = 0;
+  h.get("console").scrollIntoView = () => { scrollCalls++; };
+  h.get("query").focus();
+  for (let i = 0; i < 3; i++) await h.refreshCounts();
+  await h.click("refresh");
+  for (const state of ["verifying", "service_unavailable", "rate_limited", "credential_storage_unavailable", "reauthorization_required"]) {
+    h.ui.authorization({ state });
+    assert.equal(h.get("console").hidden, false);
+    assert.equal(h.get("controls").disabled, true);
+    assert.equal(h.get("submit").disabled, true);
+    h.ui.authorization(verified);
+    assert.equal(h.get("controls").disabled, false);
+  }
+  assert.equal(h.get("rows").children[0], card);
+  assert.equal(picker.open, true);
+  assert.equal(h.get("review-rows").children[0], reviewCard);
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.equal(h.get("count").textContent, "1 selected");
+  assert.equal(h.get("query").value, "unsaved search");
+  assert.equal(h.get("query").focused, true);
+  assert.equal(scrollCalls, 0);
+  assert.equal(JSON.parse(h.calls.find((call) => call.path.endsWith("/processing/review")).options.body).stages["777"], "b".repeat(32));
+  assert.equal(h.get("count-all").textContent, "5");
+});
+
+test("confirmed revocation clears preserved work and the image viewer", async () => {
+  const h = harness((path) => path.endsWith("/review") ? reviewed : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review");
+  h.get("image-viewer").showModal(); h.get("image-full").src = "/private";
+  h.ui.authorization({ state: "verifying" });
+  h.ui.authorization({ state: "membership_denied" });
+  assert.equal(h.get("console").hidden, true);
+  assert.equal(h.get("count").textContent, "0 selected");
+  assert.equal(h.get("rows").children.length, 0);
+  assert.equal(h.get("review-rows").children.length, 0);
+  assert.equal(h.get("image-viewer").open, false);
+  assert.equal(h.get("image-full").src, undefined);
+  h.ui.authorization(verified); await h.click("open");
+  assert.equal(h.get("count").textContent, "0 selected");
+  assert.equal(h.get("review-panel").hidden, true);
+});
+
 test("default review requests verified TMDb import without upload or advanced interaction", async () => {
   const h = harness((path) => path.endsWith("/review") ? { ...reviewed, people: [{ ...reviewed.people[0], origin: "tmdb" }] } : listed);
   h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review");
@@ -343,7 +401,8 @@ test("Contributor individual flow reviews only their claimed person and has no i
   await h.click("review");
   assert.deepEqual(JSON.parse(h.calls.at(-1).options.body).ids, [777]);
   h.ui.authorization({ state: "reauthorization_required" });
-  assert.equal(h.get("console").hidden, true);
+  assert.equal(h.get("console").hidden, false);
+  assert.equal(h.get("submit").disabled, true);
   await h.click("submit");
   assert.equal(h.calls.some((call) => call.path.endsWith("/submit")), false);
 });
