@@ -1,6 +1,6 @@
 # People processing protocol
 
-<!-- cspell:words RGBA preimage preimages Unraid -->
+<!-- cspell:words RGBA preimage preimages Unraid kometatest -->
 
 This is the Logscan control plane. It never loads AI models, executes worker
 commands or publishes images. Human ownership comes from Discord; a machine lease
@@ -59,7 +59,7 @@ high-memory and People source processing capabilities.
 The head-chop exception capability is opt-in and must only be enabled after the
 matching worker implementation is installed and qualified. It lets a Maintainer
 authorize one previously evaluated, verified TMDb photo from an exhausted result.
-The exact result revision and source hash are recorded; colour and alpha checks
+The exact result revision and source hash are recorded; color and alpha checks
 remain mandatory. The resulting head-chop failure remains visible and does not
 approve or publish the output. Unsupported workers cannot lease these jobs. An
 exception at the head of the queue waits for a capable worker; cancel it to unblock
