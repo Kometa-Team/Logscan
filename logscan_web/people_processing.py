@@ -25,6 +25,7 @@ MAX_BATCH = 20
 MAX_SELECTION = 100
 REVIEW_SECONDS = 600
 STAGE_SECONDS = 86400
+MAX_ACTIVE_STAGES_PER_ACTOR = 1000
 STATES = {"queued": "Queued", "leased": "Processing", "processed": "Completed", "requires_review": "Requires review", "dead": "Failed", "cancelled": "Cancelled"}
 WORKFLOW_FILTERS = {"Requires QA intervention", "Awaiting review", "Approved / Ready to publish", "Failed / Needs attention", "Action required"}
 urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
@@ -167,12 +168,21 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         stage_id = uuid.uuid4().hex
         with store.transaction() as db:
             person_owner(person_id, member, db)
-            if db.execute("SELECT COUNT(*) FROM people_source_stages WHERE actor=? AND expires>?", (member["id"], time.time())).fetchone()[0] >= 120:
-                raise JobError("The staging limit was reached. Wait for existing stages to expire.", 429)
+            now = time.time()
+            existing = db.execute(
+                "SELECT id,expires FROM people_source_stages WHERE actor=? AND tmdb_id=? AND sha=? AND origin=? AND expires>? ORDER BY expires DESC LIMIT 1",
+                (member["id"], person_id, info["sha256"], origin, now),
+            ).fetchone()
+            if existing:
+                store.blob(info["sha256"])
+                return existing[0], existing[1]
+            if db.execute("SELECT COUNT(*) FROM people_source_stages WHERE actor=? AND expires>?", (member["id"], now)).fetchone()[0] >= MAX_ACTIVE_STAGES_PER_ACTOR:
+                raise JobError("The photo staging limit was reached. Try again after older staged photos expire.", 429)
             store.save_blob(data)
-            db.execute("INSERT INTO people_source_stages VALUES (?,?,?,?,?,?)", (stage_id, member["id"], person_id, info["sha256"], origin, time.time() + STAGE_SECONDS))
+            expires = now + STAGE_SECONDS
+            db.execute("INSERT INTO people_source_stages VALUES (?,?,?,?,?,?)", (stage_id, member["id"], person_id, info["sha256"], origin, expires))
             store.event(db, None, "source_staged", member["id"])
-        return stage_id
+        return stage_id, expires
 
     def stage_record(stage_id, person_id, member):
         with store.transaction(read=True) as db:
@@ -495,8 +505,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         ):
             raise JobError("This profile is not verified for this TMDb person.", 409)
         data, origin = import_tmdb_profile({**person, "profile_path": path}), tmdb_origin(path)
-        stage_id = stage(person_id, member, data, origin)
-        return jsonify(stage_id=stage_id, sha256=digest(data), expires_in=STAGE_SECONDS, colour_hint=source_colour_hint(data)), 201
+        stage_id, expires = stage(person_id, member, data, origin)
+        return jsonify(stage_id=stage_id, sha256=digest(data), expires_in=max(0, int(expires - time.time())), colour_hint=source_colour_hint(data)), 201
 
     @blueprint.get("/api/people/processing/sources/<stage_id>")
     def staged_preview(stage_id):
@@ -562,7 +572,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     ensure_replacement_allowed(db, person_id)
                 stage_id = stages.get(str(person_id))
                 if not stage_id:
-                    stage_id = stage(person_id, member, import_tmdb_profile(person), tmdb_origin(person.get("profile_path")))
+                    stage_id, _expires = stage(person_id, member, import_tmdb_profile(person), tmdb_origin(person.get("profile_path")))
                 source = stage_record(stage_id, person_id, member)
                 require_tmdb_source(person_id, person, source)
                 with store.transaction(read=True) as db:
