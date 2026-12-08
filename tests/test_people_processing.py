@@ -93,6 +93,127 @@ def test_maintainer_dispatch_preserves_owner_and_records_dispatcher(console):
     assert client.get("/api/people/processing").json["people"][0]["job"]["status"] == "Completed"
 
 
+def completed_for_approval(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    assert submit(client, headers, review(client, headers)).status_code == 200
+    worker = FakeWorker(app, store)
+    worker.lease()
+    assert worker.result().status_code == 200
+    result = client.get(f"/api/people/jobs/{worker.job}/review").json
+    return client, headers, worker.job, result
+
+
+def test_approval_is_durable_exact_and_publication_free(console):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    body = {"revision": result["revision"], "approval_binding": result["approval_binding"]}
+    path = f"/api/people/jobs/{job}/approve"
+    contributor, contributor_headers = login(app, "111")
+    assert contributor.post(path, json=body, headers=contributor_headers).status_code == 403
+    assert client.post(path, json=body).status_code == 403
+    assert client.post(path, json={**body, "revision": "0" * 64}, headers=headers).status_code == 409
+    for field in ("manifest_sha256", "original_source_sha256", "selected_source_sha256", "output_sha256"):
+        bad_binding = {**body["approval_binding"], field: {"original": "0" * 64, "transparent": "0" * 64} if field == "output_sha256" else "0" * 64}
+        assert client.post(path, json={**body, "approval_binding": bad_binding}, headers=headers).status_code == 409
+    approved = client.post(path, json=body, headers=headers)
+    assert approved.json["approved"] and not approved.json["published"]
+    assert client.post(path, json=body, headers=headers).json == approved.json
+    projection = client.get(f"/api/people/jobs/{job}/publication-ready")
+    assert projection.status_code == 200 and projection.json["approval_binding"] == body["approval_binding"]
+    assert projection.json["outputs"]["original"]["repository"] == "Kometa-Team/People-Images-1500"
+    assert projection.json["outputs"]["transparent"]["repository"] == "Kometa-Team/People-Images-transparent-1500"
+    assert not projection.json["published"] and "people-artifacts" not in json.dumps(projection.json)
+    assert contributor.get(f"/api/people/jobs/{job}/publication-ready").status_code == 403
+    assert client.get(f"/api/people/jobs/{job}/review").json["approved"]
+    inventory = client.get("/api/people/processing?status=Approved+%2F+Ready+to+publish").json
+    assert inventory["total"] == 1 and inventory["counts"]["Approved / Ready to publish"] == 1
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_result_approvals").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM people_job_events WHERE event='result_approved'").fetchone()[0] == 1
+    restarted = PeopleJobStore(store.people.transactions.root)
+    with restarted.transaction(read=True) as db:
+        assert db.execute("SELECT revision FROM people_result_approvals WHERE job=?", (job,)).fetchone()[0] == result["revision"]
+    assert client.post(f"/api/people/jobs/{job}/reject", json={"revision": result["revision"]}, headers=headers).status_code == 200
+    assert client.get(f"/api/people/jobs/{job}/publication-ready").status_code == 409
+    assert not client.get(f"/api/people/jobs/{job}/review").json["approved"]
+
+
+def test_approval_and_projection_reject_changed_or_missing_artifacts(console):
+    _, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    body = {"revision": result["revision"], "approval_binding": result["approval_binding"]}
+    output = store.root / result["outputs"]["transparent"]["sha256"]
+    saved = output.read_bytes()
+    output.write_bytes(b"changed")
+    assert client.post(f"/api/people/jobs/{job}/approve", json=body, headers=headers).status_code == 409
+    output.write_bytes(saved)
+    assert client.post(f"/api/people/jobs/{job}/approve", json=body, headers=headers).status_code == 200
+    output.unlink()
+    assert client.get(f"/api/people/jobs/{job}/publication-ready").status_code == 409
+    inventory = client.get("/api/people/processing?status=Approved+%2F+Ready+to+publish").json
+    assert inventory["total"] == 0 and inventory["counts"]["Failed / Needs attention"] == 1
+
+
+def test_existing_artwork_requires_explicit_maintainer_replacement(console):
+    app, store, availability, _ = console
+    availability["primary"]["status"] = availability["transparent"]["status"] = "present"
+    maintainer, headers = login(app)
+    existing = maintainer.get("/api/people/tmdb-777/processing/artwork").json
+    assert existing["classification"] == "existing" and existing["can_replace"]
+    ordinary = review(maintainer, headers)
+    assert not ordinary.json["people"][0]["eligible"] and ordinary.json["people"][0]["name"] == "Verified Person"
+    assert not store.status(777)
+    contributor, contributor_headers = login(app, "111")
+    payload = {"ids": [777], "stages": {}, "replacement_ids": [777]}
+    assert contributor.post("/api/people/processing/review", json=payload, headers=contributor_headers).status_code == 403
+    reviewed = maintainer.post("/api/people/processing/review", json=payload, headers=headers)
+    assert reviewed.json["people"][0]["eligible"] and reviewed.json["people"][0]["replacement"]
+    queued = submit(maintainer, headers, reviewed)
+    assert queued.json["people"][0]["status"] == "Queued"
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_job_events WHERE event='existing_artwork_replacement_authorized'").fetchone()[0] == 1
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    assert all(item["status"] == "present" for item in lease["manifest"]["inventory"].values())
+    assert worker.result().status_code == 200
+    result = maintainer.get(f"/api/people/jobs/{worker.job}/review").json
+    assert result["replacement"] and not result["approved"]
+    assert (
+        maintainer.post(
+            f"/api/people/jobs/{worker.job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers
+        ).status_code
+        == 200
+    )
+    assert maintainer.get(f"/api/people/jobs/{worker.job}/publication-ready").json["replacement"]
+
+
+def test_partial_artwork_is_identified_and_not_regenerated(console):
+    app, store, availability, _ = console
+    availability["primary"]["status"] = "present"
+    client, headers = login(app)
+    existing = client.get("/api/people/tmdb-777/processing/artwork").json
+    assert existing["classification"] == "partial" and not existing["can_replace"]
+    result = review(client, headers).json["people"][0]
+    assert not result["eligible"] and "Missing-output-only" in result["error"]
+    assert result["name"] == "Verified Person" and not store.status(777)
+    with pytest.raises(JobError, match="Missing-output-only"):
+        store.admit({"id": 777, "name": "Verified Person"}, {"id": "111", "name": "Owner"}, image_bytes(), availability)
+
+
+def test_replacement_inventory_change_after_review_blocks_admission(console):
+    app, store, availability, _ = console
+    availability["primary"].update(status="present", revision="old")
+    availability["transparent"].update(status="present", revision="old")
+    client, headers = login(app)
+    reviewed = client.post("/api/people/processing/review", json={"ids": [777], "stages": {}, "replacement_ids": [777]}, headers=headers)
+    assert reviewed.json["people"][0]["eligible"]
+    availability["primary"]["revision"] = "new"
+    outcome = submit(client, headers, reviewed).json["people"][0]
+    assert outcome["status"] == 409 and "changed after review" in outcome["error"]
+    assert not store.status(777)
+
+
 def ownership_batch(client, headers, ids, action, key=None, **extra):
     return client.post("/api/people/ownership/batch", json={"ids": ids, "action": action, "idempotency_key": key or uuid.uuid4().hex, **extra}, headers=headers)
 
@@ -362,6 +483,11 @@ def test_exhausted_quality_has_review_evidence_no_previews_and_no_infrastructure
     assert summary["status"] == "Requires review" and summary["attempts"] == 1
     data = client.get(f"/api/people/jobs/{worker.job}/review").json
     assert data["outcome"] == "exhausted" and data["outputs"] == {} and data["selected_source_sha256"] is None
+    assert (
+        client.post(f"/api/people/jobs/{worker.job}/approve", json={"revision": data["revision"], "approval_binding": data["approval_binding"]}, headers=headers).status_code == 409
+    )
+    counts = client.get("/api/people/processing?status=Action+required").json
+    assert counts["total"] == 1 and counts["counts"]["Requires QA intervention"] == 1
     assert client.get(f"/api/people/jobs/{worker.job}/outputs/original").status_code == 409
     assert client.post(f"/api/people/jobs/{worker.job}/retry", json={"input_sha256": sha}, headers=headers).status_code == 409
     review_item = review(client, headers).json["people"][0]

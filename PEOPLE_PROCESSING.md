@@ -43,6 +43,13 @@ Claim, queue status and recorded-profile filters apply before pagination. There
 are 25 rows per page. Recorded profile/inventory data never proves present-day
 asset absence; Unknown stays Unknown until independently checked at review.
 
+**Review existing artwork** checks both current canonical inventories. A
+Maintainer may explicitly select replacement of a complete pair; the review and
+admission recheck the same inventory, and processing does not alter either
+repository. If only one artifact exists, processing is blocked: the current
+worker always generates a pair and cannot yet generate only the missing output.
+Historical repository images are not Logscan approvals.
+
 Verified Contributors can open **Manage claims** to search and select requests
 across pages. Maintainers use the same selection controls in the console. Claim
 and unclaim actions report each result; unclaim affects only the current user's
@@ -96,8 +103,10 @@ a selected defective photograph or output pair. This is separate from **Failed**
 infrastructure attempts. There is no infrastructure retry button for a finalized
 quality result; inspect it and stage a different source for fresh review instead.
 Candidate rejection does not consume another of the three worker attempts.
-Completed still means processed, never approved or published. These increments
-do not implement an approval/publication endpoint.
+Completed means processed, not automatically approved or published. A verified
+Maintainer may approve the exact revision and source/output hash binding after
+review. Approval is durable, and the read-only publication-ready projection
+rechecks the stored artifacts. Publication is not implemented.
 
 The console requires the updated #130 contract. Logscan can roll out with no AI
 worker connected, but cannot be declared end-to-end ready until the separate
@@ -161,10 +170,11 @@ different source. This preserves compatibility with the existing worker's bounde
 attempt contract. Completed output cannot be retried or overwritten.
 The history view shows recent immutable events without account IDs.
 
-**Completed means processed, not approved or published.** The console provides
-authenticated exact-output previews and revision hashes. It adds no approval or
-GitHub publication endpoint. A separately authorized review/publication increment
-must bind approval to exact artifact hashes; a worker cannot initiate it.
+**Completed means processed, not automatically approved or published.** A
+Maintainer can approve the exact revision and source/output hashes after review.
+The worker cannot initiate approval, and approval does not publish. The
+authenticated read-only publication-ready projection exposes exact output URLs
+and hashes for a later handoff, without exposing storage paths or writing to GitHub.
 
 ## Deployment, verification and rollback
 
