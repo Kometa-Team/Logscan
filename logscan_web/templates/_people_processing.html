@@ -13,6 +13,11 @@
       <button id="processing-failed" type="button" aria-pressed="false">Failed <span id="processing-count-failed">—</span></button>
       <button id="processing-cancelled" type="button" aria-pressed="false">Cancelled <span id="processing-count-cancelled">—</span></button>
       <button id="processing-unclaimed" type="button" aria-pressed="false">Unclaimed <span id="processing-count-unclaimed">&#8212;</span></button>
+      <button id="processing-action-required" type="button" aria-pressed="false">Action required <span id="processing-count-action-required">&#8212;</span></button>
+      <button id="processing-qa-intervention" type="button" aria-pressed="false">Requires QA intervention <span id="processing-count-qa-intervention">&#8212;</span></button>
+      <button id="processing-awaiting-review" type="button" aria-pressed="false">Awaiting review <span id="processing-count-awaiting-review">&#8212;</span></button>
+      <button id="processing-approved" type="button" aria-pressed="false">Approved / Ready to publish <span id="processing-count-approved">&#8212;</span></button>
+      <button id="processing-needs-attention" type="button" aria-pressed="false">Failed / Needs attention <span id="processing-count-needs-attention">&#8212;</span></button>
       <button id="processing-all" type="button" aria-pressed="false">All requests <span id="processing-count-all">—</span></button>
     </div>
     <p class="processing-count-hint">Counts reflect search and source filters and update every 30 seconds. Tap a selected view again to clear it, or choose All requests.</p>
@@ -21,7 +26,7 @@
     <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>
     <details><summary>Advanced filters</summary>
       <label>Claim<select id="processing-claim"><option value="all">All</option><option value="claimed">Claimed</option><option value="unclaimed">Unclaimed</option></select></label>
-      <label id="processing-status-label">View<select id="processing-status"><option selected>Ready to process</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option>Failed</option><option>Cancelled</option></select></label>
+      <label id="processing-status-label">View<select id="processing-status"><option selected>Ready to process</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option>Failed</option><option>Cancelled</option><option>Action required</option><option>Requires QA intervention</option><option>Awaiting review</option><option>Approved / Ready to publish</option><option>Failed / Needs attention</option></select></label>
       <label id="processing-source-label">Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
     </details>
     <button type="submit" class="secondary-button">Filter</button>

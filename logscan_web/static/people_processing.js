@@ -38,10 +38,11 @@
   const stages = new Map();
   const sourceModes = new Map();
   const selectedPaths = new Map();
+  const replacements = new Set();
   let reviews = [];
   let countsTimer = null;
   let activeCountQuery = "";
-  const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["all", "all"]];
+  const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["needs-attention", "Failed / Needs attention"], ["all", "all"]];
 
   function node(tag, text, className) {
     const item = document.createElement(tag);
@@ -89,7 +90,9 @@
   function outputPreview(job, kind, output) {
     const label = outputLabel(kind);
     const figure = node("figure", undefined, "processing-output");
-    figure.append(node("figcaption", label));
+    const dimensions = Array.isArray(output?.dimensions) ? ` · ${output.dimensions.join(" × ")} px` : "";
+    const bytes = Number.isFinite(output?.bytes) ? ` · ${output.bytes.toLocaleString()} bytes` : "";
+    figure.append(node("figcaption", `${label}${dimensions}${bytes}`));
     if (!output) { figure.append(node("p", "No output image.")); return figure; }
     const preview = node("button", undefined, `processing-output-button${kind === "transparent" ? " processing-checkerboard" : ""}`);
     preview.type = "button"; preview.setAttribute("aria-label", `Enlarge ${label}`); preview.setAttribute("aria-haspopup", "dialog");
@@ -241,7 +244,7 @@
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
     }));
     if (job.status === "Completed") {
-      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : "Completed, not approved."));
+      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? "Approved and ready to publish. Publication is not yet implemented." : "Completed, not approved; awaiting Maintainer review."));
       if (!job.rejected) area.append(button("Reject result and choose another photo", async () => {
         if (!await window.ConfirmDialog.show({ title: "Reject result", message: "Reject this exact result so you can select another TMDb photograph? The result and its evidence will be kept; no new job is submitted yet.", confirmText: "Reject result" })) return;
         await post(`/api/people/jobs/${job.id}/reject`, { revision: job.result_revision }); invalidate(); await load();
@@ -274,23 +277,24 @@
           : data.outcome === "succeeded" ? "The submitted photograph passed the required quality checks."
             : "No photograph was accepted. Recovery exhausted or requires review; no defective output was selected.";
         evidence.append(node("p", explanation), node("p", "Worker QA is evidence for review, never Maintainer approval or publication."));
+        if (data.replacement) evidence.append(node("p", "Replacement review: both existing canonical images remain unchanged until a later publication decision."));
+        if (data.approved) evidence.append(node("p", `Approved by ${data.approval?.name || "Maintainer"}. Ready to publish; publication is not yet implemented.`));
+        else if (data.approval_recorded) evidence.append(node("p", "The saved approval is not ready to publish because its artifacts could not be verified."));
         const outputs = node("div", undefined, "processing-output-grid");
         for (const kind of ["original", "transparent"]) outputs.append(outputPreview(job, kind, data.outputs[kind]));
         evidence.append(outputs);
         const technical = node("details", undefined, "processing-technical");
         technical.append(node("summary", "Technical details"));
-        const deferredSources = [];
-        technical.addEventListener("toggle", () => { if (technical.open) deferredSources.splice(0).forEach((loadSource) => loadSource()); });
         function sourcePreview(label, source) {
           if (!source) return;
           const figure = node("figure");
-          const image = node("img"); image.alt = label; image.hidden = true;
+          const image = node("img"); image.alt = label; image.hidden = true; image.loading = "lazy";
           const error = node("p", "Image unavailable. Retry preview."); error.hidden = true;
           const retry = node("button", "Retry source preview", "secondary-button"); retry.type = "button"; retry.hidden = true;
           const loadSource = () => { error.hidden = true; retry.hidden = true; image.hidden = false; image.removeAttribute("src"); image.src = `/api/people/jobs/${job.id}/sources/${source.sha256}`; };
           image.addEventListener("error", () => { image.hidden = true; error.hidden = false; retry.hidden = false; });
           retry.addEventListener("click", loadSource);
-          figure.append(node("figcaption", label), image, error, retry, node("code", source.sha256)); technical.append(figure); deferredSources.push(loadSource);
+          figure.append(node("figcaption", label), image, error, retry); evidence.append(figure); technical.append(node("code", source.sha256)); loadSource();
         }
         sourcePreview("Originally submitted photograph", data.original_source);
         sourcePreview("Final selected source photograph", data.sources.find((source) => source.sha256 === data.selected_source_sha256));
@@ -303,6 +307,7 @@
           line.append(node("p", `${label} — ${item.decision === "accepted" ? "accepted" : "rejected"}. ${candidateReason(item.reason)}`));
           const failures = Object.entries(item.qa).filter(([key, value]) => key !== "face_crop" && value === "failed");
           if (failures.length) line.append(node("p", `Quality failures: ${failures.map(([key]) => key.replaceAll("_", " ")).join(", ")}`));
+          line.append(node("p", `Head chop: ${item.qa.head_chop} · Colour: ${item.qa.color} · Alpha: ${item.qa.alpha}`));
           const raw = node("p", `${item.source_sha256} · TMDb ${origin?.tmdb_id || data.tmdb_id}${origin?.path ? ` · ${origin.path}` : ""} · ${Object.entries(item.qa).map(([key, value]) => `${key === "head_chop" ? "head chop after background removal" : key === "face_crop" ? "face/crop diagnostic (report-only)" : key}: ${value}`).join(" · ")}`);
           technical.append(raw);
           list.append(line);
@@ -311,9 +316,31 @@
         for (const kind of ["original", "transparent"]) if (data.outputs[kind]) technical.append(node("p", `${outputLabel(kind)} SHA-256: ${data.outputs[kind].sha256}`));
         technical.append(node("p", `Immutable revision: ${data.revision}`), node("p", "Any later approval must bind this revision and its exact original source, selected source and output hashes."), node("code", JSON.stringify(data.approval_binding)));
         evidence.append(technical);
+        if (maintainer && job.status === "Completed" && !job.rejected && !data.approved && !data.approval_recorded) evidence.append(button("Approve exact result", async () => {
+          if (!await window.ConfirmDialog.show({ title: "Approve artwork", message: "Approve these exact source and output images for future publication? This does not publish them.", confirmText: "Approve artwork" })) return;
+          await post(`/api/people/jobs/${job.id}/approve`, { revision: data.revision, approval_binding: data.approval_binding });
+          invalidate(); await load();
+        }));
         evidenceLoaded = true;
       }), evidence);
     }
+  }
+  function workflowStepper(person) {
+    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Ready to process", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"]];
+    const state = person.workflow || "Unclaimed";
+    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Failed / Needs attention": 4 }[state] ?? 0;
+    const blocked = ["Requires QA intervention", "Failed / Needs attention"].includes(state);
+    const steps = node("ol", undefined, "processing-workflow");
+    phases.forEach(([label, role], position) => {
+      const item = node("li", undefined, position < index ? "done" : position === index ? (state === "Failed / Needs attention" ? "failed" : blocked ? "blocked" : "active") : "pending");
+      item.append(node("span", label), node("small", role));
+      if (position === index) item.setAttribute("aria-current", "step");
+      steps.append(item);
+    });
+    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "Approved; publication is not yet implemented.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
+    const section = node("section", undefined, "processing-workflow-section");
+    section.setAttribute("aria-label", "People workflow"); section.append(steps, node("p", `Next: ${next[state] || "Review this request."}`));
+    return section;
   }
   function render() {
     const container = element("rows"); container.replaceChildren();
@@ -322,11 +349,13 @@
       const title = node("label");
       if (!individual) {
         const checkbox = node("input"); checkbox.type = "checkbox"; checkbox.checked = selected.has(person.tmdb_id);
-        checkbox.addEventListener("change", () => { try { selected.toggle(person.tmdb_id, checkbox.checked); invalidate(); count(); sync(); } catch (error) { checkbox.checked = false; element("message").textContent = error.message; } });
+        checkbox.addEventListener("change", () => { try { selected.toggle(person.tmdb_id, checkbox.checked); if (!checkbox.checked) replacements.delete(person.tmdb_id); invalidate(); count(); sync(); } catch (error) { checkbox.checked = false; element("message").textContent = error.message; } });
         title.append(checkbox);
       }
       title.append(node("strong", `${person.name} · TMDb ${person.tmdb_id}`));
       card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${person.job?.status || "Not queued"}` : ""}`));
+      if (maintainer && !individual) card.append(workflowStepper(person));
+      card.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "Canonical artwork must be checked before processing; a claim does not authorize replacement."));
       if (!person.claimant) card.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
         const result = await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {});
@@ -339,6 +368,23 @@
         if (!await window.ConfirmDialog.show({ title: actionTitle, message: `${actionTitle}: ${person.name}? Active processing jobs will not be cancelled.`, confirmText: actionTitle })) return;
         await changeOwnership(action, [person.tmdb_id], person.is_owner ? undefined : person.claim_version);
       }));
+      if (member) {
+        const existing = node("section");
+        card.append(button("Review existing artwork", async () => {
+          const data = await api(`/api/people/tmdb-${person.tmdb_id}/processing/artwork`);
+          existing.replaceChildren(node("p", data.classification === "existing" ? "Both canonical images already exist. They remain unchanged until a later authorized publication." : data.classification === "partial" ? "One canonical image is missing. Missing-output-only processing is not supported by this worker yet; the existing image will not be regenerated." : data.classification === "missing" ? "Both canonical images are missing; ordinary processing may be reviewed." : "Canonical inventory is unverified; processing is blocked until verified."));
+          for (const [kind, label] of [["primary", "Original JPEG"], ["transparent", "Transparent PNG"]]) {
+            const source = data.styles[kind];
+            existing.append(node("p", `${label}: ${source.status}`));
+            if (source.image_url) { const link = node("a", `View existing ${label}`); link.href = source.image_url; link.target = "_blank"; link.rel = "noopener noreferrer"; existing.append(link); }
+          }
+          if (data.can_replace) existing.append(button("Prepare replacement", async () => {
+            if (!await window.ConfirmDialog.show({ title: "Prepare replacement", message: `Prepare replacement JPEG and PNG for ${data.name}? Existing repository images will stay unchanged. Processing does not approve or publish.`, confirmText: "Prepare replacement" })) return;
+            replacements.add(person.tmdb_id); selected.add([person.tmdb_id]); invalidate(); count(); sync();
+            existing.append(node("p", "Replacement selected. Review sources before submitting; publication is separate."));
+          }));
+        }), existing);
+      }
       if (maintainer || individual) {
         card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
         const advanced = node("details"); const picker = photoPicker(person);
@@ -388,7 +434,8 @@
     for (const group of chunks(ids)) {
       const staged = Object.fromEntries(group.filter((id) => stages.has(id)).map((id) => [id, stages.get(id)]));
       const modes = Object.fromEntries(group.filter((id) => stages.has(id) && sourceModes.has(id)).map((id) => [id, sourceModes.get(id)]));
-      const result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery", ...(Object.keys(modes).length ? { source_modes: modes } : {}) });
+      const replacementIds = group.filter((id) => replacements.has(id));
+      const result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery", ...(Object.keys(modes).length ? { source_modes: modes } : {}), ...(replacementIds.length ? { replacement_ids: replacementIds } : {}) });
       if (!member || current !== generation) throw new Error("Verification changed. Review again after verifying Discord membership.");
       reviews.push({ ...result, key: crypto.randomUUID() });
       result.people.forEach((person) => {
@@ -397,6 +444,7 @@
         if (person.eligible) {
           const image = node("img"); image.src = `/api/people/processing/sources/${person.stage_id}`; image.alt = `Selected source for ${person.name}`; image.loading = "lazy";
           card.append(node("p", `Claimant: ${person.claimant} · Source: ${person.origin === "tmdb" ? "TMDb profile" : "replacement"}`), image);
+          if (person.replacement) card.append(node("p", "Replacement: both existing repository images remain unchanged until a later authorized publication."));
           if (person.colour_hint === "low_saturation") card.append(node("p", "This source may be monochrome; the worker will check it."));
           else if (person.colour_hint === "colour_detected") card.append(node("p", "Colour detected in the source; worker quality checks still apply."));
           card.append(node("p", person.processing_mode === "strict_source" ? "Only this photograph will be used." : "If needed, another verified TMDb photograph may be used."));
@@ -419,7 +467,7 @@
       element("message").textContent = results.map((person) => `TMDb ${person.tmdb_id}: ${person.error || person.status}`).join(" · ");
     }
     const report = element("message").textContent;
-    invalidate(); selected.clear(); await load();
+    invalidate(); selected.clear(); replacements.clear(); await load();
     element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
   }
   async function changeOwnership(action, ids, expected) {
@@ -443,26 +491,26 @@
   }
   element("open").addEventListener("click", () => run(async () => { if (!member) return; individual = null; opened = true; sync(); await load(); panel.scrollIntoView({ block: "start", behavior: "smooth" }); }));
   element("close").addEventListener("click", () => { opened = false; ++generation; scheduleCounts(); sync(); });
-  element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); invalidate(); await load(); }); });
+  element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); replacements.clear(); invalidate(); await load(); }); });
   for (const [id, status] of statusViews) {
     element(id).addEventListener("click", () => run(async () => {
       const alreadySelected = element("claim").value !== "unclaimed" && element("status").value === status;
       element("status").value = alreadySelected ? "all" : status;
       if (id === "all" || element("claim").value === "unclaimed") element("claim").value = "all";
-      page = 1; selected.clear(); invalidate(); await load();
+      page = 1; selected.clear(); replacements.clear(); invalidate(); await load();
     }));
   }
   element("unclaimed").addEventListener("click", () => run(async () => {
     const alreadySelected = element("claim").value === "unclaimed";
     element("status").value = "all"; element("claim").value = alreadySelected ? "all" : "unclaimed";
-    page = 1; selected.clear(); invalidate(); await load();
+    page = 1; selected.clear(); replacements.clear(); invalidate(); await load();
   }));
   element("prev").addEventListener("click", () => run(async () => { page = Math.max(1, page - 1); await load(); }));
   element("next").addEventListener("click", () => run(async () => { page = Math.min(totalPages, page + 1); await load(); }));
   element("refresh").addEventListener("click", () => run(load));
   element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); render(); }));
   element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`${inventoryPath()}?${query}`); selected.add(data.ids); invalidate(); render(); }));
-  element("clear").addEventListener("click", () => { selected.clear(); invalidate(); render(); });
+  element("clear").addEventListener("click", () => { selected.clear(); replacements.clear(); invalidate(); render(); });
   element("claim-selected").addEventListener("click", () => run(() => changeSelected("claim")));
   element("unclaim-selected").addEventListener("click", () => run(() => changeSelected("unclaim")));
   element("review").addEventListener("click", () => run(reviewSelected));
@@ -474,7 +522,7 @@
       const previouslyMaintainer = maintainer;
       member = value.state === "verified" && Boolean(value.contributor);
       maintainer = member && Boolean(value.maintainer);
-      if (previouslyMaintainer && !maintainer) { ++generation; opened = false; rows = []; selected.clear(); invalidate(); }
+      if (previouslyMaintainer && !maintainer) { ++generation; opened = false; rows = []; selected.clear(); replacements.clear(); invalidate(); }
       if (!member) ++generation;
       if (!member) panel.hidden = true;
       if (!member || !maintainer) scheduleCounts();

@@ -266,6 +266,44 @@ test("review shows the exact source and claimant without dispatching; submission
   assert.match(h.get("message").textContent, /does not approve or publish/);
 });
 
+test("approval requires explicit confirmation and submits the reviewed exact binding", async () => {
+  const binding = { manifest_sha256: "a".repeat(64), original_source_sha256: "b".repeat(64), selected_source_sha256: "b".repeat(64), output_sha256: { original: "c".repeat(64), transparent: "d".repeat(64) } };
+  const result = { tmdb_id: 777, outcome: "succeeded", sources: [], candidate_evaluations: [], outputs: { original: { sha256: "c".repeat(64) }, transparent: { sha256: "d".repeat(64) } }, revision: "e".repeat(64), approval_binding: binding };
+  const h = harness((path) => path.endsWith("/review") ? result : path.endsWith("/approve") ? { approved: true } : { ...listed, people: [{ ...person, workflow: "Awaiting review", job: { id: "job", status: "Completed" } }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review processing evidence").events.click();
+  const approve = all(card).find((item) => item.textContent === "Approve exact result");
+  h.context.window.ConfirmDialog.show = async () => false; await approve.events.click();
+  assert.equal(h.calls.some((call) => call.path.endsWith("/approve")), false);
+  h.context.window.ConfirmDialog.show = async () => true; await approve.events.click();
+  const sent = JSON.parse(h.calls.find((call) => call.path.endsWith("/approve")).options.body);
+  assert.equal(sent.revision, result.revision); assert.deepEqual(sent.approval_binding, binding);
+});
+
+test("existing artwork needs a confirmed replacement before review submits replacement intent", async () => {
+  const h = harness((path) => path.endsWith("/processing/artwork") ? { name: "Verified Person", classification: "existing", can_replace: true, styles: { primary: { status: "present" }, transparent: { status: "present" } } } : path.endsWith("/review") ? reviewed : listed);
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review existing artwork").events.click();
+  const replacement = all(card).find((item) => item.textContent === "Prepare replacement");
+  h.context.window.ConfirmDialog.show = async () => false; await replacement.events.click();
+  assert.equal(h.get("count").textContent, "0 selected");
+  h.context.window.ConfirmDialog.show = async () => true; await replacement.events.click();
+  await h.click("review");
+  assert.deepEqual(JSON.parse(h.calls.find((call) => call.path.endsWith("/review")).options.body).replacement_ids, [777]);
+});
+
+test("workflow filters use authoritative counts and stepper marks human intervention", async () => {
+  const h = harness(() => ({ ...listed, counts: { "Awaiting review": 7, "Approved / Ready to publish": 2 }, people: [{ ...person, workflow: "Requires QA intervention" }] }));
+  h.ui.authorization(verified); await h.click("open");
+  assert.equal(h.get("count-awaiting-review").textContent, "7"); assert.equal(h.get("count-approved").textContent, "2");
+  const content = all(h.get("rows"));
+  assert.ok(content.some((item) => item.className === "blocked" && item["aria-current"] === "step"));
+  assert.ok(content.some((item) => item.textContent.includes("Review the quality failure")));
+  await h.click("action-required"); assert.match(h.calls.at(-1).path, /status=Action\+required/);
+});
+
 test("ambiguous submission retries the same durable idempotency key", async () => {
   let attempts = 0;
   const h = harness((path) => {
@@ -367,12 +405,11 @@ test("result review explains substitution and shows exact sources, candidate QA 
   assert.ok(content.some((item) => item.textContent === selected.sha256));
   const technical = content.find((item) => item.className === "processing-technical");
   assert.equal(technical.open, undefined);
-  technical.open = true; technical.events.toggle();
   for (const suffix of [`sources/${original.sha256}`, `sources/${selected.sha256}`, "outputs/original", "outputs/transparent"]) {
     assert.ok(content.some((item) => item.src === `/api/people/jobs/job/${suffix}`));
   }
   const sourceImage = content.find((item) => item.src === `/api/people/jobs/job/sources/${original.sha256}`);
-  const sourceRetry = all(technical).find((item) => item.textContent === "Retry source preview");
+  const sourceRetry = content.find((item) => item.textContent === "Retry source preview");
   sourceImage.events.error(); assert.equal(sourceRetry.hidden, false);
   sourceRetry.events.click(); assert.equal(sourceRetry.hidden, true);
   assert.equal(sourceImage.src, `/api/people/jobs/job/sources/${original.sha256}`);
