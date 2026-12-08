@@ -26,7 +26,8 @@ from .support import PeopleAuthorizationError, people_job_member, people_session
 
 CONTRACT = "source-only-1000x1500-v1"
 RECOVERY_CAPABILITY = "people-candidate-recovery-v2"
-CAPABILITIES = {"people-source-only", "cpu", "high-memory", RECOVERY_CAPABILITY}
+OVERRIDE_CAPABILITY = "people-headchop-review-v1"
+CAPABILITIES = {"people-source-only", "cpu", "high-memory", RECOVERY_CAPABILITY, OVERRIDE_CAPABILITY}
 MAX_CANDIDATES = 13  # Original photograph plus the existing recovery limit of 12.
 PROCESSING_MODES = {"automatic_recovery", "strict_source"}
 QA_CHECKS = {"head_chop", "face_crop", "color", "alpha"}
@@ -172,7 +173,6 @@ class PeopleJobStore:
         for sql in (
             "CREATE TABLE IF NOT EXISTS people_workers (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL, enabled INTEGER NOT NULL, capabilities TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_jobs (id TEXT PRIMARY KEY, tmdb_id INTEGER NOT NULL, owner TEXT NOT NULL, manifest TEXT NOT NULL, input_sha TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, worker TEXT, token TEXT, expires REAL, heartbeat REAL, started REAL, result TEXT, error TEXT)",
-            "CREATE UNIQUE INDEX IF NOT EXISTS people_job_input ON people_jobs(tmdb_id, input_sha)",
             "CREATE UNIQUE INDEX IF NOT EXISTS people_job_active ON people_jobs(tmdb_id) WHERE status IN ('queued', 'leased')",
             "CREATE TABLE IF NOT EXISTS people_job_events (id INTEGER PRIMARY KEY, job TEXT, occurred REAL NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_job_authorizations (job TEXT PRIMARY KEY, actor TEXT NOT NULL, name TEXT NOT NULL, grant_reference TEXT NOT NULL)",
@@ -185,6 +185,17 @@ class PeopleJobStore:
             "CREATE TRIGGER IF NOT EXISTS people_job_result_immutable BEFORE UPDATE OF result ON people_jobs WHEN OLD.result IS NOT NULL BEGIN SELECT RAISE(ABORT, 'Immutable job result'); END",
         ):
             db.execute(sql)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(people_jobs)")}
+        if "override_of" not in columns:
+            db.execute("ALTER TABLE people_jobs ADD COLUMN override_of TEXT")
+        index = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='people_job_input'").fetchone()
+        if index and "WHERE override_of IS NULL" not in (index[0] or ""):
+            db.execute("DROP INDEX people_job_input")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_job_input ON people_jobs(tmdb_id,input_sha) WHERE override_of IS NULL")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_job_override_input ON people_jobs(override_of,input_sha) WHERE override_of IS NOT NULL")
+        db.execute(
+            "CREATE TRIGGER IF NOT EXISTS people_job_override_immutable BEFORE UPDATE OF override_of ON people_jobs BEGIN SELECT RAISE(ABORT, 'Immutable override binding'); END"
+        )
         # Existing #130 jobs already have immutable admitted events. A later
         # renewal must never be mistaken for their original dispatcher.
         db.execute(
@@ -275,6 +286,8 @@ class PeopleJobStore:
         connection=None,
         processing_mode="automatic_recovery",
         source_tmdb_path=None,
+        override_of=None,
+        override_revision=None,
     ):
         if not isinstance(processing_mode, str) or processing_mode not in PROCESSING_MODES or (processing_mode == "strict_source" and alternates):
             raise JobError("Choose automatic_recovery or strict_source; strict source forbids alternates.", 400)
@@ -301,7 +314,40 @@ class PeopleJobStore:
                 raise JobError("The claim changed after review. Review this person again.")
             if not any(item.get("tmdb_id") == person["id"] for item in self.people._read()):
                 raise JobError("The canonical People item is unavailable.")
-            previous = db.execute("SELECT id,manifest,owner,status FROM people_jobs WHERE tmdb_id=? AND input_sha=?", (person["id"], sha)).fetchone()
+            if override_of is not None:
+                if not member.get("maintainer") or processing_mode != "strict_source" or not source_tmdb_path or not grant_reference:
+                    raise JobError("A Maintainer and an exact verified TMDb source are required for this exception.", 403)
+                prior_row = db.execute("SELECT * FROM people_jobs WHERE id=? AND tmdb_id=?", (override_of, person["id"])).fetchone()
+                if not prior_row or prior_row["owner"] != owner[0] or prior_row["status"] != "requires_review" or not prior_row["result"]:
+                    raise JobError("The earlier result is unavailable or its claim changed.")
+                prior_result = json.loads(prior_row["result"])
+                if (
+                    prior_result.get("revision") != override_revision
+                    or prior_result.get("outcome") != "exhausted"
+                    or json.loads(prior_row["manifest"]).get("processing_policy", {}).get("mode") != "automatic_recovery"
+                ):
+                    raise JobError("Only an exact exhausted automatic-recovery result can receive this exception.")
+                evaluations = prior_result.get("evidence", {}).get("candidate_evaluations", [])
+                if not any(
+                    e.get("source_sha256") == sha
+                    and e.get("decision") == "rejected"
+                    and e.get("reason") == "head_chop"
+                    and e.get("qa", {}).get("head_chop") == "failed"
+                    and e.get("qa", {}).get("color") == e.get("qa", {}).get("alpha") == "passed"
+                    for e in evaluations
+                ):
+                    raise JobError("The selected photo must have failed only the head-chop check in this result.")
+                existing = db.execute("SELECT id FROM people_jobs WHERE override_of=? AND input_sha=?", (override_of, sha)).fetchone()
+                if existing:
+                    return existing[0], False
+                latest = db.execute("SELECT id FROM people_jobs WHERE tmdb_id=? ORDER BY created DESC,rowid DESC LIMIT 1", (person["id"],)).fetchone()
+                if not latest or latest[0] != override_of:
+                    raise JobError("A newer result exists. Review the latest result instead.")
+            previous = (
+                None
+                if override_of
+                else db.execute("SELECT id,manifest,owner,status FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND override_of IS NULL", (person["id"], sha)).fetchone()
+            )
             if previous:
                 if previous["owner"] != owner[0]:
                     raise JobError("This input belongs to a different historical claim.")
@@ -347,14 +393,19 @@ class PeopleJobStore:
             }
             if source_tmdb_path:
                 manifest["source_provenance"] = {"kind": "tmdb", "tmdb_id": person["id"], "path": source_tmdb_path}
+            if override_of:
+                manifest["processing_policy"]["head_chop_override"] = {"revision": override_revision, "source_sha256": sha}
+                manifest["required_capabilities"].append(OVERRIDE_CAPABILITY)
             self.save_blob(data)
             for alternate in alternates:
                 self.save_blob(alternate)
             db.execute(
-                "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status) VALUES (?,?,?,?,?,?,'queued')",
-                (job, person["id"], owner[0], encoded(manifest), sha, time.time()),
+                "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status,override_of) VALUES (?,?,?,?,?,?,'queued',?)",
+                (job, person["id"], owner[0], encoded(manifest), sha, time.time(), override_of),
             )
             self.event(db, job, "admitted", member["id"])
+            if override_of:
+                self.event(db, job, "head_chop_exception_authorized", member["id"])
             if grant_reference:
                 self.authorize(db, job, member, grant_reference)
             return job, True
@@ -369,7 +420,7 @@ class PeopleJobStore:
 
     def next_authorization(self, credential):
         with self.transaction() as db:
-            self.worker(db, credential)
+            worker = self.worker(db, credential)
             self.expire_leases(db)
             if (
                 db.execute("SELECT paused FROM people_queue_control WHERE id=1").fetchone()[0]
@@ -377,11 +428,13 @@ class PeopleJobStore:
             ):
                 return None
             row = db.execute(
-                "SELECT j.id,j.owner,a.actor,a.grant_reference FROM people_jobs j LEFT JOIN people_job_authorizations a ON a.job=j.id "
+                "SELECT j.id,j.owner,j.manifest,a.actor,a.grant_reference FROM people_jobs j LEFT JOIN people_job_authorizations a ON a.job=j.id "
                 "WHERE j.status='queued' OR (j.status='leased' AND j.expires<=?) ORDER BY j.created LIMIT 1",
                 (time.time(),),
             ).fetchone()
-            return dict(row) if row else None
+            if not row or not set(json.loads(row["manifest"]).get("required_capabilities", [])) <= set(json.loads(worker["capabilities"])):
+                return None
+            return {key: row[key] for key in ("id", "owner", "actor", "grant_reference")}
 
     def hold_authorization(self, authorization, reason):
         # A dispatch problem is not a worker-credential failure. Record only a
@@ -551,6 +604,21 @@ class PeopleJobStore:
             if not isinstance(item, dict) or set(item) != {"source_sha256", "decision", "reason", "qa"}:
                 raise JobError("Invalid photograph evaluation.")
             qa = item["qa"]
+            override = policy.get("head_chop_override")
+            overridden = (
+                isinstance(override, dict)
+                and set(override) == {"revision", "source_sha256"}
+                and isinstance(override["revision"], str)
+                and HEX.fullmatch(override["revision"])
+                and override["source_sha256"] == row["input_sha"]
+                and policy.get("mode") == "strict_source"
+                and row["override_of"] is not None
+                and item.get("source_sha256") == row["input_sha"]
+                and item.get("reason") == "head_chop_override"
+                and isinstance(qa, dict)
+                and qa.get("head_chop") == "failed"
+                and qa.get("color") == qa.get("alpha") == "passed"
+            )
             if (
                 item["source_sha256"] != sources[index]["sha256"]
                 or not isinstance(qa, dict)
@@ -559,9 +627,10 @@ class PeopleJobStore:
                 or not isinstance(item["decision"], str)
                 or item["decision"] not in {"accepted", "rejected"}
                 or not isinstance(item["reason"], str)
-                or item["reason"] not in {"qa_passed", "head_chop", "face_crop", "noncolor", "invalid_alpha", "qa_unavailable", "invalid_image"}
+                or item["reason"] not in {"qa_passed", "head_chop", "face_crop", "noncolor", "invalid_alpha", "qa_unavailable", "invalid_image", "head_chop_override"}
                 or (item["reason"] == "qa_passed" and item["decision"] != "accepted")
-                or (item["decision"] == "accepted") != (all(qa[key] == "passed" for key in REQUIRED_QA) and item["reason"] == "qa_passed")
+                or (item["reason"] == "head_chop_override" and not overridden)
+                or (item["decision"] == "accepted") != ((all(qa[key] == "passed" for key in REQUIRED_QA) and item["reason"] == "qa_passed") or bool(overridden))
                 or (index < len(evaluations) - 1 and item["decision"] != "rejected")
             ):
                 raise JobError("Photograph decisions do not match required QA checks or source order.")
@@ -857,6 +926,24 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
     def rotate_worker(worker_id):
         """Replace the credential once, preserving worker identity and status."""
         click.echo(encoded({"worker_id": worker_id, "credential": store.rotate(worker_id)}))
+
+    @blueprint.cli.command("worker-head-chop-override")
+    @click.argument("worker_id")
+    @click.option("--enabled/--disabled", required=True)
+    def worker_head_chop_override(worker_id, enabled):
+        """Grant this capability only after installing a qualified worker."""
+        with store.transaction() as db:
+            row = db.execute("SELECT capabilities FROM people_workers WHERE id=?", (worker_id,)).fetchone()
+            if not row:
+                raise click.ClickException("Unknown worker")
+            capabilities = set(json.loads(row[0]))
+            if enabled and not {"high-memory", RECOVERY_CAPABILITY} <= capabilities:
+                raise click.ClickException("The worker must already support v2 recovery")
+            if db.execute("SELECT 1 FROM people_jobs WHERE worker=? AND status='leased'", (worker_id,)).fetchone():
+                raise click.ClickException("Wait for the worker's active lease to finish")
+            capabilities.add(OVERRIDE_CAPABILITY) if enabled else capabilities.discard(OVERRIDE_CAPABILITY)
+            db.execute("UPDATE people_workers SET capabilities=? WHERE id=?", (encoded(sorted(capabilities)), worker_id))
+            store.event(db, None, "worker_head_chop_override_enabled" if enabled else "worker_head_chop_override_disabled", worker_id)
 
     @blueprint.cli.command("queue-status")
     @click.option("--paused/--running", required=True)

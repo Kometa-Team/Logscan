@@ -244,6 +244,119 @@ def test_exhausted_quality_has_review_evidence_no_previews_and_no_infrastructure
     assert staged.status_code == 400
 
 
+def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    manifest = lease["manifest"]
+    sha = manifest["input"]["sha256"]
+    evidence = {
+        "job_id": worker.job,
+        "attempt": 1,
+        "tmdb_id": 777,
+        "input_sha256": sha,
+        "manifest_sha256": lease["manifest_sha256"],
+        "contract": manifest["contract"],
+        "models": manifest["models"],
+        "selected_input_sha256": None,
+        "output_sha256": {},
+        "processing_outcome": "exhausted",
+        "candidate_evaluations": [evaluation(sha)],
+    }
+    result = worker.client.post(f"/api/people-worker/jobs/{worker.job}/result", data={"evidence": json.dumps(evidence)}, headers=worker.attempt_headers)
+    assert result.status_code == 200
+    old_job = worker.job
+    revision = result.json["result"]["revision"]
+    staged = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    assert staged.status_code == 201
+    request = {"stage_id": staged.json["stage_id"], "revision": revision}
+    monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda person: image_bytes(color="red"))
+    other_stage = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    assert other_stage.status_code == 201
+    assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json={**request, "stage_id": other_stage.json["stage_id"]}, headers=headers).status_code == 409
+    assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json=request).status_code == 403
+    contributor, contributor_headers = login(app, "111")
+    assert contributor.post(f"/api/people/jobs/{old_job}/head-chop-override", json=request, headers=contributor_headers).status_code == 403
+    assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json={**request, "revision": "0" * 64}, headers=headers).status_code == 409
+    response = client.post(f"/api/people/jobs/{old_job}/head-chop-override", json=request, headers=headers)
+    assert response.status_code == 200 and response.json["created"]
+    assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json=request, headers=headers).json["created"] is False
+    assert worker.poll().json["lease"] is None
+    with store.transaction() as db:
+        db.execute("UPDATE people_workers SET capabilities=json_insert(capabilities, '$[#]', ?) WHERE id=?", ("people-headchop-review-v1", worker.id))
+    override_lease = worker.lease()
+    assert override_lease["manifest"]["processing_policy"]["head_chop_override"] == {"revision": revision, "source_sha256": sha}
+    allowed = evaluation(sha, accepted=True)
+    allowed["reason"] = "head_chop_override"
+    allowed["qa"]["head_chop"] = "failed"
+    invalid = {**allowed, "qa": {**allowed["qa"], "alpha": "failed"}}
+    assert worker.result(candidate_evaluations=[invalid]).status_code == 409
+    invalid_colour = {**allowed, "qa": {**allowed["qa"], "color": "failed"}}
+    assert worker.result(candidate_evaluations=[invalid_colour]).status_code == 409
+    done = worker.result(candidate_evaluations=[allowed])
+    assert done.status_code == 200 and not done.json["approved"] and not done.json["published"]
+    assert done.json["result"]["evidence"]["candidate_evaluations"][0]["qa"]["head_chop"] == "failed"
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT status FROM people_jobs WHERE id=?", (old_job,)).fetchone()[0] == "requires_review"
+
+
+def test_override_migrates_actual_legacy_schema_idempotently():
+    db = sqlite3.connect(":memory:")
+    db.executescript(
+        "CREATE TABLE people_claims(tmdb_id INTEGER PRIMARY KEY,discord_id TEXT,name TEXT);"
+        "INSERT INTO people_claims VALUES(777,'111','Owner');"
+        "CREATE TABLE people_jobs(id TEXT PRIMARY KEY,tmdb_id INTEGER NOT NULL,owner TEXT NOT NULL,manifest TEXT NOT NULL,input_sha TEXT NOT NULL,created REAL NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,worker TEXT,token TEXT,expires REAL,heartbeat REAL,started REAL,result TEXT,error TEXT);"
+        "CREATE UNIQUE INDEX people_job_input ON people_jobs(tmdb_id,input_sha);"
+        "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status,result) VALUES('old',777,'111','{}','hash',1,'requires_review','evidence');"
+        "CREATE TABLE people_job_events(id INTEGER PRIMARY KEY,job TEXT,occurred REAL NOT NULL,event TEXT NOT NULL,actor TEXT NOT NULL);"
+        "INSERT INTO people_job_events VALUES(1,'old',1,'admitted','111');"
+        "CREATE TABLE people_job_candidates(job TEXT NOT NULL,ordinal INTEGER NOT NULL,sha TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(job,sha),UNIQUE(job,ordinal));"
+        "INSERT INTO people_job_candidates VALUES('old',0,'candidate','metadata');"
+    )
+    PeopleJobStore.schema(db)
+    PeopleJobStore.schema(db)
+    assert tuple(db.execute("SELECT id,owner,result,override_of FROM people_jobs").fetchone()) == ("old", "111", "evidence", None)
+    assert tuple(db.execute("SELECT * FROM people_claims").fetchone()) == (777, "111", "Owner")
+    assert tuple(db.execute("SELECT event,actor FROM people_job_events").fetchone()) == ("admitted", "111")
+    assert tuple(db.execute("SELECT sha,source FROM people_job_candidates").fetchone()) == ("candidate", "metadata")
+    assert "WHERE override_of IS NULL" in db.execute("SELECT sql FROM sqlite_master WHERE name='people_job_input'").fetchone()[0]
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status) VALUES('duplicate',777,'111','{}','hash',2,'queued')")
+
+
+def test_override_index_migrates_without_losing_existing_jobs(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    source_sha = store.status(777)[0]["manifest"]["input"]["sha256"]
+    artifact_before = store.blob(source_sha)
+    with store.transaction() as db:
+        before = db.execute("SELECT id,manifest FROM people_jobs").fetchall()
+        db.execute("DROP INDEX people_job_input")
+        db.execute("CREATE UNIQUE INDEX people_job_input ON people_jobs(tmdb_id,input_sha)")
+        PeopleJobStore.schema(db)
+        after = db.execute("SELECT id,manifest FROM people_jobs").fetchall()
+        assert [tuple(row) for row in before] == [tuple(row) for row in after]
+        assert "WHERE override_of IS NULL" in db.execute("SELECT sql FROM sqlite_master WHERE name='people_job_input'").fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE people_jobs SET override_of='changed'")
+    assert store.blob(source_sha) == artifact_before
+
+
+def test_override_capability_requires_an_operator_and_a_qualified_worker(console):
+    app, store, _, _ = console
+    old_worker, _ = store.register("old", ["cpu", "people-source-only"])
+    qualified_worker, _ = store.register("qualified", ["cpu", "people-source-only", "high-memory", "people-candidate-recovery-v2"])
+    runner = app.test_cli_runner()
+    assert runner.invoke(args=["people_jobs", "worker-head-chop-override", old_worker, "--enabled"]).exit_code != 0
+    assert runner.invoke(args=["people_jobs", "worker-head-chop-override", qualified_worker, "--enabled"]).exit_code == 0
+    with store.transaction(read=True) as db:
+        assert "people-headchop-review-v1" in json.loads(db.execute("SELECT capabilities FROM people_workers WHERE id=?", (qualified_worker,)).fetchone()[0])
+    assert runner.invoke(args=["people_jobs", "worker-head-chop-override", qualified_worker, "--disabled"]).exit_code == 0
+
+
 def test_contributor_individual_work_is_own_claim_only_and_console_is_private(console):
     app, store, _, _ = console
     owner, headers = login(app, "111")
