@@ -115,7 +115,9 @@
   async function refreshCounts() {
     if (!opened || !member || !activeCountQuery || individual) return;
     const current = generation;
-    const data = await api(`${inventoryPath()}?${activeCountQuery}`);
+    const query = new URLSearchParams(activeCountQuery);
+    if (maintainer) query.set("counts_only", "1");
+    const data = await api(`${inventoryPath()}?${query}`);
     if (!opened || !member || current !== generation) return;
     if (maintainer) showCounts(data.counts);
   }

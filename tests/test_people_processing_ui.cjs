@@ -172,6 +172,7 @@ test("background count updates preserve selection, results and the applied filte
   assert.equal(h.get("count").textContent, "1 selected");
   assert.equal(h.get("rows").children[0], originalCard);
   assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("q"), "");
+  assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("counts_only"), "1");
 });
 
 test("polling, manual refresh and transient verification preserve an open photo and batch review", async () => {

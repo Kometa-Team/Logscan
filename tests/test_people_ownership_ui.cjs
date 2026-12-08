@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 function harness(responses) {
-  const renders = [], calls = [], states = [], timers = new Map(), events = {};
+  const renders = [], calls = [], states = [], processingStates = [], timers = new Map(), events = {};
   let nextTimer = 0;
   const clock = { now: 0 };
   class TestDate extends Date { static now() { return clock.now; } }
@@ -12,7 +12,7 @@ function harness(responses) {
   let reloads = 0;
   const sandbox = vm.createContext({
     document: { querySelector: () => retry },
-    window: { addEventListener(name, callback) { events[name] = callback; } },
+    window: { addEventListener(name, callback) { events[name] = callback; }, PeopleProcessing: { authorization: (state) => processingStates.push(state.state) } },
     renderPeoplePage: (data) => renders.push(data), updatePeopleAuthorization: (state) => states.push(state),
     loadPeoplePage: () => { reloads += 1; },
     URLSearchParams, AbortController, Date: TestDate,
@@ -27,7 +27,7 @@ function harness(responses) {
     },
   });
   vm.runInContext(readFileSync("logscan_web/static/people_ownership.js", "utf8"), sandbox);
-  return { renders, calls, states, timers, events, clock, retry,
+  return { renders, calls, states, processingStates, timers, events, clock, retry,
     show: (data) => sandbox.window.PeopleOwnership.show(data),
     failure: (state) => sandbox.window.PeopleOwnership.failure(state),
     claimed: (id, data) => sandbox.window.PeopleOwnership.claimed(id, data),
@@ -56,6 +56,7 @@ test("initial ownership verifies without Check again and is independent of every
   assert.equal(h.calls.length, 1);
   assert.match(h.calls[0].url, /^\/api\/people\/ownership\?ids=703$/);
   assert.equal(h.latest().people[0].can_claim, true);
+  assert.deepEqual(h.processingStates, ["verifying", "verified"]);
 });
 
 test("a successful claim updates visible ownership without another verification request", async () => {
@@ -162,6 +163,16 @@ test("round-trip delay is deducted from the server lifetime and polling never re
   h.show(page()); h.clock.now = 10000; resolve(verified(20)); await h.settle();
   assert([...h.timers.values()].some((entry) => entry.delay === 10000));
   h.clock.now = 20001; h.show(page()); await h.settle();
+  assert.equal(h.calls.length, 2);
+});
+
+test("public polling does not reverify before the bounded browser display expires", async () => {
+  const h = harness([verified(60), verified(60)]);
+  h.show(page()); await h.settle();
+  for (let i = 0; i < 5; i++) { h.clock.now += 10000; h.show(page()); }
+  assert.equal(h.calls.length, 1);
+  assert([...h.timers.values()].some((entry) => entry.delay === 60000));
+  h.clock.now = 60001; h.show(page()); await h.settle();
   assert.equal(h.calls.length, 2);
 });
 

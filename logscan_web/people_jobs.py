@@ -22,7 +22,7 @@ from PIL import Image, UnidentifiedImageError
 
 from .people_images import tmdb_image_path
 from .storage import PeopleStore
-from .support import PeopleAuthorizationError, people_job_member, people_session_member
+from .support import PeopleAuthorizationError, people_cached_member, people_job_member, people_session_member
 
 CONTRACT = "source-only-1000x1500-v1"
 RECOVERY_CAPABILITY = "people-candidate-recovery-v2"
@@ -761,12 +761,12 @@ def create_people_jobs_blueprint(root, verify_person, inventory):
             503,
         )
 
-    def human(*, mutate=False, recent=False):
+    def human(*, mutate=False, recent=False, cache_only=False):
         if mutate:
             token = session.get("people_csrf", "")
             if not token or not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), token.encode()):
                 abort(403)
-        return people_session_member(claim_cache=recent)
+        return people_cached_member() if cache_only else people_session_member(claim_cache=recent)
 
     def credential():
         value = request.headers.get("Authorization", "")
