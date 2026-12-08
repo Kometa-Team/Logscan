@@ -9,7 +9,7 @@ const context = vm.createContext({ document: { createElement: (tag) => ({
   append(...children) { this.children.push(...children); },
 }) } });
 vm.runInContext(source.slice(source.indexOf("function styleAvailability("), source.indexOf("function addPerson(")), context);
-vm.runInContext(source.slice(source.indexOf("function sourceBadges("), source.indexOf("async function runAction(")), context);
+vm.runInContext(source.slice(source.indexOf("function sourceBadges("), source.indexOf("function styleAvailability(")), context);
 
 for (const [name, primary, transparent, summary] of [
   ["primary-only missing", "missing", "present", "Source availability: 1 missing"],
@@ -98,7 +98,7 @@ function searchHarness(responses) {
   });
   vm.runInContext(readFileSync("logscan_web/static/people_images.js", "utf8"), sandbox);
   vm.runInContext("const { imageCard, noImage, googleImageSearchTile } = window.PeopleImages; const gallery = document.createElement('div'); const actionsEnabled = false;", sandbox);
-  vm.runInContext(source.slice(source.indexOf("function addImage("), source.indexOf("async function runAction(")), sandbox);
+  vm.runInContext(source.slice(source.indexOf("function addImage("), source.indexOf("function styleAvailability(")), sandbox);
   vm.runInContext(source.slice(source.indexOf("function styleAvailability("), source.indexOf("function pageLink(")), sandbox);
   vm.runInContext(readFileSync("logscan_web/static/people_search.js", "utf8"), sandbox);
   return { ids, calls, sandbox, async search(value) {
@@ -112,10 +112,33 @@ function descendants(element, predicate) {
   return [element, ...(element.children || []).flatMap((child) => typeof child === "object" ? descendants(child, predicate) : [])].filter(predicate);
 }
 
+test("People cards show truthful workflow steps without legacy actions", () => {
+  const h = searchHarness([]);
+  const base = { ownership_visible: true, is_owner: true, owner: { name: "Owner" } };
+  const cases = [
+    [undefined, "Claimed — awaiting processing", "Process"],
+    ["queued", "Queued for worker", "Process"], ["leased", "Processing", "Process"],
+    ["requires_review", "Requires QA intervention", "Review"], ["processed", "Awaiting human review", "Review"],
+    ["approved", "Approved — awaiting publication", "Publish"], ["dead", "Processing failed", "Process"],
+    ["approval_integrity_failed", "Approval needs attention", "Review"],
+  ];
+  for (const [status, label, step] of cases) {
+    const view = h.sandbox.workflowDisplay({ ...base, processing_status: status });
+    assert.equal(view.children[0].textContent, label);
+    assert.equal(view.children[2].children.find((item) => item.attributes["aria-current"] === "step").textContent, step);
+  }
+  assert.equal(h.sandbox.workflowDisplay({ people_image_status: "complete" }).children[0].textContent, "Existing artwork available");
+  assert.equal(h.sandbox.workflowDisplay({ ownership_visible: true, owner: null }).children[0].textContent, "Unclaimed");
+  assert.equal(h.sandbox.workflowDisplay({}).children[0].textContent, "Sign in to view workflow");
+  for (const legacy of ["Mark complete", "Flag for review", "Exclude this person", "runAction("]) assert.equal(source.includes(legacy), false);
+  const css = readFileSync("logscan_web/static/styles.css", "utf8");
+  assert.match(css, /people-card-workflow-steps\s*\{[^}]*flex-wrap:\s*wrap/);
+});
+
 test("membership diagnostics offer reauthorization without enabling claims or accepting a remote link", () => {
   const ids = Object.fromEntries(["people-authorization", "people-authorization-message", "people-reauthorize"].map((id) => [id, { hidden: false, textContent: "", href: "/support/authorize?next=/people" }]));
   const sandbox = vm.createContext({ document: { querySelector: (selector) => ids[selector.slice(1)] } });
-  vm.runInContext(source.slice(source.indexOf("function updatePeopleAuthorization("), source.indexOf("async function runAction(")), sandbox);
+  vm.runInContext(source.slice(source.indexOf("function updatePeopleAuthorization("), source.indexOf("function styleAvailability(")), sandbox);
   for (const state of ["anonymous", "verified", "reauthorization_required", "membership_denied", "service_unavailable", "credential_storage_unavailable"]) {
     sandbox.updatePeopleAuthorization({ state, message: "<private-looking text>", reauthorize_url: "https://evil.invalid" });
     assert.equal(ids["people-authorization"].hidden, ["anonymous", "verified"].includes(state));
@@ -140,7 +163,7 @@ test("private Ownership filter choices require verified membership in the UI", (
   const filter = { options: ["all", "unclaimed", "mine", "others"].map((value) => ({ value })) };
   const ids = { "#people-authorization": {}, "#people-authorization-message": {}, "#people-reauthorize": {}, "#people-verify-retry": {}, "#ownership-filter": filter };
   const sandbox = vm.createContext({ document: { querySelector: (selector) => ids[selector] } });
-  vm.runInContext(source.slice(source.indexOf("function updatePeopleAuthorization("), source.indexOf("async function runAction(")), sandbox);
+  vm.runInContext(source.slice(source.indexOf("function updatePeopleAuthorization("), source.indexOf("function styleAvailability(")), sandbox);
   for (const state of ["anonymous", "verifying", "service_unavailable", "membership_denied", "verified"]) {
     sandbox.updatePeopleAuthorization({ state });
     assert.equal(filter.options[0].disabled, false);
@@ -156,20 +179,6 @@ test("request-time authorization failures expose the verify link in the existing
   assert.equal(harness.ids["people-authorization"].hidden, false);
   assert.equal(harness.ids["people-reauthorize"].hidden, false);
   assert.equal(button.disabled, false);
-});
-
-test("Maintainer Check and Exclude still accept successful empty 204 responses", async () => {
-  for (const action of ["check", "exclude"]) {
-    let removed = false;
-    const sandbox = vm.createContext({
-      document: { querySelector: () => ({ dataset: { csrf: "server-token" } }) },
-      gallery: { children: [1] },
-      fetch: async () => ({ ok: true, json: () => { throw new Error("204 has no JSON"); } }),
-    });
-    vm.runInContext(source.slice(source.indexOf("async function runAction("), source.indexOf("function styleAvailability(")), sandbox);
-    await sandbox.runAction({ person_key: "tmdb-777" }, action, { remove: () => { removed = true; } });
-    assert.equal(removed, true);
-  }
 });
 
 test("claim controls send only CSRF and the canonical item, and failures preserve ownership", async () => {

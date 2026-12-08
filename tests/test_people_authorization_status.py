@@ -414,7 +414,7 @@ def test_late_poll_success_cannot_repopulate_preview_after_newer_mutation_denial
         pending = executor.submit(first.get, "/api/people?background=1")
         try:
             assert started.wait(5)
-            mutation = executor.submit(second.post, "/api/people/tmdb-777/check", headers=headers)
+            mutation = executor.submit(second.post, "/api/people/tmdb-777/jobs", headers=headers, json={})
             assert waiting.wait(5)
         finally:
             release.set()

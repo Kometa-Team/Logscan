@@ -158,8 +158,8 @@ blocked until consent succeeds. Anonymous submission is unchanged.
 
 Use the existing Client ID/Secret, guild, roles and exact registered callback;
 configure the required separate encryption keyring. No bot invite is necessary. After deployment, with
-the bot token unset, verify member login and Claim work, Maintainer Check/Exclude/
-Flag controls, missing CSRF rejection, reauthorization from an old session, and
+the bot token unset, verify member login and Claim work, missing CSRF rejection,
+reauthorization from an old session, and
 anonymous requests. Confirm role removal and leaving the guild deny the next
 protected operation, and a Discord outage cannot grant access. Exercise expiry
 and refresh in staging without logging token responses or copying production

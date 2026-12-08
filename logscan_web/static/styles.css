@@ -139,7 +139,6 @@ button { cursor: pointer; }
 .person-card > .image-row { grid-template-columns: minmax(0, 150px); grid-auto-flow: row; margin: 18px 0; }
 .person-card.missing-kometa-person { border-color: rgba(251,191,36,.38); background: color-mix(in srgb, var(--surface) 94%, var(--warning) 6%); box-shadow: inset 3px 0 0 rgba(251,191,36,.62), 0 0 24px rgba(251,191,36,.07); }
 .person-card.missing-kometa-person:hover { border-color: rgba(251,191,36,.55); box-shadow: inset 3px 0 0 rgba(251,191,36,.78), 0 0 30px rgba(251,191,36,.11); }
-.flagged-person { border-color: rgba(251, 146, 60, .7); box-shadow: 0 0 28px rgba(251, 146, 60, .2); }
 .person-card h2 { font-size: 1.3rem; }
 .person-card h2 a { color: var(--text); text-decoration: none; }
 .person-card h2 a:hover { color: var(--accent-bright); }
@@ -167,20 +166,6 @@ button { cursor: pointer; }
 .inline-plus-icon { display: inline-block; width: .95rem; height: .95rem; margin: 0 .1rem; vertical-align: -.15rem; fill: none; stroke: var(--accent-bright); stroke-width: 2; stroke-linecap: round; }
 .person-card p a, .person-detail .hero-copy a { color: var(--accent-bright); }
 .person-actions { display: flex; justify-content: flex-end; }
-.person-controls { position: absolute; top: 20px; right: 20px; display: flex; gap: 8px; }
-.exclude-person, .ok-person { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; font-size: .78rem; }
-.exclude-person .fa-ban { display: block; font-family: "Font Awesome 6 Free"; font-size: 1rem; font-style: normal; font-weight: 900; line-height: 1; }
-.ok-person { border: 1px solid rgba(74, 222, 128, .42); border-radius: 9px; background: rgba(74, 222, 128, .12); color: #bbf7d0; }
-.ok-person:hover { border-color: rgba(74, 222, 128, .78); background: rgba(74, 222, 128, .23); color: #dcfce7; }
-.ok-person .fa-check { display: block; font-family: "Font Awesome 6 Free"; font-size: 1rem; font-style: normal; font-weight: 900; line-height: 1; }
-.flag-person { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border: 1px solid rgba(251, 146, 60, .48); border-radius: 9px; background: rgba(251, 146, 60, .12); color: #fed7aa; }
-.flag-person:hover { border-color: rgba(251, 146, 60, .82); background: rgba(251, 146, 60, .22); color: #ffedd5; }
-.flag-person .fa-flag { display: block; font-family: "Font Awesome 6 Free"; font-size: .95rem; font-style: normal; font-weight: 900; line-height: 1; }
-.flag-confirm-button { padding: 11px 15px; border: 1px solid rgba(251, 146, 60, .48); border-radius: 9px; background: rgba(251, 146, 60, .12); color: #fed7aa; font-weight: 650; }
-.flag-confirm-button:hover { background: rgba(251, 146, 60, .22); }
-.flag-reason { display: flex; gap: 9px; margin: 16px 0 -2px; padding: 11px 13px; border: 1px solid rgba(251, 146, 60, .4); border-radius: 9px; background: rgba(251, 146, 60, .1); color: #fed7aa; font-size: .84rem; line-height: 1.45; }
-.flag-reason strong { color: #ffedd5; white-space: nowrap; }
-.flag-reason-input { width: 100%; min-height: 100px; margin-top: 18px; padding: 12px; resize: vertical; border: 1px solid var(--border); border-radius: 9px; background: #080b16; color: var(--text); font: inherit; }
 .pagination { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 32px; color: var(--muted); font-size: .85rem; }
 .pagination a { text-decoration: none; }
 .pagination-disabled { opacity: .4; }
@@ -257,7 +242,6 @@ h1 { margin: 0; max-width: 740px; font-size: clamp(2.5rem, 6vw, 4.35rem); line-h
 .people-owner-label:not([hidden]) { display: inline-flex; }
 .people-owner-label .fa-check { color: var(--accent-bright); font-size: .72rem; }
 .people-ownership .people-claim-button { min-height: 40px; padding: 8px 13px; border-color: rgba(148,151,255,.55); color: var(--accent-bright); }
-.has-person-controls .person-identity { padding-right: 130px; }
 .source-badges { display: inline-flex; flex-wrap: wrap; gap: 7px; }
 .source-badge { padding: 5px 8px; border: 1px solid currentColor; border-radius: 6px; font-size: .68rem; font-weight: 700; text-decoration: none; text-transform: uppercase; }
 a.source-badge:hover { filter: brightness(1.2); }
@@ -652,7 +636,6 @@ footer { width: min(1040px, calc(100% - 40px)); margin: 100px auto 0; padding: 2
   .dynamic-tag-filter { justify-content: space-between; min-height: 40px; padding: 6px 10px; text-align: left; line-height: 1.25; }
   .tag-filter-examples summary { width: 38px; height: 40px; }
   .person-card { padding: 18px; content-visibility: visible; contain-intrinsic-size: none; }
-  .has-person-controls .person-identity { padding-right: 0; padding-top: 34px; }
   .person-card h2 { font-size: 1.08rem; }
   .image-row, .image-gallery { display: grid; grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(220px, 78vw); justify-content: start; overflow-x: auto; overscroll-behavior-inline: contain; scroll-snap-type: inline mandatory; scrollbar-width: thin; }
   .image-row .image-tile, .image-gallery .image-tile { scroll-snap-align: start; }
@@ -1119,3 +1102,8 @@ footer { width: min(1040px, calc(100% - 40px)); margin: 100px auto 0; padding: 2
   .processing-row img { max-height: 180px; }
   .processing-output-grid { grid-template-columns: 1fr; }
 }
+.people-card-workflow { flex-basis: 100%; min-width: 0; margin-top: 8px; }
+.people-card-workflow p { margin: 4px 0 8px; }
+.people-card-workflow-steps { display: flex; flex-wrap: wrap; gap: 4px; padding: 0; margin: 0; list-style: none; font-size: .8rem; }
+.people-card-workflow-steps li:not(:last-child)::after { content: " →"; margin-left: 4px; }
+.people-card-workflow-steps li[aria-current="step"] { font-weight: 700; color: #a5f3d0; }
