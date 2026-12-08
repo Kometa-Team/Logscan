@@ -42,6 +42,7 @@
   let reviews = [];
   let countsTimer = null;
   let activeCountQuery = "";
+  let manualRefreshPending = false;
   const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["needs-attention", "Failed / Needs attention"], ["all", "all"]];
 
   function node(tag, text, className) {
@@ -111,16 +112,19 @@
     for (const [id, status] of statusViews) element(`count-${id}`).textContent = String(counts?.[status] ?? "—");
     element("count-unclaimed").textContent = String(counts?.Unclaimed ?? "\u2014");
   }
+  async function refreshCounts() {
+    if (!opened || !member || !activeCountQuery || individual) return;
+    const current = generation;
+    const data = await api(`${inventoryPath()}?${activeCountQuery}`);
+    if (!opened || !member || current !== generation) return;
+    if (maintainer) showCounts(data.counts);
+  }
   function scheduleCounts() {
     clearTimeout(countsTimer);
     if (!opened || !member || !maintainer || individual) return;
     countsTimer = setTimeout(async () => {
-      const current = generation;
       try {
-        if (!busy && !document.hidden && activeCountQuery) {
-          const data = await api(`/api/people/processing?${activeCountQuery}`);
-          if (opened && maintainer && !individual && current === generation) showCounts(data.counts);
-        }
+        if (!busy && !document.hidden) await refreshCounts();
       } catch { /* Keep the last counts; explicit refresh reports errors. */ }
       finally { scheduleCounts(); }
     }, 30000);
@@ -132,11 +136,12 @@
   }
   function inventoryPath() { return maintainer ? "/api/people/processing" : "/api/people/ownership/inventory"; }
   function sync() {
-    element("open").hidden = !member;
+    element("open").hidden = !member && !opened;
+    element("open").disabled = !member;
     element("open").textContent = maintainer ? "Processing Console" : "Manage claims";
     element("title").textContent = maintainer || individual ? "Processing Console" : "Manage claims";
     element("instructions").hidden = !maintainer && !individual;
-    panel.hidden = !member || !opened;
+    panel.hidden = !opened;
     element("filters").hidden = Boolean(individual);
     element("views").hidden = Boolean(individual) || !maintainer;
     element("status-label").hidden = !maintainer;
@@ -145,10 +150,10 @@
     element("review").hidden = !maintainer && !individual;
     element("controls").disabled = busy || !member;
     element("selection").hidden = Boolean(individual);
-    element("prev").disabled = busy || Boolean(individual) || page <= 1;
-    element("next").disabled = busy || Boolean(individual) || page >= totalPages;
+    element("prev").disabled = busy || !member || Boolean(individual) || page <= 1;
+    element("next").disabled = busy || !member || Boolean(individual) || page >= totalPages;
     ["review", "select-page", "select-all", "clear", "refresh", "claim-selected", "unclaim-selected"].forEach((id) => { element(id).disabled = busy || !member; });
-    ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = !member || Boolean(individual); element(id).disabled ||= !selected.ids().length; });
+    ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = Boolean(individual); element(id).disabled ||= !selected.ids().length; });
     element("submit").disabled = busy || !member || !reviews.some((review) => review.people.some((person) => person.eligible));
     panel.setAttribute("aria-busy", String(busy));
   }
@@ -192,14 +197,18 @@
     policyLabel.append(policy);
     let loaded = false;
     const loadProfiles = async () => {
+      const current = generation;
       const data = await api(`/api/people/tmdb-${person.tmdb_id}/processing/photos`);
+      if (!member || current !== generation) return;
       grid.replaceChildren();
       loaded = true;
       if (!data.profiles.length) { grid.append(node("p", "No verified TMDb photographs available.")); return; }
       const choices = [];
       data.profiles.forEach((photo, index) => {
         const choice = button(`Choose photo ${index + 1}`, async () => {
+          const choiceGeneration = generation;
           const result = await post(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { source: "tmdb", path: photo.path });
+          if (!member || choiceGeneration !== generation) return;
           stages.set(person.tmdb_id, result.stage_id); sourceModes.set(person.tmdb_id, "automatic_recovery");
           selectedPaths.set(person.tmdb_id, photo.path);
           choices.forEach(([item, path]) => item.setAttribute("aria-pressed", String(path === photo.path)));
@@ -507,7 +516,13 @@
   }));
   element("prev").addEventListener("click", () => run(async () => { page = Math.max(1, page - 1); await load(); }));
   element("next").addEventListener("click", () => run(async () => { page = Math.min(totalPages, page + 1); await load(); }));
-  element("refresh").addEventListener("click", () => run(load));
+  element("refresh").addEventListener("click", async () => {
+    if (manualRefreshPending || busy || !member) return;
+    manualRefreshPending = true;
+    try { await refreshCounts(); }
+    catch (error) { element("message").textContent = error.message; }
+    finally { manualRefreshPending = false; }
+  });
   element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); render(); }));
   element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`${inventoryPath()}?${query}`); selected.add(data.ids); invalidate(); render(); }));
   element("clear").addEventListener("click", () => { selected.clear(); replacements.clear(); invalidate(); render(); });
@@ -519,13 +534,22 @@
   element("back").addEventListener("click", () => { invalidate(); sync(); });
   window.PeopleProcessing = {
     authorization(value) {
-      const previouslyMaintainer = maintainer;
-      member = value.state === "verified" && Boolean(value.contributor);
-      maintainer = member && Boolean(value.maintainer);
-      if (previouslyMaintainer && !maintainer) { ++generation; opened = false; rows = []; selected.clear(); replacements.clear(); invalidate(); }
-      if (!member) ++generation;
-      if (!member) panel.hidden = true;
-      if (!member || !maintainer) scheduleCounts();
+      const verified = value.state === "verified";
+      const nextMember = verified && Boolean(value.contributor);
+      const nextMaintainer = nextMember && Boolean(value.maintainer);
+      const revoked = (verified && (!nextMember || (maintainer && !nextMaintainer))) ||
+        ["anonymous", "membership_denied"].includes(value.state);
+      if (!nextMember) ++generation;
+      if (revoked) {
+        opened = false; individual = null; rows = []; pendingOwnership = null; selected.clear(); replacements.clear();
+        stages.clear(); sourceModes.clear(); selectedPaths.clear(); invalidate();
+        element("rows").replaceChildren(); element("review-rows").replaceChildren(); count();
+        if (element("image-viewer").open) element("image-viewer").close();
+        element("image-full").removeAttribute("src");
+      }
+      member = nextMember;
+      if (verified || revoked) maintainer = nextMaintainer;
+      scheduleCounts();
       sync();
     },
     individual(person) {
