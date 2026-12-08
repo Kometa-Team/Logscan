@@ -1111,6 +1111,43 @@ def test_explicit_verified_tmdb_choice_is_bound_to_preview_manifest_and_worker(c
     assert evidence["selected_source_sha256"] == selected["sha256"]
 
 
+def test_repeated_photo_staging_reuses_exact_actor_source_without_extending_expiry(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    monkeypatch.setattr(people_processing, "verified_tmdb_profiles", lambda _: ["/one.jpg", "/two.jpg"])
+    first = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/one.jpg"}, headers=headers)
+    assert first.status_code == 201
+    stage_id = first.json["stage_id"]
+    with store.transaction(read=True) as db:
+        expiry = db.execute("SELECT expires FROM people_source_stages WHERE id=?", (stage_id,)).fetchone()[0]
+    second = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/one.jpg"}, headers=headers)
+    assert second.json["stage_id"] == stage_id
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT expires FROM people_source_stages WHERE id=?", (stage_id,)).fetchone()[0] == expiry
+        assert db.execute("SELECT COUNT(*) FROM people_source_stages WHERE actor='999'").fetchone()[0] == 1
+    different = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/two.jpg"}, headers=headers)
+    assert different.status_code == 201 and different.json["stage_id"] != stage_id
+    outsider, outsider_headers = login(app, "222")
+    assert outsider.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb", "path": "/one.jpg"}, headers=outsider_headers).status_code == 403
+
+
+def test_staging_works_above_old_limit_and_is_still_bounded(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers = login(app)
+    with store.transaction() as db:
+        db.executemany(
+            "INSERT INTO people_source_stages VALUES (?,?,?,?,?,?)",
+            [(f"{index:032x}", "999", 777, "f" * 64, "tmdb:/old.jpg", 9999999999) for index in range(120)],
+        )
+    staged = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    assert staged.status_code == 201
+    monkeypatch.setattr(people_processing, "MAX_ACTIVE_STAGES_PER_ACTOR", 121)
+    assert client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers).json["stage_id"] == staged.json["stage_id"]
+    monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda _: image_bytes(color="red"))
+    blocked = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    assert blocked.status_code == 429 and "staging limit" in blocked.json["error"]
+
+
 @pytest.mark.parametrize("modes", [{"777": "arbitrary"}, {"777": None}, {"778": "strict_source"}, [], "strict_source"])
 def test_per_source_policy_requires_a_staged_selected_person(console, modes):
     app, _, _, _ = console
