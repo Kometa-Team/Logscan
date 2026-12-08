@@ -174,6 +174,64 @@ test("background count updates preserve selection, results and the applied filte
   assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("q"), "");
 });
 
+test("polling, manual refresh and transient verification preserve an open photo and batch review", async () => {
+  let counts = 0;
+  const h = harness((path) => {
+    if (path.endsWith("/processing/photos")) return { profiles: [{ path: "/chosen.jpg", preview_url: "/preview" }] };
+    if (path.endsWith("/processing/source")) return { stage_id: "b".repeat(32) };
+    if (path.endsWith("/processing/review")) return reviewed;
+    return { ...listed, counts: { all: ++counts } };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const card = h.get("rows").children[0];
+  const picker = all(card).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
+  picker.open = true; await picker.events.toggle();
+  await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  await h.click("review");
+  const reviewCard = h.get("review-rows").children[0];
+  h.get("query").value = "unsaved search";
+  let scrollCalls = 0;
+  h.get("console").scrollIntoView = () => { scrollCalls++; };
+  h.get("query").focus();
+  for (let i = 0; i < 3; i++) await h.refreshCounts();
+  await h.click("refresh");
+  for (const state of ["verifying", "service_unavailable", "rate_limited", "credential_storage_unavailable", "reauthorization_required"]) {
+    h.ui.authorization({ state });
+    assert.equal(h.get("console").hidden, false);
+    assert.equal(h.get("controls").disabled, true);
+    assert.equal(h.get("submit").disabled, true);
+    h.ui.authorization(verified);
+    assert.equal(h.get("controls").disabled, false);
+  }
+  assert.equal(h.get("rows").children[0], card);
+  assert.equal(picker.open, true);
+  assert.equal(h.get("review-rows").children[0], reviewCard);
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.equal(h.get("count").textContent, "1 selected");
+  assert.equal(h.get("query").value, "unsaved search");
+  assert.equal(h.get("query").focused, true);
+  assert.equal(scrollCalls, 0);
+  assert.equal(JSON.parse(h.calls.find((call) => call.path.endsWith("/processing/review")).options.body).stages["777"], "b".repeat(32));
+  assert.equal(h.get("count-all").textContent, "5");
+});
+
+test("confirmed revocation clears preserved work and the image viewer", async () => {
+  const h = harness((path) => path.endsWith("/review") ? reviewed : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review");
+  h.get("image-viewer").showModal(); h.get("image-full").src = "/private";
+  h.ui.authorization({ state: "verifying" });
+  h.ui.authorization({ state: "membership_denied" });
+  assert.equal(h.get("console").hidden, true);
+  assert.equal(h.get("count").textContent, "0 selected");
+  assert.equal(h.get("rows").children.length, 0);
+  assert.equal(h.get("review-rows").children.length, 0);
+  assert.equal(h.get("image-viewer").open, false);
+  assert.equal(h.get("image-full").src, undefined);
+  h.ui.authorization(verified); await h.click("open");
+  assert.equal(h.get("count").textContent, "0 selected");
+  assert.equal(h.get("review-panel").hidden, true);
+});
+
 test("default review requests verified TMDb import without upload or advanced interaction", async () => {
   const h = harness((path) => path.endsWith("/review") ? { ...reviewed, people: [{ ...reviewed.people[0], origin: "tmdb" }] } : listed);
   h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review");
@@ -266,6 +324,44 @@ test("review shows the exact source and claimant without dispatching; submission
   assert.match(h.get("message").textContent, /does not approve or publish/);
 });
 
+test("approval requires explicit confirmation and submits the reviewed exact binding", async () => {
+  const binding = { manifest_sha256: "a".repeat(64), original_source_sha256: "b".repeat(64), selected_source_sha256: "b".repeat(64), output_sha256: { original: "c".repeat(64), transparent: "d".repeat(64) } };
+  const result = { tmdb_id: 777, outcome: "succeeded", sources: [], candidate_evaluations: [], outputs: { original: { sha256: "c".repeat(64) }, transparent: { sha256: "d".repeat(64) } }, revision: "e".repeat(64), approval_binding: binding };
+  const h = harness((path) => path.endsWith("/review") ? result : path.endsWith("/approve") ? { approved: true } : { ...listed, people: [{ ...person, workflow: "Awaiting review", job: { id: "job", status: "Completed" } }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review processing evidence").events.click();
+  const approve = all(card).find((item) => item.textContent === "Approve exact result");
+  h.context.window.ConfirmDialog.show = async () => false; await approve.events.click();
+  assert.equal(h.calls.some((call) => call.path.endsWith("/approve")), false);
+  h.context.window.ConfirmDialog.show = async () => true; await approve.events.click();
+  const sent = JSON.parse(h.calls.find((call) => call.path.endsWith("/approve")).options.body);
+  assert.equal(sent.revision, result.revision); assert.deepEqual(sent.approval_binding, binding);
+});
+
+test("existing artwork needs a confirmed replacement before review submits replacement intent", async () => {
+  const h = harness((path) => path.endsWith("/processing/artwork") ? { name: "Verified Person", classification: "existing", can_replace: true, styles: { primary: { status: "present" }, transparent: { status: "present" } } } : path.endsWith("/review") ? reviewed : listed);
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Review existing artwork").events.click();
+  const replacement = all(card).find((item) => item.textContent === "Prepare replacement");
+  h.context.window.ConfirmDialog.show = async () => false; await replacement.events.click();
+  assert.equal(h.get("count").textContent, "0 selected");
+  h.context.window.ConfirmDialog.show = async () => true; await replacement.events.click();
+  await h.click("review");
+  assert.deepEqual(JSON.parse(h.calls.find((call) => call.path.endsWith("/review")).options.body).replacement_ids, [777]);
+});
+
+test("workflow filters use authoritative counts and stepper marks human intervention", async () => {
+  const h = harness(() => ({ ...listed, counts: { "Awaiting review": 7, "Approved / Ready to publish": 2 }, people: [{ ...person, workflow: "Requires QA intervention" }] }));
+  h.ui.authorization(verified); await h.click("open");
+  assert.equal(h.get("count-awaiting-review").textContent, "7"); assert.equal(h.get("count-approved").textContent, "2");
+  const content = all(h.get("rows"));
+  assert.ok(content.some((item) => item.className === "blocked" && item["aria-current"] === "step"));
+  assert.ok(content.some((item) => item.textContent.includes("Review the quality failure")));
+  await h.click("action-required"); assert.match(h.calls.at(-1).path, /status=Action\+required/);
+});
+
 test("ambiguous submission retries the same durable idempotency key", async () => {
   let attempts = 0;
   const h = harness((path) => {
@@ -305,7 +401,8 @@ test("Contributor individual flow reviews only their claimed person and has no i
   await h.click("review");
   assert.deepEqual(JSON.parse(h.calls.at(-1).options.body).ids, [777]);
   h.ui.authorization({ state: "reauthorization_required" });
-  assert.equal(h.get("console").hidden, true);
+  assert.equal(h.get("console").hidden, false);
+  assert.equal(h.get("submit").disabled, true);
   await h.click("submit");
   assert.equal(h.calls.some((call) => call.path.endsWith("/submit")), false);
 });
@@ -367,12 +464,11 @@ test("result review explains substitution and shows exact sources, candidate QA 
   assert.ok(content.some((item) => item.textContent === selected.sha256));
   const technical = content.find((item) => item.className === "processing-technical");
   assert.equal(technical.open, undefined);
-  technical.open = true; technical.events.toggle();
   for (const suffix of [`sources/${original.sha256}`, `sources/${selected.sha256}`, "outputs/original", "outputs/transparent"]) {
     assert.ok(content.some((item) => item.src === `/api/people/jobs/job/${suffix}`));
   }
   const sourceImage = content.find((item) => item.src === `/api/people/jobs/job/sources/${original.sha256}`);
-  const sourceRetry = all(technical).find((item) => item.textContent === "Retry source preview");
+  const sourceRetry = content.find((item) => item.textContent === "Retry source preview");
   sourceImage.events.error(); assert.equal(sourceRetry.hidden, false);
   sourceRetry.events.click(); assert.equal(sourceRetry.hidden, true);
   assert.equal(sourceImage.src, `/api/people/jobs/job/sources/${original.sha256}`);

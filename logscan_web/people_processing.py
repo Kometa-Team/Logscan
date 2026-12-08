@@ -15,7 +15,7 @@ from flask import abort, current_app, jsonify, request, send_file, session
 from PIL import Image, ImageOps
 
 from .discord_avatar import NoRedirect
-from .people_images import tmdb_image_path
+from .people_images import person_from_image_url, tmdb_image_path
 from .people_jobs import IMAGE_SLOTS, MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
 from .people_sources import verified_tmdb_profile_details, verified_tmdb_profiles
 from .support import discord_session_user
@@ -25,6 +25,7 @@ MAX_SELECTION = 100
 REVIEW_SECONDS = 600
 STAGE_SECONDS = 86400
 STATES = {"queued": "Queued", "leased": "Processing", "processed": "Completed", "requires_review": "Requires review", "dead": "Failed", "cancelled": "Cancelled"}
+WORKFLOW_FILTERS = {"Requires QA intervention", "Awaiting review", "Approved / Ready to publish", "Failed / Needs attention", "Action required"}
 urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
 
 
@@ -84,12 +85,15 @@ def tmdb_origin(path):
     return "tmdb:" + path if isinstance(path, str) and tmdb_image_path("https://image.tmdb.org/t/p/original" + path) == path else "tmdb"
 
 
-def canonical_inventory(availability):
+def canonical_inventory(availability, *, allow_replacement=False):
     value = {key: {field: availability.get(key, {}).get(field) for field in ("repository", "status", "revision")} for key in ("primary", "transparent")}
     if any(item["status"] not in {"present", "missing"} for item in value.values()):
         raise JobError("Both canonical inventories must be verified; Unknown does not mean Missing.")
-    if all(item["status"] == "present" for item in value.values()):
-        raise JobError("Both canonical outputs are already available.")
+    present = sum(item["status"] == "present" for item in value.values())
+    if present == 2 and not allow_replacement:
+        raise JobError("Both canonical outputs already exist. Review existing artwork and explicitly authorize replacement.")
+    if present == 1:
+        raise JobError("One canonical output already exists. Missing-output-only processing is not supported by the current worker; no existing artwork will be regenerated.")
     return value
 
 
@@ -99,11 +103,16 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         for sql in (
             "CREATE TABLE IF NOT EXISTS people_source_stages (id TEXT PRIMARY KEY, actor TEXT NOT NULL, tmdb_id INTEGER NOT NULL, sha TEXT NOT NULL, origin TEXT NOT NULL, expires REAL NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_result_rejections (job TEXT PRIMARY KEY, revision TEXT NOT NULL, actor TEXT NOT NULL, occurred REAL NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS people_result_approvals (job TEXT PRIMARY KEY, tmdb_id INTEGER NOT NULL, revision TEXT NOT NULL, binding TEXT NOT NULL, actor TEXT NOT NULL, name TEXT NOT NULL, occurred REAL NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_processing_reviews (id TEXT PRIMARY KEY, actor TEXT NOT NULL, expires REAL NOT NULL, payload TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_processing_batches (id TEXT PRIMARY KEY, actor TEXT NOT NULL, review TEXT NOT NULL, created REAL NOT NULL)",
             "CREATE TABLE IF NOT EXISTS people_processing_batch_items (batch TEXT NOT NULL, tmdb_id INTEGER NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(batch,tmdb_id))",
         ):
             db.execute(sql)
+        for operation in ("UPDATE", "DELETE"):
+            db.execute(
+                f"CREATE TRIGGER IF NOT EXISTS people_result_approvals_no_{operation.lower()} BEFORE {operation} ON people_result_approvals BEGIN SELECT RAISE(ABORT, 'People approvals are immutable'); END"
+            )
 
     def maintainer(*, mutate=False):
         member = human(mutate=mutate)
@@ -129,12 +138,20 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             raise JobError("The canonical request is absent or already marked complete.")
         return {"id": owner[0], "name": owner[1]}
 
-    def verified(person_id):
+    def verified(person_id, *, allow_replacement=False):
         person, status = verify_person(person_id)
         if not person or person.get("id") != person_id:
             raise JobError("TMDb identity could not be independently verified.", status if status >= 400 else 409)
         availability = inventory(person)["style_availability"]
-        return person, availability, canonical_inventory(availability)
+        return person, availability, canonical_inventory(availability, allow_replacement=allow_replacement)
+
+    def verified_job_inventory(row):
+        previous = json.loads(row["manifest"]).get("inventory", {})
+        replacement = all(previous.get(kind, {}).get("status") == "present" for kind in ("primary", "transparent"))
+        person, availability, current = verified(row["tmdb_id"], allow_replacement=replacement)
+        if replacement and canonical_inventory(previous, allow_replacement=True) != current:
+            raise JobError("Canonical artwork changed since replacement was authorized. Review it again.")
+        return person, availability, replacement
 
     def stage(person_id, member, data, origin):
         info = validate_image(data)
@@ -189,7 +206,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             "processing_outcome": result.get("outcome") if result else None,
             "head_chop_override": bool(manifest.get("processing_policy", {}).get("head_chop_override")),
             "source_changed": result.get("source_changed", False) if result else False,
-            "approved": False,
+            "replacement": all(manifest.get("inventory", {}).get(kind, {}).get("status") == "present" for kind in ("primary", "transparent")),
+            "approved": bool(row["approved"]) and not bool(row["rejected"]),
             "published": False,
             "rejected": bool(row["rejected"]),
         }
@@ -275,7 +293,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         source = request.args.get("source", "all")
         if (
             len(query) > 100
-            or state not in {"all", "Ready to process", "Not queued", *STATES.values()}
+            or state not in {"all", "Ready to process", "Not queued", *STATES.values(), *WORKFLOW_FILTERS}
             or claim not in {"all", "claimed", "unclaimed"}
             or source not in {"all", "profile", "no_profile"}
         ):
@@ -289,14 +307,27 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         with store.transaction(read=True) as db:
             claims = {row["tmdb_id"]: row for row in db.execute("SELECT tmdb_id,discord_id,name,claimed_at FROM people_claims")}
             rows = db.execute(
-                "SELECT j.*,s.name AS submitter_name,s.owner_name, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id ORDER BY j.created DESC"
+                "SELECT j.*,s.name AS submitter_name,s.owner_name, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected, EXISTS(SELECT 1 FROM people_result_approvals a WHERE a.job=j.id) AS approved FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id ORDER BY j.created DESC,j.rowid DESC"
             ).fetchall()
             paused = bool(db.execute("SELECT paused FROM people_queue_control WHERE id=1").fetchone()[0])
         latest = {}
         for row in rows:
             latest.setdefault(row["tmdb_id"], job_summary(row))
+        # A persisted approval alone is insufficient if its source or output
+        # bytes have disappeared or changed since the human decision.
+        with store.transaction(read=True) as db:
+            for job in latest.values():
+                if job["approved"]:
+                    try:
+                        _row, result = verified_approval_result(db, job["id"], verify_images=False)
+                        approval = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (job["id"],)).fetchone()
+                        if not approval or approval["revision"] != result["revision"] or approval["binding"] != encoded(result["approval_binding"]):
+                            raise JobError("The saved approval does not bind this result.")
+                    except (JobError, KeyError, ValueError, TypeError):
+                        job["approved"] = False
+                        job["approval_integrity_failed"] = True
         candidates = []
-        counts = {key: 0 for key in ("all", "Unclaimed", "Ready to process", *STATES.values(), "Not queued")}
+        counts = {key: 0 for key in ("all", "Unclaimed", "Ready to process", *STATES.values(), "Not queued", *WORKFLOW_FILTERS)}
         seen = set()
         for person in store.people.list():
             person_id = person.get("tmdb_id")
@@ -313,16 +344,46 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 continue
             if (source == "profile" and not has_profile) or (source == "no_profile" and has_profile):
                 continue
-            ready = bool(owner and (job is None or job.get("rejected")) and not person.get("manually_completed"))
+            cached_styles = person.get("style_availability") if isinstance(person.get("style_availability"), dict) else {}
+            cached_statuses = [cached_styles[kind].get("status") if isinstance(cached_styles.get(kind), dict) else None for kind in ("primary", "transparent")]
+            cached_existing = person.get("people_image_status") == "complete" or cached_statuses == ["present", "present"]
+            cached_partial = cached_statuses in (["present", "missing"], ["missing", "present"])
+            ready = bool(owner and (job is None or job.get("rejected")) and not person.get("manually_completed") and not cached_existing and not cached_partial)
+            if job and job.get("approval_integrity_failed"):
+                workflow = "Failed / Needs attention"
+            elif job and not job.get("rejected"):
+                workflow = {
+                    "Queued": "Queued",
+                    "Processing": "Processing",
+                    "Requires review": "Requires QA intervention",
+                    "Completed": "Approved / Ready to publish" if job.get("approved") else "Awaiting review",
+                    "Failed": "Failed / Needs attention",
+                    "Cancelled": "Failed / Needs attention",
+                }[status]
+            else:
+                workflow = (
+                    "Review existing artwork"
+                    if cached_existing
+                    else "Failed / Needs attention" if cached_partial else "Unclaimed" if not owner else "Ready to process" if ready else "Claimed"
+                )
+            action_required = workflow in {"Requires QA intervention", "Awaiting review", "Failed / Needs attention"}
             counts["all"] += 1
             counts[status] += 1
             if not owner:
                 counts["Unclaimed"] += 1
             if ready:
                 counts["Ready to process"] += 1
+            if workflow in WORKFLOW_FILTERS:
+                counts[workflow] += 1
+            if action_required:
+                counts["Action required"] += 1
             if (claim == "claimed" and not owner) or (claim == "unclaimed" and owner):
                 continue
-            if (state == "Ready to process" and not ready) or (state not in {"all", "Ready to process"} and status != state):
+            if (
+                (state == "Ready to process" and not ready)
+                or (state in WORKFLOW_FILTERS and not (action_required if state == "Action required" else workflow == state))
+                or (state not in {"all", "Ready to process", *WORKFLOW_FILTERS} and status != state)
+            ):
                 continue
             candidates.append(
                 {
@@ -331,6 +392,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "claimant": owner,
                     "is_owner": bool(claim_row and claim_row["discord_id"] == member["id"]),
                     "claim_version": claim_row["claimed_at"] if claim_row else None,
+                    "workflow": workflow,
+                    "artwork_classification": "existing_cached" if cached_existing else "partial_cached" if cached_partial else "inventory_unverified",
                     "source_readiness": (
                         "TMDb profile recorded; recheck required" if has_profile else "No profile photo recorded here; check the TMDb photograph picker for available photos"
                     ),
@@ -358,6 +421,37 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             paused=paused,
         )
 
+    @blueprint.get("/api/people/tmdb-<int:person_id>/processing/artwork")
+    def existing_artwork(person_id):
+        member = human()
+        if not any(item.get("tmdb_id") == person_id for item in store.people.list()):
+            abort(404)
+        with store.transaction(read=True) as db:
+            claimed = db.execute("SELECT 1 FROM people_claims WHERE tmdb_id=?", (person_id,)).fetchone() is not None
+        person, status = verify_person(person_id)
+        if not person or person.get("id") != person_id:
+            raise JobError("TMDb identity could not be independently verified.", status if status >= 400 else 409)
+        availability = inventory(person)["style_availability"]
+        styles = {}
+        for kind in ("primary", "transparent"):
+            item = availability.get(kind, {})
+            url = item.get("image_url")
+            parsed = person_from_image_url(url) if isinstance(url, str) else None
+            styles[kind] = {"status": item.get("status", "unknown"), "image_url": url if parsed and parsed[0].key == kind else None}
+        statuses = [styles[kind]["status"] for kind in ("primary", "transparent")]
+        classification = (
+            "existing"
+            if statuses == ["present", "present"]
+            else "missing" if statuses == ["missing", "missing"] else "partial" if set(statuses) == {"present", "missing"} else "unknown"
+        )
+        return jsonify(
+            tmdb_id=person_id,
+            name=person["name"],
+            classification=classification,
+            styles=styles,
+            can_replace=bool(member.get("maintainer") and claimed and classification == "existing"),
+        )
+
     @blueprint.get("/api/people/tmdb-<int:person_id>/processing/photos")
     def processing_photos(person_id):
         member = human()
@@ -372,7 +466,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     def stage_source(person_id):
         member = human(mutate=True)
         person_owner(person_id, member)
-        person, _availability, _identity = verified(person_id)
+        person, _availability, _identity = verified(person_id, allow_replacement=bool(member.get("maintainer")))
         value = request.get_json(silent=True) if request.is_json else None
         if not isinstance(value, dict) or set(value) not in ({"source"}, {"source", "path"}) or value.get("source") != "tmdb":
             raise JobError("Only photographs imported from TMDb are accepted. Add a photo on TMDb first.", 400)
@@ -407,7 +501,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     def review_processing():
         member = human(mutate=True)
         value = request.get_json(silent=True)
-        if not isinstance(value, dict) or not {"ids", "stages"} <= set(value) <= {"ids", "stages", "processing_mode", "source_modes"}:
+        if not isinstance(value, dict) or not {"ids", "stages"} <= set(value) <= {"ids", "stages", "processing_mode", "source_modes", "replacement_ids"}:
             raise JobError("Provide selected people, staged sources and an optional processing mode.", 400)
         mode = value.get("processing_mode", "automatic_recovery")
         if not isinstance(mode, str) or mode not in PROCESSING_MODES:
@@ -415,6 +509,11 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         ids, stages = value["ids"], value["stages"]
         if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_BATCH or any(type(key) is not int or not 0 < key < 2**31 for key in ids) or len(set(ids)) != len(ids):
             raise JobError(f"Review between 1 and {MAX_BATCH} distinct TMDb IDs.", 400)
+        replacements = value.get("replacement_ids", [])
+        if not isinstance(replacements, list) or any(type(item) is not int or item not in ids for item in replacements) or len(set(replacements)) != len(replacements):
+            raise JobError("Provide replacement identities only for the selected people.", 400)
+        if replacements and not member.get("maintainer"):
+            abort(403)
         if (
             not isinstance(stages, dict)
             or set(stages) - {str(key) for key in ids}
@@ -433,10 +532,13 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             if db.execute("SELECT COUNT(*) FROM people_processing_reviews WHERE actor=? AND expires>?", (member["id"], time.time())).fetchone()[0] >= 30:
                 raise JobError("The review limit was reached. Reuse the current review or wait for expiry.", 429)
         items, public = [], []
+        saved_names = {item.get("tmdb_id"): item.get("name") for item in store.people.list()}
         for person_id in ids:
             try:
                 owner = person_owner(person_id, member)
-                person, availability, identity = verified(person_id)
+                person, availability, identity = verified(person_id, allow_replacement=person_id in replacements)
+                if person_id in replacements and not all(value["status"] == "present" for value in identity.values()):
+                    raise JobError("Replacement requires two existing canonical outputs. Review the current inventory again.")
                 with store.transaction(read=True) as db:
                     ensure_replacement_allowed(db, person_id)
                 stage_id = stages.get(str(person_id))
@@ -463,6 +565,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     "sha": source["sha"],
                     "processing_mode": source_modes.get(str(person_id), mode),
                     "tmdb_path": source.get("tmdb_path"),
+                    "replacement": person_id in replacements,
                 }
                 items.append(item)
                 public.append(
@@ -477,11 +580,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                         "inventory": identity,
                         "processing_mode": item["processing_mode"],
                         "tmdb_path": source.get("tmdb_path"),
+                        "replacement": item["replacement"],
                         "colour_hint": source_colour_hint(store.blob(source["sha"])),
                     }
                 )
             except JobError as error:
-                public.append({"tmdb_id": person_id, "eligible": False, "error": str(error), "status": error.status})
+                public.append({"tmdb_id": person_id, "name": saved_names.get(person_id) or f"TMDb {person_id}", "eligible": False, "error": str(error), "status": error.status})
         review_id = uuid.uuid4().hex
         with store.transaction() as db:
             db.execute("INSERT INTO people_processing_reviews VALUES (?,?,?,?)", (review_id, member["id"], time.time() + REVIEW_SECONDS, encoded(items)))
@@ -523,7 +627,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 continue
             try:
                 person_owner(person_id, member)
-                person, availability, identity = verified(person_id)
+                person, availability, identity = verified(person_id, allow_replacement=item.get("replacement", False))
                 if person["name"] != item["name"] or identity != item["inventory"]:
                     raise JobError("Identity or canonical inventory changed after review. Review again.")
                 source = stage_record(item["stage_id"], person_id, member)
@@ -552,6 +656,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                         connection=db,
                         processing_mode=item.get("processing_mode", "automatic_recovery"),
                         source_tmdb_path=item.get("tmdb_path"),
+                        allow_replacement=item.get("replacement", False),
                     )
                     state = db.execute("SELECT status FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
                     outcome = {"tmdb_id": person_id, "job_id": job, "created": created, "status": STATES[state]}
@@ -583,12 +688,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         member = human(mutate=True)
         value = payload({"input_sha256"})
         with store.transaction(read=True) as db:
-            row = db.execute("SELECT tmdb_id FROM people_jobs WHERE id=?", (job,)).fetchone()
+            row = db.execute("SELECT tmdb_id,manifest FROM people_jobs WHERE id=?", (job,)).fetchone()
         if not row:
             abort(404)
         person_id = row[0]
         owner = person_owner(person_id, member)
-        verified(person_id)
+        verified_job_inventory(row)
         reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
         with store.transaction() as db:
             row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
@@ -623,12 +728,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         if not isinstance(value["stage_id"], str) or not re.fullmatch(r"[a-f0-9]{32}", value["stage_id"]):
             raise JobError("Select a verified TMDb photograph first.", 400)
         with store.transaction(read=True) as db:
-            row = db.execute("SELECT tmdb_id FROM people_jobs WHERE id=?", (job,)).fetchone()
+            row = db.execute("SELECT tmdb_id,manifest FROM people_jobs WHERE id=?", (job,)).fetchone()
         if not row:
             abort(404)
         person_id = row[0]
         owner = person_owner(person_id, member)
-        person, availability, _identity = verified(person_id)
+        person, availability, replacement = verified_job_inventory(row)
         source = stage_record(value["stage_id"], person_id, member)
         require_tmdb_source(person_id, person, source)
         data = store.blob(source["sha"])
@@ -647,6 +752,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 source_tmdb_path=source.get("tmdb_path"),
                 override_of=job,
                 override_revision=value["revision"],
+                allow_replacement=replacement,
             )
         return jsonify(job_id=new_job, status="Queued", created=created, approved=False, published=False)
 
@@ -655,12 +761,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         member = human(mutate=True)
         value = payload({"input_sha256"})
         with store.transaction(read=True) as db:
-            row = db.execute("SELECT tmdb_id FROM people_jobs WHERE id=?", (job,)).fetchone()
+            row = db.execute("SELECT tmdb_id,manifest FROM people_jobs WHERE id=?", (job,)).fetchone()
         if not row:
             abort(404)
         person_id = row[0]
         person_owner(person_id, member)
-        verified(person_id)
+        verified_job_inventory(row)
         reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
         with store.transaction() as db:
             owner = person_owner(person_id, member, db)
@@ -698,6 +804,89 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 store.event(db, job, "result_rejected", member["id"])
         return jsonify(rejected=True, revision=value["revision"], approved=False, published=False)
 
+    def verified_approval_result(db, job, *, verify_images=True):
+        row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+        if not row:
+            abort(404)
+        latest = db.execute("SELECT id FROM people_jobs WHERE tmdb_id=? ORDER BY created DESC,rowid DESC LIMIT 1", (row["tmdb_id"],)).fetchone()
+        if row["status"] != "processed" or not row["result"] or not latest or latest[0] != job:
+            raise JobError("Only the latest completed result can be approved.")
+        if db.execute("SELECT 1 FROM people_result_rejections WHERE job=?", (job,)).fetchone():
+            raise JobError("This result was rejected; review its replacement.")
+        result = json.loads(row["result"])
+        evidence, outputs, sources = result["evidence"], result["outputs"], store.candidates(db, row)
+        expected = {
+            "manifest_sha256": digest(row["manifest"].encode()),
+            "original_source_sha256": row["input_sha"],
+            "selected_source_sha256": evidence.get("selected_input_sha256"),
+            "output_sha256": {kind: outputs[kind]["sha256"] for kind in ("original", "transparent")},
+        }
+        revision = digest(encoded({"job": job, "outputs": outputs, "evidence": evidence, "sources": sources}).encode())
+        if (
+            result.get("outcome") != "succeeded"
+            or result.get("approval_binding") != expected
+            or evidence.get("manifest_sha256") != expected["manifest_sha256"]
+            or evidence.get("input_sha256") != row["input_sha"]
+            or evidence.get("output_sha256") != expected["output_sha256"]
+            or result.get("revision") != revision
+            or result.get("sources") != sources
+            or expected["selected_source_sha256"] not in {item["sha256"] for item in sources}
+        ):
+            raise JobError("The result or its source binding failed integrity verification.")
+        for sha in {row["input_sha"], expected["selected_source_sha256"]}:
+            store.blob(sha)
+        for kind in ("original", "transparent"):
+            data = store.blob(outputs[kind]["sha256"])
+            if verify_images and validate_image(data, kind) != outputs[kind]:
+                raise JobError("An output artifact failed integrity verification.")
+        return row, result
+
+    @blueprint.post("/api/people/jobs/<job>/approve")
+    def approve_processing_result(job):
+        member = maintainer(mutate=True)
+        value = payload({"revision", "approval_binding"})
+        with store.transaction() as db:
+            row, result = verified_approval_result(db, job)
+            person_owner(row["tmdb_id"], member, db)
+            if value["revision"] != result["revision"] or value["approval_binding"] != result["approval_binding"]:
+                raise JobError("Review the exact current revision and artifact binding before approval.")
+            previous = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (job,)).fetchone()
+            binding = encoded(result["approval_binding"])
+            if previous and (previous[0], previous[1]) != (result["revision"], binding):
+                raise JobError("This job already has a different approval.")
+            if not previous:
+                db.execute(
+                    "INSERT INTO people_result_approvals VALUES (?,?,?,?,?,?,?)", (job, row["tmdb_id"], result["revision"], binding, member["id"], member["name"], time.time())
+                )
+                store.event(db, job, "result_approved", member["id"])
+        return jsonify(approved=True, revision=result["revision"], published=False)
+
+    @blueprint.get("/api/people/jobs/<job>/publication-ready")
+    def publication_ready(job):
+        maintainer()
+        with store.transaction(read=True) as db:
+            row, result = verified_approval_result(db, job)
+            approval = db.execute("SELECT revision,binding,name,occurred FROM people_result_approvals WHERE job=?", (job,)).fetchone()
+            if not approval or approval["revision"] != result["revision"] or approval["binding"] != encoded(result["approval_binding"]):
+                raise JobError("This exact result has not been approved.")
+            manifest = json.loads(row["manifest"])
+            return jsonify(
+                job_id=job,
+                tmdb_id=row["tmdb_id"],
+                name=manifest["name"],
+                contract=manifest["contract"],
+                replacement=all(manifest.get("inventory", {}).get(kind, {}).get("status") == "present" for kind in ("primary", "transparent")),
+                revision=result["revision"],
+                approval_binding=result["approval_binding"],
+                approved_by=approval["name"],
+                approved_at=approval["occurred"],
+                outputs={
+                    kind: {**result["outputs"][kind], "url": f"/api/people/jobs/{job}/outputs/{kind}", "repository": manifest["targets"][kind]}
+                    for kind in ("original", "transparent")
+                },
+                published=False,
+            )
+
     @blueprint.get("/api/people/jobs/<job>/outputs/<kind>")
     def processing_output(job, kind):
         member = human()
@@ -730,12 +919,26 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         row, sources = reviewable_job(job)
         manifest = json.loads(row["manifest"])
         result = json.loads(row["result"]) if row["result"] else None
+        with store.transaction(read=True) as db:
+            approval = db.execute(
+                "SELECT name,occurred FROM people_result_approvals WHERE job=? AND NOT EXISTS (SELECT 1 FROM people_result_rejections WHERE job=?)", (job, job)
+            ).fetchone()
+            approval_recorded = bool(approval)
+            if approval:
+                try:
+                    _row, approved_result = verified_approval_result(db, job, verify_images=False)
+                    binding = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (job,)).fetchone()
+                    if not binding or binding["revision"] != approved_result["revision"] or binding["binding"] != encoded(approved_result["approval_binding"]):
+                        raise JobError("The saved approval does not bind this result.")
+                except (JobError, KeyError, ValueError, TypeError):
+                    approval = None
         # Deliberate projection: never return account IDs, OAuth references or
         # arbitrary worker-added evidence fields to the review interface.
         return jsonify(
             job_id=job,
             tmdb_id=row["tmdb_id"],
             processing_policy=manifest.get("processing_policy"),
+            replacement=all(manifest.get("inventory", {}).get(kind, {}).get("status") == "present" for kind in ("primary", "transparent")),
             original_source=sources[0],
             sources=result.get("sources", sources) if result else sources,
             selected_source_sha256=result["evidence"].get("selected_input_sha256") if result else None,
@@ -745,7 +948,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             outputs=result["outputs"] if result else {},
             revision=result["revision"] if result else None,
             approval_binding=result.get("approval_binding") if result else None,
-            approved=False,
+            approved=bool(approval),
+            approval_recorded=approval_recorded,
+            approval={"name": approval["name"], "occurred": approval["occurred"]} if approval else None,
             published=False,
         )
 
@@ -770,6 +975,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             names = {worker["id"]: worker["name"] for worker in db.execute("SELECT id,name FROM people_workers")}
             for actor in db.execute("SELECT actor,name FROM people_job_authorizations WHERE job=?", (job,)):
                 names[actor["actor"]] = actor["name"]
+            for actor in db.execute("SELECT actor,name FROM people_result_approvals WHERE job=?", (job,)):
+                names[actor["actor"]] = actor["name"]
             names[row["owner"]] = row["owner_name"] or "Claimant"
             names[row["actor"]] = row["name"] or "Original dispatcher"
             events = [
@@ -784,7 +991,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         owner = person_owner(person_id, member)
         with store.transaction(read=True) as db:
             rows = db.execute(
-                "SELECT j.*,s.name AS submitter_name,s.owner_name, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id WHERE j.tmdb_id=? ORDER BY j.created DESC LIMIT 50",
+                "SELECT j.*,s.name AS submitter_name,s.owner_name, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected, EXISTS(SELECT 1 FROM people_result_approvals a WHERE a.job=j.id) AS approved FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id WHERE j.tmdb_id=? ORDER BY j.created DESC,j.rowid DESC LIMIT 50",
                 (person_id,),
             ).fetchall()
         return jsonify(tmdb_id=person_id, claimant=owner["name"], jobs=[job_summary(row, owner["name"]) for row in rows])

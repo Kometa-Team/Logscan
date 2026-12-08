@@ -289,6 +289,7 @@ class PeopleJobStore:
         source_tmdb_path=None,
         override_of=None,
         override_revision=None,
+        allow_replacement=False,
     ):
         if not isinstance(processing_mode, str) or processing_mode not in PROCESSING_MODES or (processing_mode == "strict_source" and alternates):
             raise JobError("Choose automatic_recovery or strict_source; strict source forbids alternates.", 400)
@@ -304,8 +305,13 @@ class PeopleJobStore:
             raise JobError("Recovery sources must contain different exact bytes.", 400)
         if any(availability.get(key, {}).get("status") not in {"present", "missing"} for key in ("primary", "transparent")):
             raise JobError("Verify both canonical inventories before preparing artwork.")
-        if all(availability[key]["status"] == "present" for key in ("primary", "transparent")):
-            raise JobError("Both canonical outputs already exist. No processing is required.")
+        present = sum(availability[key]["status"] == "present" for key in ("primary", "transparent"))
+        if allow_replacement and (not member.get("maintainer") or present != 2):
+            raise JobError("Explicit replacement requires a Maintainer and two existing canonical outputs.", 403)
+        if present == 2 and not allow_replacement:
+            raise JobError("Both canonical outputs already exist. Review existing artwork before authorizing replacement.")
+        if present == 1:
+            raise JobError("Missing-output-only processing is not supported by the current worker. Existing artwork was not changed.")
         sha = digest(data)
         with self.transaction() if connection is None else nullcontext(connection) as db:
             owner = db.execute("SELECT discord_id FROM people_claims WHERE tmdb_id=?", (person["id"],)).fetchone()
@@ -407,6 +413,8 @@ class PeopleJobStore:
                 (job, person["id"], owner[0], encoded(manifest), sha, time.time(), override_of),
             )
             self.event(db, job, "admitted", member["id"])
+            if allow_replacement:
+                self.event(db, job, "existing_artwork_replacement_authorized", member["id"])
             if override_of:
                 self.event(db, job, "head_chop_exception_authorized", member["id"])
             if grant_reference:

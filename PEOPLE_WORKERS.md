@@ -347,8 +347,8 @@ retried as an infrastructure error or overwritten with a defective output.
 
 Result revision hashes cover source provenance, evaluation evidence and output
 identities. `approval_binding` explicitly names the manifest, submitted source,
-selected source and output hashes. This is material for a **later** independent
-Maintainer approval, never an approval endpoint or publication permission.
+selected source and output hashes. An independent Maintainer approval binds those
+identities to the exact completed revision; it grants no publication permission.
 Worker QA remains untrusted testimony; provenance verification does not attest
 that an AI model or quality check actually ran.
 
