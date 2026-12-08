@@ -3,6 +3,7 @@
 import json
 import time
 from urllib.parse import urlencode
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from flask import current_app
@@ -41,6 +42,10 @@ def verified_tmdb_profile_details(person_id):
                 profiles.append({"path": path, "width": width, "height": height})
                 seen.add(path)
         return profiles
+    except HTTPError as error:
+        if error.code == 429:
+            raise JobError("TMDb is rate limiting photo verification. Wait before trying again.", 429) from None
+        raise JobError("TMDb source verification is temporarily unavailable.", 503) from None
     except (OSError, ValueError, TypeError):
         raise JobError("TMDb source verification is temporarily unavailable.", 503) from None
 
