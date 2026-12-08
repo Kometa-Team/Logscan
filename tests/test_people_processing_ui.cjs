@@ -264,6 +264,126 @@ test("explicit TMDb photograph defaults to automatic recovery", async () => {
   assert.ok(all(h.get("review-rows")).some((item) => item.textContent.includes("may be monochrome")));
 });
 
+test("slow staging is visible, does not block another card, and newest tap wins", async () => {
+  const people = [person, { ...person, tmdb_id: 778, name: "Second Person" }];
+  const waits = [];
+  const h = harness((path, options) => {
+    if (path.endsWith("/processing/photos")) return { profiles: [{ path: "/one.jpg", preview_url: "/one" }, { path: "/two.jpg", preview_url: "/two" }] };
+    if (path.endsWith("/processing/source")) return new Promise((resolve) => waits.push({ path, body: JSON.parse(options.body), resolve }));
+    if (path.endsWith("/processing/review")) return reviewed;
+    return { ...listed, people, total: 2 };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const [first, second] = h.get("rows").children;
+  await Promise.all([first, second].map((card) => all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click()));
+  const photo1 = all(first).find((item) => item.textContent === "Choose photo 1");
+  const photo2 = all(first).find((item) => item.textContent === "Choose photo 2");
+  const other = all(second).find((item) => item.textContent === "Choose photo 1");
+  const firstRequest = photo1.events.click();
+  assert.equal(photo1.dataset.pending, "true"); assert.equal(photo1["aria-pressed"], "false");
+  assert.ok(all(first).some((item) => item.textContent === "Selecting photo 1…" && item.role === "status"));
+  assert.equal(h.get("review").disabled, true);
+  const latestRequest = photo2.events.click(); const otherRequest = other.events.click();
+  assert.equal(photo2.dataset.pending, "true");
+  await new Promise(setImmediate);
+  assert.equal(waits.length, 2); // The other person runs; the same person's requests are serialized.
+  waits.find((entry) => entry.path.includes("778")).resolve({ stage_id: "d".repeat(32) });
+  waits.find((entry) => entry.path.includes("777")).resolve({ stage_id: "a".repeat(32) });
+  await new Promise(setImmediate);
+  assert.equal(photo1["aria-pressed"], "false");
+  assert.equal(waits.length, 3); assert.equal(waits[2].body.path, "/two.jpg");
+  waits[2].resolve({ stage_id: "b".repeat(32) });
+  await Promise.all([firstRequest, latestRequest, otherRequest]);
+  assert.equal(photo2["aria-pressed"], "true"); assert.equal(photo2.dataset.pending, "false");
+  assert.ok(all(first).some((item) => item.textContent.includes("Photo 2 selected and ready")));
+  assert.equal(h.get("review").disabled, false);
+  await h.click("review");
+  const body = JSON.parse(h.calls.find((entry) => entry.path.endsWith("/processing/review")).options.body);
+  assert.equal(body.stages["777"], "b".repeat(32)); assert.equal(body.stages["778"], "d".repeat(32));
+});
+
+test("failed staging keeps the previous confirmed photo and reports a local error", async () => {
+  let submissions = 0;
+  const h = harness((path) => {
+    if (path.endsWith("/processing/photos")) return { profiles: [{ path: "/one.jpg" }, { path: "/two.jpg" }] };
+    if (path.endsWith("/processing/source")) return ++submissions === 1 ? { stage_id: "a".repeat(32) } : { error: "Staging unavailable" };
+    if (path.endsWith("/processing/review")) return reviewed;
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const card = h.get("rows").children[0]; await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  const first = all(card).find((item) => item.textContent === "Choose photo 1"), second = all(card).find((item) => item.textContent === "Choose photo 2");
+  await first.events.click(); await second.events.click();
+  assert.equal(first["aria-pressed"], "true"); assert.equal(second["aria-pressed"], "false");
+  assert.ok(all(card).some((item) => /Photo 2 could not be selected: Staging unavailable/.test(item.textContent)));
+  await h.click("review"); assert.equal(JSON.parse(h.calls.find((call) => call.path.endsWith("/processing/review")).options.body).stages["777"], "a".repeat(32));
+});
+
+test("staging finishes safely across page navigation and cached galleries restore without another download", async () => {
+  let finish;
+  const h = harness((path) => {
+    if (path.endsWith("/processing/photos")) return { profiles: [{ path: "/one.jpg", preview_url: "/one" }] };
+    if (path.endsWith("/processing/source")) return new Promise((resolve) => { finish = resolve; });
+    return path.includes("page=2") ? { ...listed, people: [{ ...person, tmdb_id: 778 }], total_pages: 2 } : { ...listed, total_pages: 2 };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const card = h.get("rows").children[0], picker = all(card).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
+  picker.open = true; await picker.events.toggle();
+  const pending = all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  await new Promise(setImmediate); await h.click("next");
+  finish({ stage_id: "b".repeat(32) }); await pending; await h.click("prev");
+  const restored = h.get("rows").children[0];
+  assert.equal(all(restored).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph")).open, true);
+  assert.equal(all(restored).find((item) => item.textContent === "Choose photo 1")["aria-pressed"], "true");
+  assert.equal(h.calls.filter((entry) => entry.path.endsWith("/processing/photos")).length, 1);
+  assert.equal(h.get("count").textContent, "1 selected");
+});
+
+test("authorization loss fences an in-flight photo and prevents a stale stage becoming selected", async () => {
+  let finish;
+  const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/one.jpg" }] } : path.endsWith("/processing/source") ? new Promise((resolve) => { finish = resolve; }) : listed);
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0]; await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  const photo = all(card).find((item) => item.textContent === "Choose photo 1");
+  const pending = photo.events.click(); await new Promise(setImmediate);
+  h.ui.authorization({ state: "membership_denied" });
+  finish({ stage_id: "b".repeat(32) }); await pending;
+  assert.equal(photo["aria-pressed"], "false");
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  assert.ok(!all(h.get("rows")).some((item) => item.textContent.includes("selected and ready")));
+});
+
+test("25 selected people stage independently with bounded concurrency and retain expanded galleries", async () => {
+  const people = Array.from({ length: 25 }, (_, index) => ({ ...person, tmdb_id: 700 + index, name: `Person ${index}` }));
+  let active = 0, peak = 0;
+  const pending = [];
+  const h = harness((path) => {
+    if (path.endsWith("/processing/photos")) return { profiles: [{ path: "/one.jpg", preview_url: "/one" }] };
+    if (path.endsWith("/processing/source")) return new Promise((resolve) => { active++; peak = Math.max(peak, active); pending.push(() => { active--; resolve({ stage_id: "b".repeat(32) }); }); });
+    return { ...listed, people, total: 25 };
+  });
+  h.ui.authorization(verified); await h.click("open");
+  const cards = [...h.get("rows").children];
+  for (const card of cards) {
+    const gallery = all(card).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
+    gallery.open = true; await gallery.events.toggle();
+  }
+  await h.click("select-page");
+  assert.equal(h.get("count").textContent, "25 selected");
+  assert.equal(h.get("rows").children[0], cards[0]);
+  const work = cards.map((card) => all(card).find((item) => item.textContent === "Choose photo 1").events.click());
+  while (work.length && (pending.length || active === 0)) {
+    await new Promise(setImmediate);
+    while (pending.length) pending.shift()();
+    if (h.calls.filter((entry) => entry.path.endsWith("/processing/source")).length === 25 && active === 0) break;
+  }
+  await Promise.all(work);
+  assert.ok(peak <= 4); assert.equal(h.calls.filter((entry) => entry.path.endsWith("/processing/source")).length, 25);
+  assert.ok(cards.every((card) => all(card).some((item) => item.textContent.includes("Photo 1 selected and ready"))));
+  assert.ok(cards.every((card) => all(card).some((item) => item.tag === "details" && item.open)));
+  await h.click("refresh"); assert.equal(h.get("rows").children[0], cards[0]);
+});
+
 test("photo choices show source dimensions and flag potential upscaling", async () => {
   const profiles = [
     { path: "/small.jpg", preview_url: "/small", width: 500, height: 750 },

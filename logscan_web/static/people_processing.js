@@ -33,12 +33,19 @@
   let rows = [];
   let busy = false;
   let generation = 0;
+  let authorizationEpoch = 0;
   const selected = selection();
   let pendingOwnership = null;
   const stages = new Map();
   const sourceModes = new Map();
   const selectedPaths = new Map();
   const replacements = new Set();
+  const galleries = new Map();
+  const openGalleries = new Set();
+  const checkboxes = new Map();
+  const networkQueue = [];
+  let activePhotoRequests = 0;
+  const MAX_PHOTO_REQUESTS = 4;
   let reviews = [];
   let countsTimer = null;
   let activeCountQuery = "";
@@ -54,7 +61,7 @@
   function button(text, action) {
     const item = node("button", text, "secondary-button");
     item.type = "button";
-    item.addEventListener("click", () => run(action));
+    item.addEventListener("click", () => run(action, `${text}…`));
     return item;
   }
   function outputUrl(job, kind) { return `/api/people/jobs/${job.id}/outputs/${kind}`; }
@@ -156,7 +163,9 @@
     element("next").disabled = busy || !member || Boolean(individual) || page >= totalPages;
     ["review", "select-page", "select-all", "clear", "refresh", "claim-selected", "unclaim-selected"].forEach((id) => { element(id).disabled = busy || !member; });
     ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = Boolean(individual); element(id).disabled ||= !selected.ids().length; });
-    element("submit").disabled = busy || !member || !reviews.some((review) => review.people.some((person) => person.eligible));
+    const pendingSelection = selected.ids().some((id) => galleries.get(id)?.staging);
+    element("review").disabled ||= pendingSelection;
+    element("submit").disabled = busy || !member || pendingSelection || !reviews.some((review) => review.people.some((person) => person.eligible));
     panel.setAttribute("aria-busy", String(busy));
   }
   async function api(path, options = {}) {
@@ -176,60 +185,127 @@
   function post(path, value) {
     return api(path, { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector("#poster-search").dataset.csrf }, body: JSON.stringify(value) });
   }
-  async function run(action) {
-    if (busy) return;
+  async function run(action, description = "Working…") {
+    if (busy) { element("message").textContent = "Another action is in progress. Please wait."; return; }
     busy = true; sync();
+    element("message").dataset.loading = "true";
+    element("message").textContent = description;
     try { await action(); }
     catch (error) { element("message").textContent = error.name === "AbortError" ? "The request timed out. A submission may have committed: retry the same review to recover its recorded results." : error.message; }
-    finally { busy = false; sync(); }
+    finally { if (element("message").textContent === description) element("message").textContent = ""; element("message").dataset.loading = "false"; busy = false; sync(); }
+  }
+  // Bound downloads and staging without locking unrelated cards.
+  function photoRequest(action) {
+    return new Promise((resolve, reject) => {
+      networkQueue.push({ action, resolve, reject });
+      drainPhotoQueue();
+    });
+  }
+  function drainPhotoQueue() {
+    while (activePhotoRequests < MAX_PHOTO_REQUESTS && networkQueue.length) {
+      const item = networkQueue.shift(); activePhotoRequests++;
+      Promise.resolve().then(item.action).then(item.resolve, item.reject).finally(() => { activePhotoRequests--; drainPhotoQueue(); });
+    }
+  }
+  function galleryFor(id) {
+    if (!galleries.has(id)) galleries.set(id, { profiles: null, loading: false, loadPromise: null, staging: false, pending: null, next: null, serial: 0, message: "", error: "", update: null });
+    return galleries.get(id);
   }
   function photoPicker(person) {
+    const state = galleryFor(person.tmdb_id);
     const section = node("section", undefined, "processing-photo-picker");
     section.append(node("p", "Choose a colour portrait with space above the head when possible. The worker still checks image quality."));
     const grid = node("div", undefined, "processing-photo-grid");
-    const notice = node("p", stages.has(person.tmdb_id) && sourceModes.has(person.tmdb_id) ? "A TMDb photograph is selected. Review it before submitting." : "No photograph selected; the current TMDb profile is used by default.");
+    const notice = node("p", "", "processing-photo-notice");
+    notice.setAttribute("role", "status"); notice.setAttribute("aria-live", "polite");
     const policyLabel = node("label", "If the selected photograph fails quality checks ");
     const policy = node("select");
     for (const [value, label] of [["strict_source", "Use only my selected photo"], ["automatic_recovery", "Allow another verified TMDb photo"]]) {
       const option = node("option", label); option.value = value; policy.append(option);
     }
-    policy.value = sourceModes.get(person.tmdb_id) || "automatic_recovery";
-    policy.disabled = !sourceModes.has(person.tmdb_id);
     policy.addEventListener("change", () => { sourceModes.set(person.tmdb_id, policy.value); invalidate(); sync(); });
     policyLabel.append(policy);
-    let loaded = false;
-    const loadProfiles = async () => {
-      const current = generation;
-      const data = await api(`/api/people/tmdb-${person.tmdb_id}/processing/photos`);
-      if (!member || current !== generation) return;
-      grid.replaceChildren();
-      loaded = true;
-      if (!data.profiles.length) { grid.append(node("p", "No verified TMDb photographs available.")); return; }
-      const choices = [];
-      data.profiles.forEach((photo, index) => {
-        const choice = button(`Choose photo ${index + 1}`, async () => {
-          const choiceGeneration = generation;
-          const result = await post(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { source: "tmdb", path: photo.path });
-          if (!member || choiceGeneration !== generation) return;
-          stages.set(person.tmdb_id, result.stage_id); sourceModes.set(person.tmdb_id, "automatic_recovery");
-          selectedPaths.set(person.tmdb_id, photo.path);
-          choices.forEach(([item, path]) => item.setAttribute("aria-pressed", String(path === photo.path)));
-          policy.value = "automatic_recovery"; policy.disabled = false; invalidate();
-          const hint = result.colour_hint === "low_saturation" ? " This photo may be monochrome." : result.colour_hint === "colour_detected" ? " Colour detected in the source." : "";
-          notice.textContent = `Photo ${index + 1} selected.${hint} The worker will check quality.`;
-        });
-        choice.setAttribute("aria-pressed", String(selectedPaths.get(person.tmdb_id) === photo.path));
+    const choices = [];
+    function update() {
+      section.setAttribute("aria-busy", String(state.loading || state.staging));
+      notice.dataset.loading = String(state.loading || state.staging);
+      notice.textContent = state.error || (state.pending ? `Selecting photo ${state.pending.index + 1}…` : state.loading ? "Loading photos…" : state.message || (stages.has(person.tmdb_id) ? "Selected photo ready for review." : "No photo staged; the current TMDb profile is used by default."));
+      policy.value = sourceModes.get(person.tmdb_id) || "automatic_recovery";
+      policy.disabled = !sourceModes.has(person.tmdb_id) || state.staging;
+      choices.forEach(([item, photo]) => {
+        item.setAttribute("aria-pressed", String(selectedPaths.get(person.tmdb_id) === photo.path));
+        item.dataset.pending = String(state.pending?.photo.path === photo.path);
+      });
+    }
+    async function stageLoop() {
+      while (state.next) {
+        const target = state.next; state.next = null;
+        try {
+          const result = await photoRequest(() => {
+            if (!member || target.epoch !== authorizationEpoch) throw new Error("Verification changed. Select the photograph again.");
+            return post(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { source: "tmdb", path: target.photo.path });
+          });
+          if (!member || target.epoch !== authorizationEpoch) throw new Error("Verification changed. Select the photograph again.");
+          if (target.serial === state.serial) {
+            stages.set(person.tmdb_id, result.stage_id); sourceModes.set(person.tmdb_id, "automatic_recovery"); selectedPaths.set(person.tmdb_id, target.photo.path);
+            const hint = result.colour_hint === "low_saturation" ? " This photo may be monochrome." : result.colour_hint === "colour_detected" ? " Colour detected in the source." : "";
+            state.message = `Photo ${target.index + 1} selected and ready.${hint} The worker will check quality.`;
+            state.error = "";
+          }
+        } catch (error) {
+          if (target.serial === state.serial) state.error = `Photo ${target.index + 1} could not be selected: ${error.message || "Please retry."}`;
+        }
+        if (state.update) state.update();
+      }
+      state.staging = false; state.pending = null; state.work = null;
+      if (state.update) state.update(); sync();
+    }
+    function choose(photo, index) {
+      if (!member || busy) { state.error = "Verify membership and wait for the current action before selecting a photo."; update(); return; }
+      const target = { photo, index, serial: ++state.serial, epoch: authorizationEpoch };
+      state.next = target; state.pending = target; state.error = ""; state.staging = true;
+      invalidate(); update(); sync();
+      if (!state.work) state.work = stageLoop();
+      return state.work;
+    }
+    function drawProfiles() {
+      grid.replaceChildren(); choices.length = 0;
+      if (!state.profiles) return;
+      if (!state.profiles.length) { grid.append(node("p", "No verified TMDb photographs available.")); return; }
+      state.profiles.forEach((photo, index) => {
+        const choice = node("button", `Choose photo ${index + 1}`, "secondary-button"); choice.type = "button";
+        choice.addEventListener("click", () => choose(photo, index));
         const image = node("img"); image.src = photo.preview_url; image.alt = `TMDb photo ${index + 1} of ${person.name}`; image.loading = "lazy";
         const validSize = Number.isSafeInteger(photo.width) && photo.width > 0 && Number.isSafeInteger(photo.height) && photo.height > 0;
         const size = validSize ? `${photo.width} × ${photo.height} px${photo.width < 1000 || photo.height < 1500 ? " · May need upscaling" : ""}` : "Dimensions unavailable";
         choice.append(node("span", size, "processing-photo-size"));
-        choices.push([choice, photo.path]); choice.prepend(image); grid.append(choice);
+        choices.push([choice, photo]); choice.prepend(image); grid.append(choice);
       });
-    };
-    const reloadPhotos = button("Reload TMDb photographs", loadProfiles);
-    reloadPhotos.disabled = !person.claimant;
-    section.append(reloadPhotos, grid, notice, policyLabel);
-    return { section, open: () => person.claimant && !loaded ? run(loadProfiles) : undefined };
+    }
+    async function loadProfiles(force = false) {
+      if (state.loadPromise) return state.loadPromise;
+      if (state.profiles && !force) return;
+      if (!member || busy) { state.error = "Verify membership and wait for the current action before loading photos."; update(); return; }
+      const epoch = authorizationEpoch; state.loading = true; state.error = ""; update();
+      state.loadPromise = (async () => {
+        try {
+          const data = await photoRequest(() => {
+            if (!member || epoch !== authorizationEpoch) throw new Error("Verification changed. Load the photos again.");
+            return api(`/api/people/tmdb-${person.tmdb_id}/processing/photos`);
+          });
+          if (!member || epoch !== authorizationEpoch) throw new Error("Verification changed. Load the photos again.");
+          state.profiles = data.profiles;
+          if (state.draw) state.draw();
+        } catch (error) { state.error = `Photos could not be loaded: ${error.message || "Please retry."}`; }
+        finally { state.loading = false; state.loadPromise = null; if (state.update) state.update(); }
+      })();
+      return state.loadPromise;
+    }
+    const reloadPhotos = node("button", "Reload TMDb photographs", "secondary-button"); reloadPhotos.type = "button"; reloadPhotos.disabled = !person.claimant;
+    reloadPhotos.addEventListener("click", () => loadProfiles(true));
+    state.update = update; state.draw = () => { drawProfiles(); update(); };
+    section.append(reloadPhotos, grid, notice, policyLabel); drawProfiles(); update();
+    return { section, open: () => person.claimant ? loadProfiles() : undefined };
   }
   function jobActions(area, job) {
     if (!job) return;
@@ -268,6 +344,7 @@
     if (["Completed", "Requires review"].includes(job.status)) {
       if (maintainer && job.status === "Requires review" && job.processing_outcome === "exhausted" && job.processing_mode === "automatic_recovery") {
         area.append(button("Allow head-chop for selected photo", async () => {
+          if (galleries.get(job.tmdb_id)?.staging) throw new Error("Wait for the selected photograph to finish staging.");
           const stage = stages.get(job.tmdb_id);
           if (!stage) { element("message").textContent = "Choose a TMDb photograph first."; return; }
           if (!await window.ConfirmDialog.show({ title: "Allow head-chop", message: "Process the selected photo even though it failed the head-chop check? Colour and transparency must still pass. The warning and this decision will be recorded. Nothing will be approved or published.", confirmText: "Allow and process" })) return;
@@ -354,12 +431,15 @@
     return section;
   }
   function render() {
+    for (const state of galleries.values()) { state.update = null; state.draw = null; }
+    checkboxes.clear();
     const container = element("rows"); container.replaceChildren();
     rows.forEach((person) => {
       const card = node("article", undefined, "processing-row");
       const title = node("label");
       if (!individual) {
         const checkbox = node("input"); checkbox.type = "checkbox"; checkbox.checked = selected.has(person.tmdb_id);
+        checkboxes.set(person.tmdb_id, checkbox);
         checkbox.addEventListener("change", () => { try { selected.toggle(person.tmdb_id, checkbox.checked); if (!checkbox.checked) replacements.delete(person.tmdb_id); invalidate(); count(); sync(); } catch (error) { checkbox.checked = false; element("message").textContent = error.message; } });
         title.append(checkbox);
       }
@@ -400,7 +480,12 @@
         card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
         const advanced = node("details"); const picker = photoPicker(person);
         advanced.append(node("summary", "Choose a TMDb photograph"), picker.section);
-        advanced.addEventListener("toggle", () => advanced.open ? picker.open() : undefined); card.append(advanced);
+        advanced.open = openGalleries.has(person.tmdb_id);
+        advanced.addEventListener("toggle", () => {
+          if (advanced.open) { openGalleries.add(person.tmdb_id); return picker.open(); }
+          openGalleries.delete(person.tmdb_id);
+        });
+        card.append(advanced);
       }
       if (person.job) {
         const details = node("details"); details.append(node("summary", "Results and troubleshooting"));
@@ -437,6 +522,7 @@
     render();
   }
   async function reviewSelected() {
+    if (selected.ids().some((id) => galleries.get(id)?.staging)) throw new Error("Wait for selected photographs to finish staging before review.");
     invalidate();
     const ids = selected.ids();
     if (!ids.length) throw new Error("Select at least one request.");
@@ -525,9 +611,10 @@
     catch (error) { element("message").textContent = error.message; }
     finally { manualRefreshPending = false; }
   });
-  element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); render(); }));
-  element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`${inventoryPath()}?${query}`); selected.add(data.ids); invalidate(); render(); }));
-  element("clear").addEventListener("click", () => { selected.clear(); replacements.clear(); invalidate(); render(); });
+  function updateSelection() { for (const [id, checkbox] of checkboxes) checkbox.checked = selected.has(id); count(); sync(); }
+  element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); updateSelection(); }));
+  element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`${inventoryPath()}?${query}`); selected.add(data.ids); invalidate(); updateSelection(); }));
+  element("clear").addEventListener("click", () => { selected.clear(); replacements.clear(); invalidate(); updateSelection(); });
   element("claim-selected").addEventListener("click", () => run(() => changeSelected("claim")));
   element("unclaim-selected").addEventListener("click", () => run(() => changeSelected("unclaim")));
   element("review").addEventListener("click", () => run(reviewSelected));
@@ -541,10 +628,10 @@
       const nextMaintainer = nextMember && Boolean(value.maintainer);
       const revoked = (verified && (!nextMember || (maintainer && !nextMaintainer))) ||
         ["anonymous", "membership_denied"].includes(value.state);
-      if (!nextMember) ++generation;
+      if (!nextMember) { ++generation; ++authorizationEpoch; }
       if (revoked) {
         opened = false; individual = null; rows = []; pendingOwnership = null; selected.clear(); replacements.clear();
-        stages.clear(); sourceModes.clear(); selectedPaths.clear(); invalidate();
+        stages.clear(); sourceModes.clear(); selectedPaths.clear(); galleries.clear(); openGalleries.clear(); invalidate();
         element("rows").replaceChildren(); element("review-rows").replaceChildren(); count();
         if (element("image-viewer").open) element("image-viewer").close();
         element("image-full").removeAttribute("src");

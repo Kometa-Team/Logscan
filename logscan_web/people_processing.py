@@ -8,7 +8,8 @@ import json
 import re
 import time
 import uuid
-from urllib.error import URLError
+from threading import Lock
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from flask import abort, current_app, jsonify, request, send_file, session
@@ -56,6 +57,10 @@ def import_tmdb_profile(person):
         if validate_image(data)["format"] != "JPEG":
             raise JobError("TMDb did not return a JPEG profile.", 422)
         return bytes(data)
+    except HTTPError as error:
+        if error.code == 429:
+            raise JobError("TMDb is rate limiting image downloads. Wait before selecting a photo again.", 429) from None
+        raise JobError("TMDb image download is unavailable. No source was staged.", 503) from None
     except (OSError, URLError, ValueError):
         raise JobError("TMDb image download is unavailable. No source was staged.", 503) from None
 
@@ -98,6 +103,10 @@ def canonical_inventory(availability, *, allow_replacement=False):
 
 
 def register_processing_routes(blueprint, store, verify_person, inventory, human, upload):
+    # Display-only cache. Staging and admission continue to independently verify
+    # the current person and source; cached entries never authorize a source.
+    gallery_cache = {}
+    gallery_lock = Lock()
     # Startup only. Read endpoints never perform schema writes.
     with store.transaction() as db:
         for sql in (
@@ -459,7 +468,17 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         person, status = verify_person(person_id)
         if not person or person.get("id") != person_id:
             raise JobError("TMDb identity could not be independently verified.", status if status >= 400 else 409)
-        profiles = verified_tmdb_profile_details(person_id)
+        with gallery_lock:
+            now = time.monotonic()
+            cached = gallery_cache.get(person_id)
+        if cached and cached[0] > now:
+            profiles = cached[1]
+        else:
+            profiles = verified_tmdb_profile_details(person_id)
+            with gallery_lock:
+                if len(gallery_cache) >= 256:
+                    gallery_cache.pop(next(iter(gallery_cache)))
+                gallery_cache[person_id] = (time.monotonic() + 60, profiles)
         return jsonify(tmdb_id=person_id, name=person["name"], profiles=[{**profile, "preview_url": "https://image.tmdb.org/t/p/w185" + profile["path"]} for profile in profiles])
 
     @blueprint.post("/api/people/tmdb-<int:person_id>/processing/source")

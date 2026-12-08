@@ -1217,6 +1217,49 @@ def test_fixed_tmdb_import_rejects_paths_redirects_types_and_overflow(monkeypatc
         people_processing.import_tmdb_profile({"profile_path": "/verified.jpg"})
 
 
+def test_tmdb_gallery_cache_is_display_only_and_expires(console, monkeypatch):
+    app, _, _, _ = console
+    client, _ = login(app)
+    now = [100.0]
+    calls = []
+    monkeypatch.setattr(people_processing.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(people_processing, "verified_tmdb_profile_details", lambda person_id: calls.append(person_id) or [{"path": "/photo.jpg"}])
+    url = "/api/people/tmdb-777/processing/photos"
+    assert client.get(url).status_code == 200
+    assert client.get(url).status_code == 200
+    assert calls == [777]
+    now[0] += 61
+    assert client.get(url).status_code == 200
+    assert calls == [777, 777]
+
+
+def test_tmdb_image_rate_limit_is_identified_without_upstream_details(monkeypatch):
+    def limited(*args, **kwargs):
+        raise HTTPError("https://example.invalid/private", 429, "secret", {}, None)
+
+    monkeypatch.setattr(people_processing, "urlopen", limited)
+    with pytest.raises(JobError, match="TMDb is rate limiting") as failure:
+        people_processing.import_tmdb_profile({"profile_path": "/verified.jpg"})
+    assert failure.value.status == 429
+    assert "secret" not in str(failure.value)
+
+
+def test_tmdb_metadata_rate_limit_is_identified(console, monkeypatch):
+    from logscan_web import people_sources
+
+    app, _, _, _ = console
+
+    def limited(*args, **kwargs):
+        raise HTTPError("https://example.invalid/private", 429, "secret", {}, None)
+
+    app.config["TMDB_API_KEY"] = "test-key"
+    monkeypatch.setattr(people_sources, "urlopen", limited)
+    with app.app_context(), pytest.raises(JobError, match="TMDb is rate limiting") as failure:
+        people_sources.verified_tmdb_profile_details(777)
+    assert failure.value.status == 429
+    assert "secret" not in str(failure.value)
+
+
 def test_source_colour_hint_is_bounded_advisory_and_handles_invalid_input():
     stream = io.BytesIO()
     Image.new("RGB", (200, 300), (127, 127, 127)).save(stream, "JPEG")
