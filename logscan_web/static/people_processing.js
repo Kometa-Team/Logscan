@@ -596,8 +596,9 @@
     const container = element("results-rows"); container.replaceChildren();
     element("results-panel").hidden = false;
     const epoch = generation;
-    for (const id of ids) {
+    for (const [index, id] of ids.entries()) {
       if (!member || !maintainer || epoch !== generation) throw new Error("Verification changed. Review the selection again.");
+      element("results-progress").textContent = `Loading result ${index + 1} of ${ids.length}…`;
       const card = node("article", undefined, "processing-row");
       container.append(card);
       try {
@@ -626,8 +627,9 @@
     const ids = [...markedResults];
     if (!await window.ConfirmDialog.show({ title: "Approve reviewed artwork", message: `Approve ${ids.length} marked result${ids.length === 1 ? "" : "s"}? Each exact revision will be checked again. Nothing will be published.`, confirmText: "Approve marked results" })) return;
     const messages = [];
-    for (const job of ids) {
+    for (const [index, job] of ids.entries()) {
       if (!member || !maintainer) throw new Error("Verification changed. Reverify before continuing.");
+      element("approval-progress").textContent = `Approving result ${index + 1} of ${ids.length}…`;
       const item = reviewedResults.get(job);
       if (!item) continue;
       try {
