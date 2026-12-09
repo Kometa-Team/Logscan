@@ -40,9 +40,18 @@
     <button id="processing-clear" type="button" class="secondary-button">Clear selection</button>
     <button id="processing-claim-selected" type="button" class="secondary-button">Claim selected</button>
     <button id="processing-unclaim-selected" type="button" class="secondary-button">Unclaim selected</button>
+    <button id="processing-review-results" type="button" class="secondary-button">Review selected results</button>
+    <span id="processing-results-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
     <output id="processing-count" aria-live="polite">0 selected</output>
   </div>
   <div id="processing-rows" class="processing-rows"></div>
+  <section id="processing-results-panel" aria-labelledby="processing-results-title" hidden>
+    <h3 id="processing-results-title">Review processed artwork</h3>
+    <p>Inspect each result and its images. Mark only reviewed results for approval. Approval does not publish artwork.</p>
+    <div id="processing-results-rows" class="processing-rows"></div>
+    <button id="processing-approve-reviewed" type="button" class="secondary-button">Approve marked results</button>
+    <span id="processing-approval-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
+  </section>
   <nav class="processing-toolbar" aria-label="Processing pages"><button id="processing-prev" type="button" class="secondary-button">Previous</button><output id="processing-page"></output><button id="processing-next" type="button" class="secondary-button">Next</button></nav>
   <details id="processing-options"><summary>Advanced processing options</summary>
     <label>Photograph policy<select id="processing-mode"><option value="automatic_recovery">Automatic recovery (default)</option><option value="strict_source">Strict source — never substitute</option></select></label>
