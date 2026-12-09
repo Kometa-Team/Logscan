@@ -544,6 +544,75 @@ test("approval requires explicit confirmation and submits the reviewed exact bin
   assert.equal(sent.revision, result.revision); assert.deepEqual(sent.approval_binding, binding);
 });
 
+test("selected processed results require evidence and explicit marking before batch approval", async () => {
+  const binding = { manifest_sha256: "a".repeat(64) };
+  const evidence = { tmdb_id: 777, outcome: "succeeded", sources: [], candidate_evaluations: [], outputs: { original: { sha256: "c".repeat(64) }, transparent: { sha256: "d".repeat(64) } }, revision: "revision", approval_binding: binding };
+  const h = harness((path) => {
+    if (path.includes("select_all=1")) return { ids: [777, 778] };
+    if (path.endsWith("tmdb-777/processing")) return { jobs: [{ id: "job777", tmdb_id: 777, name: "First Person", status: "Completed" }] };
+    if (path.endsWith("tmdb-778/processing")) return { jobs: [{ id: "job778", name: "Second Person", status: "Processing" }] };
+    if (path.endsWith("job777/review")) return evidence;
+    if (path.endsWith("/approve")) return { approved: true };
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all"); await h.click("review-results");
+  assert.equal(h.get("results-panel").hidden, false);
+  const [card, unavailable] = h.get("results-rows").children;
+  assert.ok(all(unavailable).some((item) => item.textContent.includes("no unapproved completed result")));
+  const checkbox = all(card).find((item) => item.type === "checkbox");
+  assert.equal(checkbox.disabled, false); assert.equal(h.get("approve-reviewed").disabled, true);
+  assert.equal(h.calls.filter((item) => item.path.endsWith("job777/review")).length, 1);
+  checkbox.checked = true; checkbox.events.change();
+  h.context.window.ConfirmDialog.show = async () => false; await h.click("approve-reviewed");
+  assert.equal(h.calls.some((call) => call.path.endsWith("/approve")), false);
+  h.context.window.ConfirmDialog.show = async () => true; await h.click("approve-reviewed");
+  const call = h.calls.find((item) => item.path.endsWith("/approve"));
+  assert.deepEqual(JSON.parse(call.options.body), { revision: "revision", approval_binding: binding });
+  assert.equal(checkbox.disabled, true); assert.match(h.get("message").textContent, /First Person · TMDb 777: Approved/);
+  assert.equal(h.calls.some((entry) => entry.path.includes("publish")), false);
+});
+
+test("batch approval reports partial failure and retries only the failed reviewed result", async () => {
+  let secondAttempts = 0;
+  const evidence = { outcome: "succeeded", sources: [], candidate_evaluations: [], outputs: {}, revision: "revision", approval_binding: { original: "exact" } };
+  const h = harness((path) => {
+    if (path.includes("select_all=1")) return { ids: [777, 778] };
+    if (path.endsWith("tmdb-777/processing")) return { jobs: [{ id: "one", name: "First", status: "Completed" }] };
+    if (path.endsWith("tmdb-778/processing")) return { jobs: [{ id: "two", name: "Second", status: "Completed" }] };
+    if (path.endsWith("/review")) return evidence;
+    if (path.endsWith("two/approve") && ++secondAttempts === 1) return { error: "Revision changed" };
+    if (path.endsWith("/approve")) return { approved: true };
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all"); await h.click("review-results");
+  for (const card of h.get("results-rows").children) {
+    const mark = all(card).find((item) => item.type === "checkbox"); mark.checked = true; mark.events.change();
+  }
+  await h.click("approve-reviewed");
+  assert.match(h.get("message").textContent, /First · TMDb 777: Approved.*Second · TMDb 778: Revision changed/);
+  await h.click("approve-reviewed");
+  assert.equal(h.calls.filter((item) => item.path.endsWith("one/approve")).length, 1);
+  assert.equal(h.calls.filter((item) => item.path.endsWith("two/approve")).length, 2);
+});
+
+test("revoked authorization clears selected result reviews before they can be approved", async () => {
+  let resolveEvidence;
+  const h = harness((path) => {
+    if (path.endsWith("tmdb-777/processing")) return { jobs: [{ id: "one", name: "First", status: "Completed" }] };
+    if (path.endsWith("one/review")) return new Promise((resolve) => { resolveEvidence = resolve; });
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const pending = h.click("review-results");
+  while (!resolveEvidence) await Promise.resolve();
+  h.ui.authorization({ state: "membership_denied" });
+  resolveEvidence({ outcome: "succeeded", sources: [], candidate_evaluations: [], outputs: {}, revision: "revision", approval_binding: {} });
+  await pending;
+  assert.equal(h.get("results-panel").hidden, true);
+  assert.equal(h.get("results-rows").children.length, 0);
+  assert.equal(h.calls.some((item) => item.path.endsWith("/approve")), false);
+});
+
 test("existing artwork needs a confirmed replacement before review submits replacement intent", async () => {
   const h = harness((path) => path.endsWith("/processing/artwork") ? { name: "Verified Person", classification: "existing", can_replace: true, styles: { primary: { status: "present" }, transparent: { status: "present" } } } : path.endsWith("/review") ? reviewed : listed);
   h.ui.authorization(verified); await h.click("open");
