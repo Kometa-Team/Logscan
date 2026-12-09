@@ -443,6 +443,36 @@ test("review shows the exact source and claimant without dispatching; submission
   assert.equal(call.options.headers["X-CSRF-Token"], "csrf-fixture");
   assert.equal(JSON.parse(call.options.body).review_id, "a".repeat(32));
   assert.match(h.get("message").textContent, /does not approve or publish/);
+  assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Queued/);
+});
+
+test("review and submit show local accessible progress while requests are pending", async () => {
+  let resolveReview, resolveSubmit;
+  const h = harness((path) => {
+    if (path.endsWith("/review")) return new Promise((resolve) => { resolveReview = resolve; });
+    if (path.endsWith("/submit")) return new Promise((resolve) => { resolveSubmit = resolve; });
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const reviewing = h.click("review");
+  assert.equal(h.get("review-progress").dataset.loading, "true");
+  assert.match(h.get("review-progress").textContent, /Reviewing/);
+  resolveReview(reviewed); await reviewing;
+  assert.equal(h.get("review-progress").dataset.loading, "false");
+  const submitting = h.click("submit");
+  assert.equal(h.get("submit-progress").dataset.loading, "true");
+  assert.match(h.get("submit-progress").textContent, /Submitting/);
+  resolveSubmit({ people: [{ tmdb_id: 777, status: "Queued" }] }); await submitting;
+  assert.equal(h.get("submit-progress").dataset.loading, "false");
+  assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Queued/);
+});
+
+test("failed submission clears local progress and leaves the review retryable", async () => {
+  const h = harness((path) => path.endsWith("/review") ? reviewed : path.endsWith("/submit") ? Promise.reject(new Error("network lost")) : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review"); await h.click("submit");
+  assert.equal(h.get("submit-progress").dataset.loading, "false");
+  assert.match(h.get("message").textContent, /network lost/);
+  assert.equal(h.get("review-panel").hidden, false);
 });
 
 test("approval requires explicit confirmation and submits the reviewed exact binding", async () => {

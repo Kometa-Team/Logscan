@@ -1065,8 +1065,9 @@ footer { width: min(1040px, calc(100% - 40px)); margin: 100px auto 0; padding: 2
 .processing-row .processing-photo-grid button[data-pending="true"] { outline: 2px dashed #fbbf24; outline-offset: 2px; }
 .processing-row .processing-photo-grid button[data-pending="true"]::after { content: ""; width: .8rem; height: .8rem; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: people-loading-spin 1s linear infinite; }
 .processing-row .processing-photo-grid button:active, .processing-row button:active, .processing-toolbar button:active { transform: scale(.98); }
-.processing-photo-notice[data-loading="true"]::before, #processing-message[data-loading="true"]::before { content: ""; display: inline-block; width: .8rem; height: .8rem; margin-right: .5rem; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: people-loading-spin 1s linear infinite; }
-@media (prefers-reduced-motion: reduce) { .processing-row .processing-photo-grid button[data-pending="true"]::after, .processing-photo-notice[data-loading="true"]::before, #processing-message[data-loading="true"]::before { animation: none; } }
+.processing-photo-notice[data-loading="true"]::before, #processing-message[data-loading="true"]::before, .processing-action-progress[data-loading="true"]::before { content: ""; display: inline-block; width: .8rem; height: .8rem; margin-right: .5rem; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: people-loading-spin 1s linear infinite; }
+.processing-action-progress:not(:empty) { display: inline-block; margin: .5rem; }
+@media (prefers-reduced-motion: reduce) { .processing-row .processing-photo-grid button[data-pending="true"]::after, .processing-photo-notice[data-loading="true"]::before, #processing-message[data-loading="true"]::before, .processing-action-progress[data-loading="true"]::before { animation: none; } }
 .processing-row .processing-photo-grid img { width: auto; max-width: 100%; max-height: 150px; margin: 0; object-fit: contain; }
 .processing-row .processing-photo-size { font-size: .8rem; font-weight: normal; overflow-wrap: anywhere; }
 .processing-photo-picker select { width: 100%; max-width: 100%; }

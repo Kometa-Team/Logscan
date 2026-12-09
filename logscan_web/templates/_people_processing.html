@@ -49,11 +49,13 @@
     <p>Selection is limited to 100, submitted in batches of 20. Eligibility is rechecked at review and submission. Results require separate approval and publication.</p>
   </details>
   <button id="processing-review" type="button" class="secondary-button">Review selected requests</button>
+  <span id="processing-review-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
   <section id="processing-review-panel" aria-labelledby="processing-review-title" hidden>
     <h3 id="processing-review-title">Review before submitting</h3>
     <p>Check the sources and any eligibility failures. Claims remain with their current owners.</p>
     <div id="processing-review-rows" class="processing-rows"></div>
     <button id="processing-submit" type="button" class="secondary-button">Submit for processing</button>
+    <span id="processing-submit-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
     <button id="processing-back" type="button" class="secondary-button">Back to selection</button>
   </section>
   </fieldset>
