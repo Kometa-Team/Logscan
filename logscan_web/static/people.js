@@ -172,7 +172,7 @@ function workflowDisplay(person) {
   };
   const fallback = existing ? ["Existing artwork available", "Review the existing GitHub artwork.", 3]
     : !person.ownership_visible ? ["Sign in to view workflow", "Verify Discord membership to see ownership.", -1]
-      : !person.owner ? ["Unclaimed", person.can_claim ? "Claim work to begin." : "A request is needed before claiming.", 0]
+      : !person.owner ? ["Unclaimed", person.tmdb_image_status === "missing" ? "Add a photograph on TMDb before claiming." : person.can_claim ? "Claim work to begin." : "A request is needed before claiming.", 0]
         : person.is_owner ? ["Claimed — awaiting processing", "Select a photograph and prepare processing.", 1]
           : ["Claimed", "The claimant or a Maintainer can manage this request.", 0];
   const [label, next, step] = states[person.processing_status] || fallback;
@@ -248,7 +248,7 @@ function ownershipControls(person) {
     prepare.addEventListener("click", () => window.PeopleProcessing?.individual(person));
     area.append(prepare);
   }
-  if (person.can_claim) {
+  if (person.can_claim && person.tmdb_image_status !== "missing") {
     const claim = document.createElement("button");
     claim.type = "button";
     claim.className = "secondary-button people-claim-button";
@@ -262,9 +262,11 @@ function ownershipControls(person) {
         const data = await response.json();
         updatePeopleAuthorization(data.authorization);
         if (!response.ok) {
-          label.textContent = "Ownership verification required";
-          if (data.authorization?.state === "rate_limited") window.PeopleOwnership?.failure(data.authorization);
-          else window.PeopleOwnership?.retry();
+          if (!String(data.error || "").startsWith("No TMDb photograph")) {
+            label.textContent = "Ownership verification required";
+            if (data.authorization?.state === "rate_limited") window.PeopleOwnership?.failure(data.authorization);
+            else window.PeopleOwnership?.retry();
+          }
           throw new Error(data.error || "The claim could not be saved. Refresh People and try again.");
         }
         showOwned();

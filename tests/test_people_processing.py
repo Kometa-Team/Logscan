@@ -239,6 +239,56 @@ def test_bulk_claim_unclaim_conflicts_and_idempotent_history(console):
     assert [item["source"] for item in store.people.ownership([778])[778]["ownership_history"]] == ["claim", "unclaim"]
 
 
+def test_bulk_claim_requires_a_verified_photo_and_replay_is_stable(console, monkeypatch):
+    app, store, _, _ = console
+    for person_id in (778, 779):
+        add_person(store, person_id, owner=None)
+    from logscan_web import people_sources
+
+    app.config["TEST_TMDB_PROFILE"] = None
+    monkeypatch.setattr(people_sources, "verified_tmdb_profiles", lambda person_id: ["/alternate.jpg"] if person_id == 778 else [])
+    client, headers = login(app, "111")
+    key = uuid.uuid4().hex
+    response = ownership_batch(client, headers, [778, 779], "claim", key)
+    assert [item["status"] for item in response.json["people"]] == [200, 409]
+    assert "No TMDb photograph" in response.json["people"][1]["error"]
+    assert store.people.ownership([779])[779]["owner"] is None
+    monkeypatch.setattr(people_sources, "verified_tmdb_profiles", lambda _: ["/new.jpg"])
+    assert ownership_batch(client, headers, [778, 779], "claim", key).json == response.json
+
+
+def test_bulk_claim_fails_closed_on_tmdb_outage_and_keeps_existing_claims(console, monkeypatch):
+    app, store, _, _ = console
+    add_person(store, 778, owner=None)
+    from logscan_web import people_sources
+
+    app.config["TEST_TMDB_PROFILE"] = None
+    monkeypatch.setattr(people_sources, "verified_tmdb_profiles", lambda _: (_ for _ in ()).throw(JobError("TMDb unavailable", 503)))
+    client, headers = login(app, "111")
+    response = ownership_batch(client, headers, [777, 778], "claim")
+    assert [item["status"] for item in response.json["people"]] == [200, 503]
+    assert store.people.ownership([777])[777]["owner"]["id"] == "111"
+    assert store.people.ownership([778])[778]["owner"] is None
+
+
+def test_bulk_claim_stops_tmdb_checks_after_rate_limit(console, monkeypatch):
+    app, store, _, _ = console
+    for person_id in (778, 779):
+        add_person(store, person_id, owner=None)
+    calls = []
+
+    def limited(person_id, _verify):
+        calls.append(person_id)
+        raise JobError("TMDb is rate limiting photo verification.", 429)
+
+    monkeypatch.setattr(people_processing, "require_claim_photo", limited)
+    client, headers = login(app, "111")
+    response = ownership_batch(client, headers, [778, 779], "claim")
+    assert calls == [778]
+    assert [item["status"] for item in response.json["people"]] == [429, 429]
+    assert all(store.people.ownership([person_id])[person_id]["owner"] is None for person_id in (778, 779))
+
+
 def test_unclaim_replay_does_not_release_a_new_claim(console):
     app, store, _, _ = console
     client, headers = login(app, "111")

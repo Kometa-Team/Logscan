@@ -2304,8 +2304,14 @@ def create_app() -> Flask:
         member = people_session_member(claim_cache=True)
         if not re.fullmatch(r"tmdb-[1-9][0-9]{0,9}", person_key) or request.get_json(silent=True) != {}:
             return jsonify(error="Provide the canonical People item without identity or owner overrides."), 400
+        from .people_jobs import JobError
+        from .people_sources import require_claim_photo
+
         try:
+            require_claim_photo(int(person_key[5:]), verified_person)
             owner = people_store.claim(person_key, member)
+        except JobError as error:
+            return jsonify(error=str(error)), error.status
         except KeyError:
             return jsonify(error="Request this person before claiming work."), 404
         except ValueError as error:
