@@ -162,6 +162,7 @@
     element("prev").disabled = busy || !member || Boolean(individual) || page <= 1;
     element("next").disabled = busy || !member || Boolean(individual) || page >= totalPages;
     ["review", "select-page", "select-all", "clear", "refresh", "claim-selected", "unclaim-selected"].forEach((id) => { element(id).disabled = busy || !member; });
+    element("refresh").disabled ||= manualRefreshPending;
     ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = Boolean(individual); element(id).disabled ||= !selected.ids().length; });
     const pendingSelection = selected.ids().some((id) => galleries.get(id)?.staging);
     element("review").disabled ||= pendingSelection;
@@ -608,9 +609,11 @@
   element("refresh").addEventListener("click", async () => {
     if (manualRefreshPending || busy || !member) return;
     manualRefreshPending = true;
+    const progress = element("refresh-progress");
+    progress.dataset.loading = "true"; progress.textContent = "Refreshing status counts…"; sync();
     try { await refreshCounts(); }
     catch (error) { element("message").textContent = error.message; }
-    finally { manualRefreshPending = false; }
+    finally { manualRefreshPending = false; progress.dataset.loading = "false"; progress.textContent = ""; sync(); }
   });
   function updateSelection() { for (const [id, checkbox] of checkboxes) checkbox.checked = selected.has(id); count(); sync(); }
   element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); updateSelection(); }));

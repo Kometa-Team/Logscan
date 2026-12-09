@@ -183,6 +183,31 @@ test("background count updates preserve selection, results and the applied filte
   assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("counts_only"), "1");
 });
 
+test("manual status refresh shows local progress and preserves the working card", async () => {
+  let resolveCounts;
+  const h = harness((path) => path.includes("counts_only=1") ? new Promise((resolve) => { resolveCounts = resolve; }) : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const card = h.get("rows").children[0];
+  const pending = h.click("refresh");
+  assert.equal(h.get("refresh-progress").dataset.loading, "true");
+  assert.match(h.get("refresh-progress").textContent, /Refreshing status counts/);
+  assert.equal(h.get("refresh").disabled, true);
+  assert.equal(h.get("count").textContent, "1 selected");
+  resolveCounts({ counts: { all: 41 } }); await pending;
+  assert.equal(h.get("refresh-progress").dataset.loading, "false");
+  assert.equal(h.get("refresh").disabled, false);
+  assert.equal(h.get("rows").children[0], card);
+  assert.equal(h.get("count-all").textContent, "41");
+});
+
+test("failed manual status refresh clears progress and leaves the retry available", async () => {
+  const h = harness((path) => path.includes("counts_only=1") ? Promise.reject(new Error("Counts unavailable")) : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("refresh");
+  assert.equal(h.get("refresh-progress").dataset.loading, "false");
+  assert.equal(h.get("refresh").disabled, false);
+  assert.match(h.get("message").textContent, /Counts unavailable/);
+});
+
 test("polling, manual refresh and transient verification preserve an open photo and batch review", async () => {
   let counts = 0;
   const h = harness((path) => {
