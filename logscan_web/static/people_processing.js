@@ -47,6 +47,8 @@
   let activePhotoRequests = 0;
   const MAX_PHOTO_REQUESTS = 4;
   let reviews = [];
+  const reviewedResults = new Map();
+  const markedResults = new Set();
   let countsTimer = null;
   let activeCountQuery = "";
   let manualRefreshPending = false;
@@ -157,6 +159,10 @@
     element("source-label").hidden = !maintainer;
     element("options").hidden = !maintainer && !individual;
     element("review").hidden = !maintainer && !individual;
+    element("review-results").hidden = !maintainer || Boolean(individual);
+    element("review-results").disabled = busy || !member || !selected.ids().length;
+    element("approve-reviewed").hidden = !maintainer;
+    element("approve-reviewed").disabled = busy || !member || !markedResults.size;
     element("controls").disabled = busy || !member;
     element("selection").hidden = Boolean(individual);
     element("prev").disabled = busy || !member || Boolean(individual) || page <= 1;
@@ -313,7 +319,7 @@
     section.append(reloadPhotos, reloadProgress, grid, notice, policyLabel); drawProfiles(); update();
     return { section, open: () => person.claimant ? loadProfiles() : undefined };
   }
-  function jobActions(area, job) {
+  function jobActions(area, job, onEvidence) {
     if (!job) return;
     if (job.head_chop_override) area.append(node("p", "A Maintainer allowed head-chop for this photo. Review the output carefully; it is not approved or published."));
     const history = node("details"); history.append(node("summary", "Processing history"));
@@ -360,7 +366,7 @@
       }
       const evidence = node("section", undefined, "processing-result-review");
       let evidenceLoaded = false;
-      area.append(button("Review processing evidence", async () => {
+      const loadEvidence = async () => {
         if (evidenceLoaded) return;
         const data = await api(`/api/people/jobs/${job.id}/review`);
         evidence.replaceChildren();
@@ -410,13 +416,16 @@
         for (const kind of ["original", "transparent"]) if (data.outputs[kind]) technical.append(node("p", `${outputLabel(kind)} SHA-256: ${data.outputs[kind].sha256}`));
         technical.append(node("p", `Immutable revision: ${data.revision}`), node("p", "Any later approval must bind this revision and its exact original source, selected source and output hashes."), node("code", JSON.stringify(data.approval_binding)));
         evidence.append(technical);
+        if (onEvidence && job.status === "Completed" && !job.rejected && !data.approved && !data.approval_recorded && data.outcome === "succeeded" && data.revision && data.approval_binding) onEvidence(data);
         if (maintainer && job.status === "Completed" && !job.rejected && !data.approved && !data.approval_recorded) evidence.append(button("Approve exact result", async () => {
           if (!await window.ConfirmDialog.show({ title: "Approve artwork", message: "Approve these exact source and output images for future publication? This does not publish them.", confirmText: "Approve artwork" })) return;
           await post(`/api/people/jobs/${job.id}/approve`, { revision: data.revision, approval_binding: data.approval_binding });
           invalidate(); await load();
         }));
         evidenceLoaded = true;
-      }), evidence);
+      };
+      area.append(button("Review processing evidence", loadEvidence), evidence);
+      return loadEvidence;
     }
   }
   function workflowStepper(person) {
@@ -579,6 +588,61 @@
     invalidate(); selected.clear(); replacements.clear(); await load();
     element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
   }
+  async function reviewSelectedResults() {
+    if (!maintainer) throw new Error("Maintainer access is required.");
+    const ids = selected.ids();
+    if (!ids.length) throw new Error("Select at least one request.");
+    reviewedResults.clear(); markedResults.clear();
+    const container = element("results-rows"); container.replaceChildren();
+    element("results-panel").hidden = false;
+    const epoch = generation;
+    for (const [index, id] of ids.entries()) {
+      if (!member || !maintainer || epoch !== generation) throw new Error("Verification changed. Review the selection again.");
+      element("results-progress").textContent = `Loading result ${index + 1} of ${ids.length}…`;
+      const card = node("article", undefined, "processing-row");
+      container.append(card);
+      try {
+        const response = await api(`/api/people/tmdb-${id}/processing`);
+        if (!member || !maintainer || epoch !== generation) throw new Error("Verification changed. Review the selection again.");
+        const job = response.jobs?.[0];
+        card.append(node("strong", `${job?.name || "Person"} · TMDb ${id}`));
+        if (!job || job.status !== "Completed" || job.rejected || job.approved) {
+          card.append(node("p", "This request has no unapproved completed result to review.")); continue;
+        }
+        const label = node("label"); const mark = node("input"); mark.type = "checkbox"; mark.disabled = true;
+        label.append(mark, node("span", " I inspected this result and want to approve it."));
+        mark.addEventListener("change", () => { if (mark.checked) markedResults.add(job.id); else markedResults.delete(job.id); sync(); });
+        const loadEvidence = jobActions(card, job, (data) => {
+          if (!member || !maintainer || epoch !== generation) return;
+          reviewedResults.set(job.id, { revision: data.revision, approval_binding: data.approval_binding, name: job.name, tmdb_id: id, mark }); mark.disabled = false;
+        });
+        card.append(label);
+        await loadEvidence();
+      } catch (error) { card.append(node("p", `TMDb ${id}: ${error.message}`)); }
+    }
+    sync();
+  }
+  async function approveMarkedResults() {
+    if (!maintainer || !markedResults.size) throw new Error("Mark at least one reviewed result for approval.");
+    const ids = [...markedResults];
+    if (!await window.ConfirmDialog.show({ title: "Approve reviewed artwork", message: `Approve ${ids.length} marked result${ids.length === 1 ? "" : "s"}? Each exact revision will be checked again. Nothing will be published.`, confirmText: "Approve marked results" })) return;
+    const messages = [];
+    for (const [index, job] of ids.entries()) {
+      if (!member || !maintainer) throw new Error("Verification changed. Reverify before continuing.");
+      element("approval-progress").textContent = `Approving result ${index + 1} of ${ids.length}…`;
+      const item = reviewedResults.get(job);
+      if (!item) continue;
+      try {
+        await post(`/api/people/jobs/${job}/approve`, { revision: item.revision, approval_binding: item.approval_binding });
+        markedResults.delete(job); reviewedResults.delete(job);
+        item.mark.checked = false; item.mark.disabled = true;
+        messages.push(`${item.name || "Person"} · TMDb ${item.tmdb_id}: Approved`);
+      } catch (error) { messages.push(`${item.name || "Person"} · TMDb ${item.tmdb_id}: ${error.message}`); }
+      element("message").textContent = messages.join(" · ");
+    }
+    try { await refreshCounts(); } catch { /* Preserve per-person approval results if counts are unavailable. */ }
+    sync();
+  }
   async function changeOwnership(action, ids, expected) {
     const operation = { ids, action, ...(expected ? { expected_claimed_at: expected } : {}) };
     const signature = JSON.stringify(operation);
@@ -638,6 +702,8 @@
     }, description);
   }
   element("review").addEventListener("click", () => runWithProgress(reviewSelected, "review-progress", "Reviewing selected requests…"));
+  element("review-results").addEventListener("click", () => runWithProgress(reviewSelectedResults, "results-progress", "Loading selected results…"));
+  element("approve-reviewed").addEventListener("click", () => runWithProgress(approveMarkedResults, "approval-progress", "Approving marked results…"));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });
   element("submit").addEventListener("click", () => runWithProgress(submitReviewed, "submit-progress", "Submitting for processing…"));
   element("back").addEventListener("click", () => { invalidate(); sync(); });
@@ -652,6 +718,7 @@
       if (revoked) {
         opened = false; individual = null; rows = []; pendingOwnership = null; selected.clear(); replacements.clear();
         stages.clear(); sourceModes.clear(); selectedPaths.clear(); galleries.clear(); openGalleries.clear(); invalidate();
+        reviewedResults.clear(); markedResults.clear(); element("results-panel").hidden = true; element("results-rows").replaceChildren();
         element("rows").replaceChildren(); element("review-rows").replaceChildren(); count();
         if (element("image-viewer").open) element("image-viewer").close();
         element("image-full").removeAttribute("src");
