@@ -5,6 +5,21 @@ const vm = require("node:vm");
 const { randomUUID } = require("node:crypto");
 
 const source = readFileSync("logscan_web/static/people_processing.js", "utf8");
+test("dashboard keeps overlapping filters available without crowding primary workflow", () => {
+  const template = readFileSync("logscan_web/templates/_people_processing.html", "utf8");
+  const [primary, rest] = template.split('<details class="processing-more-statuses">');
+  assert.ok(rest, "additional filters are in a collapsed disclosure");
+  const additional = rest.split("</details>")[0];
+  for (const id of ["unclaimed", "ready", "queued", "processing", "awaiting-review", "qa-intervention", "approved", "needs-attention", "all"]) {
+    assert.match(primary, new RegExp(`id="processing-${id}"`));
+  }
+  for (const id of ["completed", "requires-review", "failed", "cancelled", "action-required"]) {
+    assert.match(additional, new RegExp(`id="processing-${id}"`));
+  }
+  assert.match(rest, /Counts can overlap/);
+  assert.match(primary, /data-tone="approved"[^>]*>Approved \/ Ready to publish/);
+});
+
 function harness(reply = () => ({})) {
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.hidden = false; this.value = ""; this.textContent = ""; this.dataset = { csrf: "csrf-fixture" }; }

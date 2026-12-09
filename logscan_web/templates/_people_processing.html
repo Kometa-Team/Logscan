@@ -4,23 +4,28 @@
   <p id="processing-instructions">Ready to process → Select requests → Review → Submit for processing</p>
   <fieldset id="processing-controls">
   <div id="processing-views">
-    <div class="processing-status-dashboard" role="group" aria-label="Filter requests by processing status">
-      <button id="processing-ready" type="button" aria-pressed="false">Ready <span id="processing-count-ready">—</span></button>
-      <button id="processing-queued" type="button" aria-pressed="false">Queued <span id="processing-count-queued">—</span></button>
-      <button id="processing-processing" type="button" aria-pressed="false">Processing <span id="processing-count-processing">—</span></button>
-      <button id="processing-completed" type="button" aria-pressed="false">Processed <span id="processing-count-completed">—</span></button>
-      <button id="processing-requires-review" type="button" aria-pressed="false">Requires review <span id="processing-count-requires-review">—</span></button>
-      <button id="processing-failed" type="button" aria-pressed="false">Failed <span id="processing-count-failed">—</span></button>
-      <button id="processing-cancelled" type="button" aria-pressed="false">Cancelled <span id="processing-count-cancelled">—</span></button>
-      <button id="processing-unclaimed" type="button" aria-pressed="false">Unclaimed <span id="processing-count-unclaimed">&#8212;</span></button>
-      <button id="processing-action-required" type="button" aria-pressed="false">Action required <span id="processing-count-action-required">&#8212;</span></button>
-      <button id="processing-qa-intervention" type="button" aria-pressed="false">Requires QA intervention <span id="processing-count-qa-intervention">&#8212;</span></button>
-      <button id="processing-awaiting-review" type="button" aria-pressed="false">Awaiting review <span id="processing-count-awaiting-review">&#8212;</span></button>
-      <button id="processing-approved" type="button" aria-pressed="false">Approved / Ready to publish <span id="processing-count-approved">&#8212;</span></button>
-      <button id="processing-needs-attention" type="button" aria-pressed="false">Failed / Needs attention <span id="processing-count-needs-attention">&#8212;</span></button>
-      <button id="processing-all" type="button" aria-pressed="false">All requests <span id="processing-count-all">—</span></button>
+    <div class="processing-status-dashboard" role="group" aria-label="Filter requests by workflow status">
+      <button id="processing-unclaimed" data-tone="neutral" type="button" aria-pressed="false">Unclaimed <span id="processing-count-unclaimed">&#8212;</span></button>
+      <button id="processing-ready" data-tone="neutral" type="button" aria-pressed="false">Ready <span id="processing-count-ready">—</span></button>
+      <button id="processing-queued" data-tone="waiting" type="button" aria-pressed="false">Queued <span id="processing-count-queued">—</span></button>
+      <button id="processing-processing" data-tone="active" type="button" aria-pressed="false">Processing <span id="processing-count-processing">—</span></button>
+      <button id="processing-awaiting-review" data-tone="review" type="button" aria-pressed="false">Awaiting review <span id="processing-count-awaiting-review">&#8212;</span></button>
+      <button id="processing-qa-intervention" data-tone="warning" type="button" aria-pressed="false">Requires QA intervention <span id="processing-count-qa-intervention">&#8212;</span></button>
+      <button id="processing-approved" data-tone="approved" type="button" aria-pressed="false">Approved / Ready to publish <span id="processing-count-approved">&#8212;</span></button>
+      <button id="processing-needs-attention" data-tone="error" type="button" aria-pressed="false">Failed / Needs attention <span id="processing-count-needs-attention">&#8212;</span></button>
+      <button id="processing-all" data-tone="neutral" type="button" aria-pressed="false">All requests <span id="processing-count-all">—</span></button>
     </div>
-    <p class="processing-count-hint">Counts reflect search and source filters and update every 30 seconds. Tap a selected view again to clear it, or choose All requests.</p>
+    <details class="processing-more-statuses">
+      <summary>More status filters</summary>
+      <div class="processing-status-dashboard" role="group" aria-label="Additional status filters">
+      <button id="processing-completed" data-tone="active" type="button" aria-pressed="false">Processed <span id="processing-count-completed">—</span></button>
+      <button id="processing-requires-review" data-tone="warning" type="button" aria-pressed="false">Requires review <span id="processing-count-requires-review">—</span></button>
+      <button id="processing-failed" data-tone="error" type="button" aria-pressed="false">Failed <span id="processing-count-failed">—</span></button>
+      <button id="processing-cancelled" data-tone="neutral" type="button" aria-pressed="false">Cancelled <span id="processing-count-cancelled">—</span></button>
+      <button id="processing-action-required" data-tone="review" type="button" aria-pressed="false">Action required <span id="processing-count-action-required">&#8212;</span></button>
+      </div>
+    </details>
+    <p class="processing-count-hint">Counts can overlap and reflect search and source filters. They update every 30 seconds. Tap a selected view again to clear it, or choose All requests.</p>
   </div>
   <form id="processing-filters" class="processing-toolbar">
     <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>
