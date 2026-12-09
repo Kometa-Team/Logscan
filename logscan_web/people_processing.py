@@ -18,7 +18,7 @@ from PIL import Image, ImageOps
 from .discord_avatar import NoRedirect
 from .people_images import person_from_image_url, tmdb_image_path
 from .people_jobs import IMAGE_SLOTS, MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
-from .people_sources import verified_tmdb_profile_details, verified_tmdb_profiles
+from .people_sources import require_claim_photo, verified_tmdb_profile_details, verified_tmdb_profiles
 from .support import discord_session_user
 
 MAX_BATCH = 20
@@ -259,8 +259,19 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 raise JobError("Review one exact claim before releasing it.", 400)
         elif "expected_claimed_at" in value:
             raise JobError("Unexpected claim binding.", 400)
+        claim_errors = {}
+        if action == "claim":
+            for index, person_id in enumerate(ids):
+                try:
+                    require_claim_photo(person_id, verify_person)
+                except JobError as error:
+                    claim_errors[person_id] = {"status": error.status, "error": str(error)}
+                    if error.status == 429 or error.status >= 500:
+                        for remaining_id in ids[index + 1 :]:
+                            claim_errors[remaining_id] = {"status": error.status, "error": "TMDb photo verification is unavailable. Try claiming again later."}
+                        break
         try:
-            results = store.people.change_ownership(ids, member, action, key, expected=expected)
+            results = store.people.change_ownership(ids, member, action, key, expected=expected, claim_errors=claim_errors)
         except ValueError as error:
             raise JobError(str(error), 409) from None
         return jsonify(people=results)

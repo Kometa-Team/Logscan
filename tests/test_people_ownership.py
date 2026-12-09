@@ -59,6 +59,21 @@ def test_claim_is_explicit_for_log_and_automated_discovery(service):
     assert store.list()[0]["requested_by"] == [{"id": "111", "name": "Log uploader"}]
 
 
+def test_claim_requires_tmdb_photo_but_accepts_verified_alternate(service, monkeypatch):
+    state, create, root, _ = service
+    from logscan_web import people_sources
+
+    store = discovered(root)
+    state["profile"] = None
+    client, headers = visitor(create(), {"id": "222", "username": "Contributor"})
+    monkeypatch.setattr(people_sources, "verified_tmdb_profiles", lambda _: [])
+    rejected = claim(client, headers)
+    assert rejected.status_code == 409 and "No TMDb photograph" in rejected.json["error"]
+    assert store.ownership([777])[777]["owner"] is None
+    monkeypatch.setattr(people_sources, "verified_tmdb_profiles", lambda _: ["/alternate.jpg"])
+    assert claim(client, headers).status_code == 200
+
+
 def test_claim_race_across_independent_stores(service):
     _, _, root, _ = service
     discovered(root)

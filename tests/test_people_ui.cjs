@@ -135,6 +135,15 @@ test("People cards show truthful workflow steps without legacy actions", () => {
   assert.match(css, /people-card-workflow-steps\s*\{[^}]*flex-wrap:\s*wrap/);
 });
 
+test("a request missing its TMDb photograph does not offer claiming", () => {
+  const h = searchHarness([]);
+  const person = { tmdb_id: 84840, ownership_visible: true, owner: null, can_claim: true, tmdb_image_status: "missing" };
+  const controls = h.sandbox.ownershipControls(person);
+  assert.equal(descendants(controls, (node) => node.textContent === "Claim work").length, 0);
+  assert.equal(descendants(controls, (node) => node.textContent === "Unclaim work").length, 0);
+  assert.match(h.sandbox.workflowDisplay(person).children[1].textContent, /photograph on TMDb before claiming/);
+});
+
 test("membership diagnostics offer reauthorization without enabling claims or accepting a remote link", () => {
   const ids = Object.fromEntries(["people-authorization", "people-authorization-message", "people-reauthorize"].map((id) => [id, { hidden: false, textContent: "", href: "/support/authorize?next=/people" }]));
   const sandbox = vm.createContext({ document: { querySelector: (selector) => ids[selector.slice(1)] } });

@@ -54,6 +54,20 @@ def verified_tmdb_profiles(person_id):
     return [profile["path"] for profile in verified_tmdb_profile_details(person_id)]
 
 
+def require_claim_photo(person_id, verify_person):
+    """Check current TMDb identity and at least one verified photograph."""
+    from .people_jobs import JobError
+
+    person, status = verify_person(person_id)
+    if not person or person.get("id") != person_id:
+        raise JobError("Cannot verify this person with TMDb. Try again later.", status if status >= 400 else 503)
+    path = person.get("profile_path")
+    if isinstance(path, str) and tmdb_image_path("https://image.tmdb.org/t/p/original" + path) == path:
+        return
+    if not verified_tmdb_profiles(person_id):
+        raise JobError("No TMDb photograph is available. Add one on TMDb before claiming this request.", 409)
+
+
 def verified_tmdb_source(person_id, path, expected_sha):
     from .people_jobs import MAX_IMAGE_BYTES, JobError, digest, validate_image
 

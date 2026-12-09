@@ -811,7 +811,7 @@ class PeopleStore:
                 raise ValueError("This work is already claimed. Refresh People to see its owner.")
             return {"id": owner[0], "name": owner[1], "claimed_at": owner[2]}
 
-    def change_ownership(self, ids, actor, action, key, *, expected=None):
+    def change_ownership(self, ids, actor, action, key, *, expected=None, claim_errors=None):
         """Apply a bounded, replay-safe batch under the admission write lock."""
         payload = json.dumps({"ids": ids, "action": action, "expected": expected}, sort_keys=True, separators=(",", ":"))
         with self.transactions._transaction() as connection:
@@ -832,6 +832,8 @@ class PeopleStore:
                 elif action == "claim":
                     if row and row[0] != actor["id"]:
                         result.update(status=409, error="This work is already claimed.")
+                    elif not row and claim_errors and person_id in claim_errors:
+                        result.update(claim_errors[person_id])
                     else:
                         self._claim(connection, person_id, actor, "claim")
                         result.update(status=200, changed=not bool(row))

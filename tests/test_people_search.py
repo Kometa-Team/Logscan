@@ -73,7 +73,7 @@ def service(tmp_path, monkeypatch):
             if state["profiles_offline"]:
                 raise URLError("offline")
             return Response({"profiles": state.get("profiles", [])})
-        if "/person/777?" in url or "/person/778?" in url or "/person/2011?" in url or "/person/2026?" in url:
+        if any(f"/person/{person_id}?" in url for person_id in (777, 778, 779, 780, 781, 782, 2011, 2026)):
             return Response(
                 {"id": int(urlsplit(url).path.rsplit("/", 1)[1]), "name": state["name"], "profile_path": state["profile"], "combined_credits": state.get("credits", {})}
             )
