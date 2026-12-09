@@ -49,7 +49,7 @@ test("bulk ownership confirms selection, preserves partial results and retries t
   const h = harness((path) => {
     if (path.endsWith("/ownership/batch")) {
       if (++attempts === 1) throw new Error("network lost");
-      return { people: [{ tmdb_id: 777, changed: true }, { tmdb_id: 778, error: "Already claimed" }] };
+      return { people: [{ tmdb_id: 777, name: "Verified Person", changed: true }, { tmdb_id: 778, name: "Another Person", error: "Already claimed" }] };
     }
     return path.includes("select_all=1") ? { ids: [777, 778] } : listed;
   });
@@ -62,9 +62,17 @@ test("bulk ownership confirms selection, preserves partial results and retries t
   await h.click("claim-selected");
   const calls = h.calls.filter((call) => call.path.endsWith("/ownership/batch"));
   assert.equal(calls[0].options.body, calls[1].options.body);
-  assert.match(h.get("message").textContent, /TMDb 777: Updated.*TMDb 778: Already claimed/);
+  assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Updated.*Another Person · TMDb 778: Already claimed/);
   assert.equal(h.get("count").textContent, "2 selected");
   await h.click("clear"); assert.equal(h.get("count").textContent, "0 selected");
+});
+
+test("bulk unclaim reports names even for people not on the visible page", async () => {
+  const h = harness((path) => path.includes("select_all=1") ? { ids: [777, 778] } : path.endsWith("/ownership/batch") ? {
+    people: [{ tmdb_id: 777, name: "Verified Person", changed: true }, { tmdb_id: 778, name: "Another Person", error: "Only the owner can unclaim this work." }],
+  } : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all"); await h.click("unclaim-selected");
+  assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Updated.*Another Person · TMDb 778: Only the owner/);
 });
 
 test("maintainer release is a separate confirmed version-bound action", async () => {
@@ -175,6 +183,31 @@ test("background count updates preserve selection, results and the applied filte
   assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("counts_only"), "1");
 });
 
+test("manual status refresh shows local progress and preserves the working card", async () => {
+  let resolveCounts;
+  const h = harness((path) => path.includes("counts_only=1") ? new Promise((resolve) => { resolveCounts = resolve; }) : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const card = h.get("rows").children[0];
+  const pending = h.click("refresh");
+  assert.equal(h.get("refresh-progress").dataset.loading, "true");
+  assert.match(h.get("refresh-progress").textContent, /Refreshing status counts/);
+  assert.equal(h.get("refresh").disabled, true);
+  assert.equal(h.get("count").textContent, "1 selected");
+  resolveCounts({ counts: { all: 41 } }); await pending;
+  assert.equal(h.get("refresh-progress").dataset.loading, "false");
+  assert.equal(h.get("refresh").disabled, false);
+  assert.equal(h.get("rows").children[0], card);
+  assert.equal(h.get("count-all").textContent, "41");
+});
+
+test("failed manual status refresh clears progress and leaves the retry available", async () => {
+  const h = harness((path) => path.includes("counts_only=1") ? Promise.reject(new Error("Counts unavailable")) : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("refresh");
+  assert.equal(h.get("refresh-progress").dataset.loading, "false");
+  assert.equal(h.get("refresh").disabled, false);
+  assert.match(h.get("message").textContent, /Counts unavailable/);
+});
+
 test("polling, manual refresh and transient verification preserve an open photo and batch review", async () => {
   let counts = 0;
   const h = harness((path) => {
@@ -262,6 +295,27 @@ test("explicit TMDb photograph defaults to automatic recovery", async () => {
   assert.equal(body.stages["777"], "b".repeat(32));
   assert.equal(body.source_modes["777"], "automatic_recovery");
   assert.ok(all(h.get("review-rows")).some((item) => item.textContent.includes("may be monochrome")));
+});
+
+test("photo loading shows progress beside reload and explains unclaimed requests", async () => {
+  let resolvePhotos;
+  const h = harness((path) => path.endsWith("/processing/photos") ? new Promise((resolve) => { resolvePhotos = resolve; }) : { ...listed, people: [person, { ...person, tmdb_id: 778, claimant: null }] });
+  h.ui.authorization(verified); await h.click("open");
+  const [claimed, unclaimed] = h.get("rows").children;
+  const details = all(claimed).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
+  const reload = all(claimed).find((item) => item.textContent === "Reload TMDb photographs");
+  const status = all(details).find((item) => item.className === "processing-action-progress");
+  details.open = true; const loading = details.events.toggle();
+  assert.equal(status.dataset.loading, "true");
+  assert.match(status.textContent, /Loading TMDb photographs/);
+  assert.equal(reload.disabled, true);
+  await Promise.resolve();
+  resolvePhotos({ profiles: [] }); await loading;
+  assert.equal(status.dataset.loading, "false");
+  assert.equal(reload.disabled, false);
+  const unclaimedPicker = all(unclaimed).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
+  assert.match(all(unclaimedPicker).find((item) => item.className === "processing-action-progress").textContent, /Claim this request/);
+  assert.equal(all(unclaimed).find((item) => item.textContent === "Reload TMDb photographs").disabled, true);
 });
 
 test("slow staging is visible, does not block another card, and newest tap wins", async () => {
@@ -501,6 +555,22 @@ test("existing artwork needs a confirmed replacement before review submits repla
   h.context.window.ConfirmDialog.show = async () => true; await replacement.events.click();
   await h.click("review");
   assert.deepEqual(JSON.parse(h.calls.find((call) => call.path.endsWith("/review")).options.body).replacement_ids, [777]);
+});
+
+test("review existing artwork shows local progress while checking and clears it on success or failure", async () => {
+  let resolveArtwork, fail = false;
+  const h = harness((path) => path.endsWith("/processing/artwork") ? (fail ? Promise.reject(new Error("Inventory unavailable")) : new Promise((resolve) => { resolveArtwork = resolve; })) : listed);
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  const button = all(card).find((item) => item.textContent === "Review existing artwork");
+  const progress = all(card).find((item) => item.className === "processing-action-progress" && item["aria-live"] === "polite");
+  const pending = button.events.click();
+  assert.equal(progress.dataset.loading, "true"); assert.match(progress.textContent, /Checking existing artwork/);
+  resolveArtwork({ classification: "missing", styles: { primary: { status: "missing" }, transparent: { status: "missing" } } });
+  await pending; assert.equal(progress.dataset.loading, "false");
+  assert.ok(all(card).some((item) => item.textContent.includes("Both canonical images are missing")));
+  fail = true; await button.events.click();
+  assert.equal(progress.dataset.loading, "false"); assert.match(h.get("message").textContent, /Inventory unavailable/);
 });
 
 test("workflow filters use authoritative counts and stepper marks human intervention", async () => {

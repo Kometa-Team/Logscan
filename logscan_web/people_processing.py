@@ -274,7 +274,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             results = store.people.change_ownership(ids, member, action, key, expected=expected, claim_errors=claim_errors)
         except ValueError as error:
             raise JobError(str(error), 409) from None
-        return jsonify(people=results)
+        names = {person.get("tmdb_id"): person.get("name") for person in store.people.list()}
+        return jsonify(people=[{**item, "name": names.get(item["tmdb_id"])} for item in results])
 
     @blueprint.get("/api/people/ownership/inventory")
     def ownership_inventory():

@@ -162,6 +162,7 @@
     element("prev").disabled = busy || !member || Boolean(individual) || page <= 1;
     element("next").disabled = busy || !member || Boolean(individual) || page >= totalPages;
     ["review", "select-page", "select-all", "clear", "refresh", "claim-selected", "unclaim-selected"].forEach((id) => { element(id).disabled = busy || !member; });
+    element("refresh").disabled ||= manualRefreshPending;
     ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = Boolean(individual); element(id).disabled ||= !selected.ids().length; });
     const pendingSelection = selected.ids().some((id) => galleries.get(id)?.staging);
     element("review").disabled ||= pendingSelection;
@@ -216,6 +217,8 @@
     const section = node("section", undefined, "processing-photo-picker");
     section.append(node("p", "Choose a colour portrait with space above the head when possible. The worker still checks image quality."));
     const grid = node("div", undefined, "processing-photo-grid");
+    const reloadProgress = node("span", "", "processing-action-progress");
+    reloadProgress.setAttribute("role", "status"); reloadProgress.setAttribute("aria-live", "polite");
     const notice = node("p", "", "processing-photo-notice");
     notice.setAttribute("role", "status"); notice.setAttribute("aria-live", "polite");
     const policyLabel = node("label", "If the selected photograph fails quality checks ");
@@ -228,8 +231,11 @@
     const choices = [];
     function update() {
       section.setAttribute("aria-busy", String(state.loading || state.staging));
-      notice.dataset.loading = String(state.loading || state.staging);
-      notice.textContent = state.error || (state.pending ? `Selecting photo ${state.pending.index + 1}…` : state.loading ? "Loading photos…" : state.message || (stages.has(person.tmdb_id) ? "Selected photo ready for review." : "No photo staged; the current TMDb profile is used by default."));
+      notice.dataset.loading = String(state.staging);
+      notice.textContent = state.error || (state.pending ? `Selecting photo ${state.pending.index + 1}…` : state.loading ? "" : state.message || (stages.has(person.tmdb_id) ? "Selected photo ready for review." : "No photo staged; the current TMDb profile is used by default."));
+      reloadProgress.dataset.loading = String(state.loading);
+      reloadProgress.textContent = state.loading ? "Loading TMDb photographs…" : !person.claimant ? "Claim this request to load TMDb photographs." : "";
+      reloadPhotos.disabled = !person.claimant || state.loading;
       policy.value = sourceModes.get(person.tmdb_id) || "automatic_recovery";
       policy.disabled = !sourceModes.has(person.tmdb_id) || state.staging;
       choices.forEach(([item, photo]) => {
@@ -304,7 +310,7 @@
     const reloadPhotos = node("button", "Reload TMDb photographs", "secondary-button"); reloadPhotos.type = "button"; reloadPhotos.disabled = !person.claimant;
     reloadPhotos.addEventListener("click", () => loadProfiles(true));
     state.update = update; state.draw = () => { drawProfiles(); update(); };
-    section.append(reloadPhotos, grid, notice, policyLabel); drawProfiles(); update();
+    section.append(reloadPhotos, reloadProgress, grid, notice, policyLabel); drawProfiles(); update();
     return { section, open: () => person.claimant ? loadProfiles() : undefined };
   }
   function jobActions(area, job) {
@@ -461,7 +467,11 @@
       }));
       if (member) {
         const existing = node("section");
+        const progress = node("span", "", "processing-action-progress");
+        progress.setAttribute("role", "status"); progress.setAttribute("aria-live", "polite");
         card.append(button("Review existing artwork", async () => {
+          progress.dataset.loading = "true"; progress.textContent = "Checking existing artwork…";
+          try {
           const data = await api(`/api/people/tmdb-${person.tmdb_id}/processing/artwork`);
           existing.replaceChildren(node("p", data.classification === "existing" ? "Both canonical images already exist. They remain unchanged until a later authorized publication." : data.classification === "partial" ? "One canonical image is missing. Missing-output-only processing is not supported by this worker yet; the existing image will not be regenerated." : data.classification === "missing" ? "Both canonical images are missing; ordinary processing may be reviewed." : "Canonical inventory is unverified; processing is blocked until verified."));
           for (const [kind, label] of [["primary", "Original JPEG"], ["transparent", "Transparent PNG"]]) {
@@ -474,7 +484,8 @@
             replacements.add(person.tmdb_id); selected.add([person.tmdb_id]); invalidate(); count(); sync();
             existing.append(node("p", "Replacement selected. Review sources before submitting; publication is separate."));
           }));
-        }), existing);
+          } finally { progress.dataset.loading = "false"; progress.textContent = ""; }
+        }), progress, existing);
       }
       if (maintainer || individual) {
         card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
@@ -577,7 +588,7 @@
     invalidate();
     if (individual) { individual = null; opened = false; rows = []; sync(); }
     else await load();
-    element("message").textContent = result.people.map((person) => `TMDb ${person.tmdb_id}: ${person.error || (person.changed ? "Updated" : "Already claimed")}`).join(" · ");
+    element("message").textContent = result.people.map((person) => `${person.name ? `${person.name} · ` : ""}TMDb ${person.tmdb_id}: ${person.error || (person.changed ? "Updated" : "Already claimed")}`).join(" · ");
     window.PeopleOwnership?.retry?.();
   }
   async function changeSelected(action) {
@@ -608,9 +619,11 @@
   element("refresh").addEventListener("click", async () => {
     if (manualRefreshPending || busy || !member) return;
     manualRefreshPending = true;
+    const progress = element("refresh-progress");
+    progress.dataset.loading = "true"; progress.textContent = "Refreshing status counts…"; sync();
     try { await refreshCounts(); }
     catch (error) { element("message").textContent = error.message; }
-    finally { manualRefreshPending = false; }
+    finally { manualRefreshPending = false; progress.dataset.loading = "false"; progress.textContent = ""; sync(); }
   });
   function updateSelection() { for (const [id, checkbox] of checkboxes) checkbox.checked = selected.has(id); count(); sync(); }
   element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); updateSelection(); }));
