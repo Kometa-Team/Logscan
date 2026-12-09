@@ -467,7 +467,11 @@
       }));
       if (member) {
         const existing = node("section");
+        const progress = node("span", "", "processing-action-progress");
+        progress.setAttribute("role", "status"); progress.setAttribute("aria-live", "polite");
         card.append(button("Review existing artwork", async () => {
+          progress.dataset.loading = "true"; progress.textContent = "Checking existing artwork…";
+          try {
           const data = await api(`/api/people/tmdb-${person.tmdb_id}/processing/artwork`);
           existing.replaceChildren(node("p", data.classification === "existing" ? "Both canonical images already exist. They remain unchanged until a later authorized publication." : data.classification === "partial" ? "One canonical image is missing. Missing-output-only processing is not supported by this worker yet; the existing image will not be regenerated." : data.classification === "missing" ? "Both canonical images are missing; ordinary processing may be reviewed." : "Canonical inventory is unverified; processing is blocked until verified."));
           for (const [kind, label] of [["primary", "Original JPEG"], ["transparent", "Transparent PNG"]]) {
@@ -480,7 +484,8 @@
             replacements.add(person.tmdb_id); selected.add([person.tmdb_id]); invalidate(); count(); sync();
             existing.append(node("p", "Replacement selected. Review sources before submitting; publication is separate."));
           }));
-        }), existing);
+          } finally { progress.dataset.loading = "false"; progress.textContent = ""; }
+        }), progress, existing);
       }
       if (maintainer || individual) {
         card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));

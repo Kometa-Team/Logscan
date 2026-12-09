@@ -304,7 +304,7 @@ test("photo loading shows progress beside reload and explains unclaimed requests
   const [claimed, unclaimed] = h.get("rows").children;
   const details = all(claimed).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
   const reload = all(claimed).find((item) => item.textContent === "Reload TMDb photographs");
-  const status = all(claimed).find((item) => item.className === "processing-action-progress");
+  const status = all(details).find((item) => item.className === "processing-action-progress");
   details.open = true; const loading = details.events.toggle();
   assert.equal(status.dataset.loading, "true");
   assert.match(status.textContent, /Loading TMDb photographs/);
@@ -313,7 +313,8 @@ test("photo loading shows progress beside reload and explains unclaimed requests
   resolvePhotos({ profiles: [] }); await loading;
   assert.equal(status.dataset.loading, "false");
   assert.equal(reload.disabled, false);
-  assert.match(all(unclaimed).find((item) => item.className === "processing-action-progress").textContent, /Claim this request/);
+  const unclaimedPicker = all(unclaimed).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
+  assert.match(all(unclaimedPicker).find((item) => item.className === "processing-action-progress").textContent, /Claim this request/);
   assert.equal(all(unclaimed).find((item) => item.textContent === "Reload TMDb photographs").disabled, true);
 });
 
@@ -554,6 +555,22 @@ test("existing artwork needs a confirmed replacement before review submits repla
   h.context.window.ConfirmDialog.show = async () => true; await replacement.events.click();
   await h.click("review");
   assert.deepEqual(JSON.parse(h.calls.find((call) => call.path.endsWith("/review")).options.body).replacement_ids, [777]);
+});
+
+test("review existing artwork shows local progress while checking and clears it on success or failure", async () => {
+  let resolveArtwork, fail = false;
+  const h = harness((path) => path.endsWith("/processing/artwork") ? (fail ? Promise.reject(new Error("Inventory unavailable")) : new Promise((resolve) => { resolveArtwork = resolve; })) : listed);
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  const button = all(card).find((item) => item.textContent === "Review existing artwork");
+  const progress = all(card).find((item) => item.className === "processing-action-progress" && item["aria-live"] === "polite");
+  const pending = button.events.click();
+  assert.equal(progress.dataset.loading, "true"); assert.match(progress.textContent, /Checking existing artwork/);
+  resolveArtwork({ classification: "missing", styles: { primary: { status: "missing" }, transparent: { status: "missing" } } });
+  await pending; assert.equal(progress.dataset.loading, "false");
+  assert.ok(all(card).some((item) => item.textContent.includes("Both canonical images are missing")));
+  fail = true; await button.events.click();
+  assert.equal(progress.dataset.loading, "false"); assert.match(h.get("message").textContent, /Inventory unavailable/);
 });
 
 test("workflow filters use authoritative counts and stepper marks human intervention", async () => {
