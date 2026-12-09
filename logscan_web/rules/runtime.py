@@ -56,7 +56,10 @@ def _memory_gb(context: ScanContext, label: str) -> float | None:
     match = re.search(rf"(?<!Available ){re.escape(label)}:\s*([\d.]+)\s*(GB|MB|TB)", context.content, re.I)
     if not match:
         return None
-    value = float(match.group(1))
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
     return value / 1024 if match.group(2).upper() == "MB" else value * 1024 if match.group(2).upper() == "TB" else value
 
 
@@ -111,7 +114,18 @@ class RuntimeAnalysisRule:
                     "This estimate varies with library size, file count, operations, and overlays."
                 ),
             )
-        if cache is not None and memory is not None:
+        if cache is not None and not 8 <= cache * 1024 <= 1024:
+            cache_mb = cache * 1024
+            add(
+                "db_cache_out_of_range",
+                details=(
+                    "**Plex database cache warning**\n"
+                    f"Plex Database Cache Size is **{cache_mb:g} MB**. Plex supports **8–1024 MB**. "
+                    "Check Plex Settings → Server → Library → Show Advanced and any "
+                    "`plex.db_cache` override in your Kometa config."
+                ),
+            )
+        elif cache is not None and memory is not None:
             cache_url = "https://www.kometa.wiki/en/latest/config/plex#plex-attributes"
             disclaimer = "The best value varies with library size, file count, operations, and overlays."
             if cache >= memory:
@@ -130,7 +144,7 @@ class RuntimeAnalysisRule:
                     details=(
                         "**Plex DB cache advice**\n"
                         f"The Plex DB cache is **{cache:.2f} GB** and detected system memory is "
-                        f"**{memory:.2f} GB**. Consider a value above 1 GB; `db_cache: 1024` is 1 GB.\n"
+                        f"**{memory:.2f} GB**. Consider up to 1024 MB (1 GB) if suitable for your system.\n"
                         f"See {cache_url}\n\n{disclaimer}"
                     ),
                 )
