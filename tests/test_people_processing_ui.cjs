@@ -297,6 +297,26 @@ test("explicit TMDb photograph defaults to automatic recovery", async () => {
   assert.ok(all(h.get("review-rows")).some((item) => item.textContent.includes("may be monochrome")));
 });
 
+test("photo loading shows progress beside reload and explains unclaimed requests", async () => {
+  let resolvePhotos;
+  const h = harness((path) => path.endsWith("/processing/photos") ? new Promise((resolve) => { resolvePhotos = resolve; }) : { ...listed, people: [person, { ...person, tmdb_id: 778, claimant: null }] });
+  h.ui.authorization(verified); await h.click("open");
+  const [claimed, unclaimed] = h.get("rows").children;
+  const details = all(claimed).find((item) => item.tag === "details" && item.children.some((child) => child.textContent === "Choose a TMDb photograph"));
+  const reload = all(claimed).find((item) => item.textContent === "Reload TMDb photographs");
+  const status = all(claimed).find((item) => item.className === "processing-action-progress");
+  details.open = true; const loading = details.events.toggle();
+  assert.equal(status.dataset.loading, "true");
+  assert.match(status.textContent, /Loading TMDb photographs/);
+  assert.equal(reload.disabled, true);
+  await Promise.resolve();
+  resolvePhotos({ profiles: [] }); await loading;
+  assert.equal(status.dataset.loading, "false");
+  assert.equal(reload.disabled, false);
+  assert.match(all(unclaimed).find((item) => item.className === "processing-action-progress").textContent, /Claim this request/);
+  assert.equal(all(unclaimed).find((item) => item.textContent === "Reload TMDb photographs").disabled, true);
+});
+
 test("slow staging is visible, does not block another card, and newest tap wins", async () => {
   const people = [person, { ...person, tmdb_id: 778, name: "Second Person" }];
   const waits = [];

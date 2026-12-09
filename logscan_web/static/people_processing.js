@@ -217,6 +217,8 @@
     const section = node("section", undefined, "processing-photo-picker");
     section.append(node("p", "Choose a colour portrait with space above the head when possible. The worker still checks image quality."));
     const grid = node("div", undefined, "processing-photo-grid");
+    const reloadProgress = node("span", "", "processing-action-progress");
+    reloadProgress.setAttribute("role", "status"); reloadProgress.setAttribute("aria-live", "polite");
     const notice = node("p", "", "processing-photo-notice");
     notice.setAttribute("role", "status"); notice.setAttribute("aria-live", "polite");
     const policyLabel = node("label", "If the selected photograph fails quality checks ");
@@ -229,8 +231,11 @@
     const choices = [];
     function update() {
       section.setAttribute("aria-busy", String(state.loading || state.staging));
-      notice.dataset.loading = String(state.loading || state.staging);
-      notice.textContent = state.error || (state.pending ? `Selecting photo ${state.pending.index + 1}…` : state.loading ? "Loading photos…" : state.message || (stages.has(person.tmdb_id) ? "Selected photo ready for review." : "No photo staged; the current TMDb profile is used by default."));
+      notice.dataset.loading = String(state.staging);
+      notice.textContent = state.error || (state.pending ? `Selecting photo ${state.pending.index + 1}…` : state.loading ? "" : state.message || (stages.has(person.tmdb_id) ? "Selected photo ready for review." : "No photo staged; the current TMDb profile is used by default."));
+      reloadProgress.dataset.loading = String(state.loading);
+      reloadProgress.textContent = state.loading ? "Loading TMDb photographs…" : !person.claimant ? "Claim this request to load TMDb photographs." : "";
+      reloadPhotos.disabled = !person.claimant || state.loading;
       policy.value = sourceModes.get(person.tmdb_id) || "automatic_recovery";
       policy.disabled = !sourceModes.has(person.tmdb_id) || state.staging;
       choices.forEach(([item, photo]) => {
@@ -305,7 +310,7 @@
     const reloadPhotos = node("button", "Reload TMDb photographs", "secondary-button"); reloadPhotos.type = "button"; reloadPhotos.disabled = !person.claimant;
     reloadPhotos.addEventListener("click", () => loadProfiles(true));
     state.update = update; state.draw = () => { drawProfiles(); update(); };
-    section.append(reloadPhotos, grid, notice, policyLabel); drawProfiles(); update();
+    section.append(reloadPhotos, reloadProgress, grid, notice, policyLabel); drawProfiles(); update();
     return { section, open: () => person.claimant ? loadProfiles() : undefined };
   }
   function jobActions(area, job) {
