@@ -229,9 +229,11 @@ def test_bulk_claim_unclaim_conflicts_and_idempotent_history(console):
     key = uuid.uuid4().hex
     first = ownership_batch(client, headers, [778, 779], "claim", key)
     assert [(x["tmdb_id"], x["status"]) for x in first.json["people"]] == [(778, 200), (779, 409)]
+    assert [x["name"] for x in first.json["people"]] == ["Person 778", "Person 779"]
     assert ownership_batch(client, headers, [778, 779], "claim", key).json == first.json
     released = ownership_batch(client, headers, [777, 778, 779], "unclaim")
     assert [x["status"] for x in released.json["people"]] == [200, 200, 403]
+    assert [x["name"] for x in released.json["people"]] == ["Verified Person", "Person 778", "Person 779"]
     assert ownership_batch(client, headers, [778, 779], "unclaim", key).status_code == 409
     assert store.people.ownership([779])[779]["owner"]["id"] == "222"
     assert [item["source"] for item in store.people.ownership([778])[778]["ownership_history"]] == ["claim", "unclaim"]
