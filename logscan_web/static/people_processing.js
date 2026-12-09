@@ -556,12 +556,13 @@
   async function submitReviewed() {
     element("message").textContent = "Submitting reviewed requests…";
     const results = [];
+    const names = new Map(reviews.flatMap((review) => review.people.map((person) => [person.tmdb_id, person.name])));
     for (const reviewed of reviews) {
       if (!member) throw new Error("Verification changed. Verify Discord membership before resuming this exact review.");
       const result = await post("/api/people/processing/submit", { review_id: reviewed.review_id, idempotency_key: reviewed.key });
       results.push(...result.people);
       // Keep the same key after network failure or a partial multi-batch submit.
-      element("message").textContent = results.map((person) => `TMDb ${person.tmdb_id}: ${person.error || person.status}`).join(" · ");
+      element("message").textContent = results.map((person) => `${person.name || names.get(person.tmdb_id) || "Person"} · TMDb ${person.tmdb_id}: ${person.error || person.status}`).join(" · ");
     }
     const report = element("message").textContent;
     invalidate(); selected.clear(); replacements.clear(); await load();
@@ -617,9 +618,15 @@
   element("clear").addEventListener("click", () => { selected.clear(); replacements.clear(); invalidate(); updateSelection(); });
   element("claim-selected").addEventListener("click", () => run(() => changeSelected("claim")));
   element("unclaim-selected").addEventListener("click", () => run(() => changeSelected("unclaim")));
-  element("review").addEventListener("click", () => run(reviewSelected));
+  function runWithProgress(action, id, description) {
+    return run(async () => {
+      const progress = element(id); progress.dataset.loading = "true"; progress.textContent = description;
+      try { await action(); } finally { progress.dataset.loading = "false"; progress.textContent = ""; }
+    }, description);
+  }
+  element("review").addEventListener("click", () => runWithProgress(reviewSelected, "review-progress", "Reviewing selected requests…"));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });
-  element("submit").addEventListener("click", () => run(submitReviewed));
+  element("submit").addEventListener("click", () => runWithProgress(submitReviewed, "submit-progress", "Submitting for processing…"));
   element("back").addEventListener("click", () => { invalidate(); sync(); });
   window.PeopleProcessing = {
     authorization(value) {
