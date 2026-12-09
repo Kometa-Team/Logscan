@@ -49,7 +49,7 @@ test("bulk ownership confirms selection, preserves partial results and retries t
   const h = harness((path) => {
     if (path.endsWith("/ownership/batch")) {
       if (++attempts === 1) throw new Error("network lost");
-      return { people: [{ tmdb_id: 777, changed: true }, { tmdb_id: 778, error: "Already claimed" }] };
+      return { people: [{ tmdb_id: 777, name: "Verified Person", changed: true }, { tmdb_id: 778, name: "Another Person", error: "Already claimed" }] };
     }
     return path.includes("select_all=1") ? { ids: [777, 778] } : listed;
   });
@@ -62,9 +62,17 @@ test("bulk ownership confirms selection, preserves partial results and retries t
   await h.click("claim-selected");
   const calls = h.calls.filter((call) => call.path.endsWith("/ownership/batch"));
   assert.equal(calls[0].options.body, calls[1].options.body);
-  assert.match(h.get("message").textContent, /TMDb 777: Updated.*TMDb 778: Already claimed/);
+  assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Updated.*Another Person · TMDb 778: Already claimed/);
   assert.equal(h.get("count").textContent, "2 selected");
   await h.click("clear"); assert.equal(h.get("count").textContent, "0 selected");
+});
+
+test("bulk unclaim reports names even for people not on the visible page", async () => {
+  const h = harness((path) => path.includes("select_all=1") ? { ids: [777, 778] } : path.endsWith("/ownership/batch") ? {
+    people: [{ tmdb_id: 777, name: "Verified Person", changed: true }, { tmdb_id: 778, name: "Another Person", error: "Only the owner can unclaim this work." }],
+  } : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all"); await h.click("unclaim-selected");
+  assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Updated.*Another Person · TMDb 778: Only the owner/);
 });
 
 test("maintainer release is a separate confirmed version-bound action", async () => {

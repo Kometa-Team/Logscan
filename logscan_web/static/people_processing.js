@@ -577,7 +577,7 @@
     invalidate();
     if (individual) { individual = null; opened = false; rows = []; sync(); }
     else await load();
-    element("message").textContent = result.people.map((person) => `TMDb ${person.tmdb_id}: ${person.error || (person.changed ? "Updated" : "Already claimed")}`).join(" · ");
+    element("message").textContent = result.people.map((person) => `${person.name ? `${person.name} · ` : ""}TMDb ${person.tmdb_id}: ${person.error || (person.changed ? "Updated" : "Already claimed")}`).join(" · ");
     window.PeopleOwnership?.retry?.();
   }
   async function changeSelected(action) {
