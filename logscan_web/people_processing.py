@@ -17,7 +17,7 @@ from PIL import Image, ImageOps
 
 from .discord_avatar import NoRedirect
 from .people_images import person_from_image_url, tmdb_image_path
-from .people_jobs import IMAGE_SLOTS, MAX_ATTEMPTS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
+from .people_jobs import IMAGE_SLOTS, MAX_ATTEMPTS, MAX_DAILY_PEOPLE_JOBS, MAX_IMAGE_BYTES, PROCESSING_MODES, JobError, digest, encoded, validate_image
 from .people_sources import require_claim_photo, verified_tmdb_profile_details, verified_tmdb_profiles
 from .support import discord_session_user
 
@@ -214,6 +214,13 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             "status": STATES[row["status"]],
             "attempts": row["attempts"],
             "error": row["error"],
+            "can_recover_infrastructure": row["status"] == "dead"
+            and row["attempts"] == MAX_ATTEMPTS
+            and row["error"] in {"lease_expired", "timeout", "interrupted"}
+            and row["result"] is None
+            and row["override_of"] is None
+            and row["recovery_of"] is None,
+            "recovery_of": row["recovery_of"],
             "created": row["created"],
             "input_sha256": row["input_sha"],
             "owner_name": owner_name or row["owner_name"],
@@ -759,6 +766,63 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             store.authorize(db, job, member, reference)
             store.event(db, job, "human_retry", member["id"])
         return jsonify(job_id=job, status="Queued")
+
+    @blueprint.post("/api/people/jobs/<job>/recover-infrastructure-failure")
+    def recover_infrastructure_failure(job):
+        """Create one new bounded attempt series; never reset the historical job."""
+        member = maintainer(mutate=True)
+        value = payload({"input_sha256", "confirmation"})
+        if value["confirmation"] != "infrastructure_failure":
+            raise JobError("Explicitly confirm that this failure was investigated as infrastructure-related.", 400)
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+        if not row:
+            abort(404)
+        person_id = row["tmdb_id"]
+        owner = person_owner(person_id, member)
+        verified_job_inventory(row)
+        reference = current_app.extensions["discord_oauth"].reference(session.get("discord_oauth"))
+        with store.transaction() as db:
+            row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+            current_owner = person_owner(person_id, member, db)
+            if (
+                row["owner"] != owner["id"]
+                or row["owner"] != current_owner["id"]
+                or row["input_sha"] != value["input_sha256"]
+                or row["status"] != "dead"
+                or row["result"] is not None
+                or row["attempts"] != MAX_ATTEMPTS
+                or row["error"] not in {"lease_expired", "timeout", "interrupted"}
+                or row["override_of"] is not None
+                or row["recovery_of"] is not None
+            ):
+                raise JobError("Only an exhausted infrastructure-failed original job without a result can be recovered.")
+            existing = db.execute("SELECT id FROM people_jobs WHERE recovery_of=?", (job,)).fetchone()
+            if existing:
+                return jsonify(job_id=existing[0], recovered_from=job, status="Already created")
+            latest = db.execute("SELECT id FROM people_jobs WHERE tmdb_id=? ORDER BY created DESC,rowid DESC LIMIT 1", (person_id,)).fetchone()
+            if not latest or latest[0] != job:
+                raise JobError("A newer job exists. Review that job instead.")
+            if db.execute("SELECT 1 FROM people_jobs WHERE tmdb_id=? AND status IN ('queued','leased')", (person_id,)).fetchone():
+                raise JobError("Another input is already active.")
+            if db.execute("SELECT COUNT(*) FROM people_jobs WHERE status IN ('queued','leased')").fetchone()[0] >= 100:
+                raise JobError("The bounded processing queue is full.", 429)
+            if db.execute("SELECT COUNT(*) FROM people_jobs WHERE owner=? AND created>?", (row["owner"], time.time() - 86400)).fetchone()[0] >= MAX_DAILY_PEOPLE_JOBS:
+                raise JobError("The daily artwork preparation limit has been reached.", 429)
+            for source in store.candidates(db, row):
+                store.blob(source["sha256"])
+            manifest = json.loads(row["manifest"])
+            recovered = uuid.uuid4().hex
+            manifest["job_id"] = recovered
+            db.execute(
+                "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status,recovery_of) VALUES (?,?,?,?,?,?,'queued',?)",
+                (recovered, person_id, row["owner"], encoded(manifest), row["input_sha"], time.time(), job),
+            )
+            db.execute("INSERT INTO people_job_candidates(job,ordinal,sha,source) SELECT ?,ordinal,sha,source FROM people_job_candidates WHERE job=?", (recovered, job))
+            store.event(db, job, "infrastructure_recovery_requested", member["id"])
+            store.event(db, recovered, "infrastructure_recovery_authorized", member["id"])
+            store.authorize(db, recovered, member, reference)
+        return jsonify(job_id=recovered, recovered_from=job, status="Queued")
 
     @blueprint.post("/api/people/jobs/<job>/head-chop-override")
     def head_chop_override(job):

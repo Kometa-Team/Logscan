@@ -269,10 +269,21 @@ or give them to a worker; the existing encrypted keyring and backup rules apply.
 Only **one globally active heavyweight job** is admitted, regardless of worker
 count. Leases last 300 seconds, renew for at most 1800 seconds per attempt, and are
 fenced after expiration, cancellation, revocation or rotation. No more than three
-attempts run per input. Interrupted/time-out attempts can retry; deterministic OOM,
+attempts run per job. Interrupted/time-out attempts can retry; deterministic OOM,
 invalid output and failure outcomes stop in `dead` state. Dead inputs are retained
 for inspection, not automatically requeued. A new source can be prepared after
 terminal failure. This is at-least-once processing with fenced, idempotent results.
+
+After investigating an infrastructure failure, a Maintainer can explicitly
+create one linked recovery job for an exhausted original job whose final error is
+`lease_expired`, `timeout` or `interrupted`. The original job, its three attempts,
+events and candidate provenance remain intact. The new job has a fresh bounded
+three-attempt budget and uses the same immutable input and processing policy;
+its history links back to the original. A lease expiration alone does not prove
+an infrastructure cause. Investigate before confirming this action. Recovery is
+not available for quality results, deterministic failures, exception jobs or an
+already recovered job. Claims, current inventory, queue and daily limits are
+rechecked. No QA, approval or publication step is bypassed.
 
 Result uploads bind job/attempt, TMDb ID, full manifest hash, primary and selected
 recovery input hashes, contract, expected model hashes

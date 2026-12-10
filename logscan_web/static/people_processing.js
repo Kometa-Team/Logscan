@@ -328,6 +328,10 @@
       const data = await api(`/api/people/jobs/${job.id}/history`);
       historyList.replaceChildren(...data.events.map((event) => node("li", `${new Date(event.occurred * 1000).toLocaleString()} · ${event.event.replaceAll("_", " ")} · ${event.actor}`)));
     }), historyList);
+    if (job.recovery_of) history.append(button("Load original attempt history", async () => {
+      const data = await api(`/api/people/jobs/${job.recovery_of}/history`);
+      historyList.replaceChildren(...data.events.map((event) => node("li", `${new Date(event.occurred * 1000).toLocaleString()} · ${event.event.replaceAll("_", " ")} · ${event.actor}`)));
+    }));
     area.append(history);
     if (job.status === "Queued") area.append(button("Renew dispatch authority", async () => {
       if (!await window.ConfirmDialog.show({ title: "Renew dispatch authority", message: `Authorize the unchanged queued input ${job.input_sha256} using your current membership? The owner and original dispatcher remain recorded.`, confirmText: "Renew authority" })) return;
@@ -338,6 +342,10 @@
       await post(`/api/people/jobs/${job.id}/cancel`, {}); invalidate(); await load();
     }));
     if (["Failed", "Cancelled"].includes(job.status) && job.attempts >= 3) area.append(node("p", "Three-attempt budget exhausted. Inspect the failure before preparing a different source."));
+    if (maintainer && job.can_recover_infrastructure) area.append(button("Recover infrastructure failure", async () => {
+      if (!await window.ConfirmDialog.show({ title: "Recover infrastructure failure", message: "Confirm you investigated this failure as an infrastructure problem. This creates a new bounded job using the same input; the original attempts remain in history. Quality checks and approval are still required.", confirmText: "Create recovery job" })) return;
+      await post(`/api/people/jobs/${job.id}/recover-infrastructure-failure`, { input_sha256: job.input_sha256, confirmation: "infrastructure_failure" }); invalidate(); await load();
+    }));
     if (["Failed", "Cancelled"].includes(job.status) && job.attempts < 3) area.append(button("Retry exact input", async () => {
       if (!await window.ConfirmDialog.show({ title: "Retry processing", message: `Retry the saved input ${job.input_sha256}? OOM failures need a suitably sized worker first. This does not reset attempt history.`, confirmText: "Retry exact input" })) return;
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
