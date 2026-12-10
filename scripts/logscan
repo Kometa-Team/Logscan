@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+# Host management CLI, based on the production /usr/local/bin/logscan script.
+set -Eeuo pipefail
+umask 077
+
+APP=/opt/logscan
+BACKUPS=/opt/logscan-backups
+KEEP=10
+LOCK=/run/lock/logscan-update.lock
+CLI=/usr/local/bin/logscan
+ARCHIVE_ROOT=/
+COMPOSE=(docker compose --env-file "$APP/.env" -f "$APP/compose.yml")
+
+stopped=0
+recover_service() {
+  if (( stopped )); then
+    echo "Attempting to restart Logscan..." >&2
+    "${COMPOSE[@]}" start logscan || echo "WARNING: Automatic restart failed." >&2
+  fi
+}
+trap recover_service EXIT
+
+check_dependencies() {
+  local cmd
+  for cmd in docker git python3 tar sha256sum flock df du awk find sort date mktemp cmp; do
+    command -v "$cmd" >/dev/null || { echo "Missing required command: $cmd" >&2; return 1; }
+  done
+  [[ ! -L "$APP" && -d "$APP/data" && ! -L "$APP/data" && -f "$APP/.env" && ! -L "$APP/.env" && -f "$APP/compose.yml" && ! -L "$APP/compose.yml" ]] || {
+    echo "Missing or unsafe Logscan configuration or data directory." >&2; return 1;
+  }
+}
+
+check_database_backup() {
+  # Extract only verified ordinary data members into a private directory on the
+  # backup filesystem. SQLite sidecars are retained for WAL-mode databases.
+  python3 - "$1" "${3-$APP/data}" "$2" <<'PY'
+import os
+import sqlite3
+import sys
+import tarfile
+import tempfile
+from pathlib import Path, PurePosixPath
+
+archive, live_data, scratch = sys.argv[1:]
+prefix = PurePosixPath("opt/logscan/data")
+required_files = {"opt/logscan/.env", "opt/logscan/compose.yml", "usr/local/bin/logscan"}
+optional_files = {"opt/logscan/compose.yml.pre-oauth"}
+expected = None
+if live_data:
+    expected = set()
+    for root, dirs, files in os.walk(live_data, followlinks=False):
+        for name in dirs + files:
+            path = Path(root, name)
+            if path.is_symlink():
+                raise SystemExit("Symlinks in persistent data are not supported by backup verification.")
+        for name in files:
+            path = Path(root, name)
+            if path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+                expected.add(path.relative_to(live_data).as_posix())
+    if not expected:
+        raise SystemExit("No SQLite databases found in persistent data.")
+
+with tempfile.TemporaryDirectory(prefix=".verify-", dir=scratch) as temporary:
+    root = Path(temporary)
+    seen = set()
+    archived_databases = set()
+    with tarfile.open(archive, "r:") as tar:
+        for member in tar:
+            raw = member.name
+            path = PurePosixPath(raw)
+            if (not raw or raw.startswith("/") or "\\" in raw or
+                    any(part in ("", ".", "..") for part in raw.rstrip("/").split("/")) or
+                    str(path) in seen or not (member.isfile() or member.isdir())):
+                raise SystemExit("Backup contains an unsafe or duplicate archive member.")
+            seen.add(str(path))
+            if path != prefix and prefix not in path.parents:
+                if str(path) not in required_files | optional_files or not member.isfile():
+                    raise SystemExit("Backup contains an unexpected archive member.")
+                continue
+            if path == prefix and not member.isdir():
+                raise SystemExit("Backup data root is not a directory.")
+            relative = path.relative_to(prefix)
+            if member.isdir():
+                (root / relative).mkdir(parents=True, exist_ok=True)
+                continue
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = tar.extractfile(member)
+            if source is None:
+                raise SystemExit("Unreadable archive member.")
+            with source, target.open("xb") as output:
+                while True:
+                    block = source.read(1024 * 1024)
+                    if not block:
+                        break
+                    output.write(block)
+            if target.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+                archived_databases.add(relative.as_posix())
+    if str(prefix) not in seen or not required_files.issubset(seen):
+        raise SystemExit("Backup is missing a required member.")
+    if not archived_databases or (expected is not None and archived_databases != expected):
+        raise SystemExit("Archived SQLite database inventory does not match persistent data.")
+    for name in sorted(archived_databases):
+        db = root / name
+        with db.open("rb") as handle:
+            if handle.read(16) != b"SQLite format 3\x00":
+                raise SystemExit("Archived SQLite database has an invalid header.")
+        connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+        try:
+            results = connection.execute("PRAGMA integrity_check").fetchall()
+            if results != [("ok",)]:
+                raise SystemExit("Archived SQLite integrity check failed.")
+        finally:
+            connection.close()
+print(f"SQLite integrity verification: PASS ({len(archived_databases)} databases)")
+PY
+}
+
+verify_checksum() {
+  local dir="$1" checksum
+  [[ -f "$dir/logscan.tar" && ! -L "$dir/logscan.tar" && -f "$dir/logscan.tar.sha256" && ! -L "$dir/logscan.tar.sha256" ]] || return 1
+  [[ $(wc -l < "$dir/logscan.tar.sha256") == 1 ]] || return 1
+  IFS= read -r checksum < "$dir/logscan.tar.sha256"
+  [[ "$checksum" =~ ^[0-9a-f]{64}\ \ logscan\.tar$ ]] || return 1
+  (cd "$dir" && sha256sum -c logscan.tar.sha256)
+}
+
+verify_backup() {
+  local directory="$1" name archive_kb entry_count free_kb
+  [[ "$directory" == "$BACKUPS/"* && ! -L "$directory" && -d "$directory" && ! -L "$BACKUPS" ]] || { echo "Choose a backup directory directly under $BACKUPS." >&2; return 1; }
+  name=${directory#"$BACKUPS/"}
+  [[ -n "$name" && "$name" != . && "$name" != .. && "$name" != */* ]] || { echo "Invalid backup directory." >&2; return 1; }
+  verify_checksum "$directory" || { echo "Backup checksum verification failed." >&2; return 1; }
+  archive_kb=$(du -sk --apparent-size "$directory/logscan.tar" | awk '{print $1}')
+  entry_count=$(tar -tf "$directory/logscan.tar" | wc -l)
+  free_kb=$(df -Pk "$BACKUPS" | awk 'NR==2 {print $4}')
+  [[ "$archive_kb" =~ ^[0-9]+$ && "$entry_count" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ ]] || return 1
+  if (( free_kb < archive_kb + entry_count * 8 + 262144 )); then
+    echo "Insufficient free space to verify this backup." >&2; return 1
+  fi
+  check_database_backup "$directory/logscan.tar" "$BACKUPS" ""
+}
+
+check_health() {
+  local cid state health i
+  for ((i=0; i<30; i++)); do
+    cid=$("${COMPOSE[@]}" ps -q logscan) || return 1
+    if [[ -n "$cid" ]]; then
+      state=$(docker inspect -f '{{.State.Running}}' "$cid") || return 1
+      health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid") || return 1
+      if [[ "$state" == true && ( "$health" == healthy || "$health" == none ) ]] &&
+        "${COMPOSE[@]}" exec -T logscan python -c 'import json,os,sys,urllib.request; port=int(os.environ.get("PORT","8000")); no_redirect=type("NoRedirect",(urllib.request.HTTPRedirectHandler,),{"redirect_request":lambda *a,**k:None}); opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),no_redirect()); response=opener.open("http://127.0.0.1:%d/api/capabilities" % port,timeout=3); data=json.load(response); sys.exit(0 if response.status == 200 and isinstance(data,dict) and isinstance(data.get("tools"),list) and "kometa" in data["tools"] and data.get("deduplication") == "content-sha256" else 1)' >/dev/null 2>&1; then
+        echo "Container running; Docker health: $health; application HTTP: healthy"
+        return 0
+      fi
+      [[ "$health" != unhealthy ]] || break
+    fi
+    sleep 2
+  done
+  echo "ERROR: Logscan did not pass the application health check." >&2
+  return 1
+}
+
+prune_backups() {
+  local name path count=0
+  while IFS= read -r name; do
+    [[ "$name" =~ ^auto-[0-9]{8}T[0-9]{6}Z$ ]] || continue
+    path="$BACKUPS/$name"
+    [[ -d "$path" && ! -L "$path" && -f "$path/.logscan-auto-managed" && ! -L "$path/.logscan-auto-managed" && -f "$path/manifest.txt" && ! -L "$path/manifest.txt" && -f "$path/logscan.tar" && ! -L "$path/logscan.tar" && -f "$path/logscan.tar.sha256" && ! -L "$path/logscan.tar.sha256" ]] || continue
+    [[ $(cat "$path/.logscan-auto-managed") == logscan-managed-v1 ]] || continue
+    grep -qx 'SQLite backup verification: PASS' "$path/manifest.txt" || continue
+    grep -qx 'Archive SHA256 verification: PASS' "$path/manifest.txt" || continue
+    verify_checksum "$path" >/dev/null 2>&1 || continue
+    count=$((count + 1))
+    if (( count > KEEP )); then
+      echo "Removing expired verified automatic backup: $path"
+      rm -rf -- "$path"
+    fi
+  done < <(find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -name 'auto-*' -printf '%f\n' | LC_ALL=C sort -r)
+}
+
+make_backup() {
+  local stamp destination archive data_kb free_kb entry_count required_kb commit
+  check_dependencies
+  [[ ! -L "$BACKUPS" ]] || { echo "Unsafe backup directory." >&2; return 1; }
+  mkdir -p "$BACKUPS"
+  chmod 700 "$BACKUPS"
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  destination="$BACKUPS/auto-$stamp"
+  archive="$destination/logscan.tar"
+  local paths=(opt/logscan/data opt/logscan/.env opt/logscan/compose.yml usr/local/bin/logscan)
+  [[ ! -L "$APP/compose.yml.pre-oauth" ]] || { echo "Unsafe optional Compose file." >&2; return 1; }
+  [[ ! -f "$APP/compose.yml.pre-oauth" ]] || paths+=(opt/logscan/compose.yml.pre-oauth)
+  [[ -f "$CLI" && ! -L "$CLI" ]] || { echo "Installed CLI is missing or unsafe." >&2; return 1; }
+  data_kb=$(du -sk --apparent-size "$APP/data" "$APP/.env" "$APP/compose.yml" "$CLI" ${paths[4]+"$APP/compose.yml.pre-oauth"} | awk '{total += $1} END {print total+0}')
+  entry_count=$(find "$APP/data" -print | wc -l)
+  free_kb=$(df -Pk "$BACKUPS" | awk 'NR==2 {print $4}')
+  [[ "$data_kb" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ && "$entry_count" =~ ^[0-9]+$ ]] || { echo "Unable to determine free space." >&2; return 1; }
+  required_kb=$((data_kb * 2 + entry_count * 8 + 262144))
+  if (( free_kb < required_kb )); then
+    echo "Insufficient free space for a verified backup. Available: ${free_kb} KB; required: ${required_kb} KB." >&2
+    return 1
+  fi
+  mkdir -m 700 "$destination"
+  echo "Stopping Logscan for a consistent backup..."
+  stopped=1
+  "${COMPOSE[@]}" stop logscan
+  echo "Creating backup: $destination"
+  tar -C "$ARCHIVE_ROOT" -cf "$archive" "${paths[@]}"
+  chmod 600 "$archive"
+  tar -tf "$archive" >/dev/null
+  echo "Verifying archived databases..."
+  check_database_backup "$archive" "$destination"
+  (cd "$destination" && sha256sum logscan.tar > logscan.tar.sha256 && sha256sum -c logscan.tar.sha256)
+  commit=$(git -C "$APP" rev-parse --verify HEAD)
+  [[ "$commit" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || { echo "Unable to verify the current Git commit." >&2; return 1; }
+  {
+    echo "Created UTC: $stamp"
+    echo "Git commit: $commit"
+    echo "Data directory: $APP/data"
+    echo "SQLite backup verification: PASS"
+    echo "Archive SHA256 verification: PASS"
+  } > "$destination/manifest.txt"
+  echo "Restarting existing Logscan..."
+  "${COMPOSE[@]}" start logscan
+  stopped=0
+  check_health
+  printf 'logscan-managed-v1\n' > "$destination/.logscan-auto-managed"
+  echo "Backup successful: $destination"
+  prune_backups
+}
+
+install_cli() {
+  local source="$APP/scripts/logscan" dir temp old="" had_old=0 installed=0
+  dir=$(dirname "$CLI")
+  [[ ! -L "$APP" && -d "$APP/scripts" && ! -L "$APP/scripts" && -f "$source" && ! -L "$source" && ! -L "$CLI" ]] || { echo "Missing or unsafe CLI source or target." >&2; return 1; }
+  bash -n "$source" || { echo "CLI source failed syntax validation." >&2; return 1; }
+  temp=$(mktemp "$dir/.logscan-new.XXXXXXXX")
+  if [[ -e "$CLI" ]]; then
+    [[ -f "$CLI" ]] || { rm -f -- "$temp"; return 1; }
+    old=$(mktemp "$dir/.logscan-previous.XXXXXXXX")
+    cp -p -- "$CLI" "$old" || { rm -f -- "$temp" "$old"; return 1; }
+    had_old=1
+  fi
+  if cp -- "$source" "$temp" && chmod 755 "$temp" && cmp -s "$source" "$temp" && mv -f -- "$temp" "$CLI"; then
+    installed=1
+  fi
+  if (( ! installed )) || ! cmp -s "$source" "$CLI"; then
+    echo "ERROR: CLI installation failed; restoring the previous CLI." >&2
+    if (( installed && had_old )); then
+      mv -f -- "$old" "$CLI" || echo "WARNING: CLI rollback failed; previous copy: $old" >&2
+    elif (( installed )); then
+      rm -f -- "$CLI"
+    elif (( had_old )); then
+      rm -f -- "$old"
+    fi
+    rm -f -- "$temp"
+    return 1
+  fi
+  [[ -z "$old" ]] || rm -f -- "$old"
+  echo "Management CLI installed: $CLI"
+}
+
+command -v flock >/dev/null || { echo "Missing required command: flock" >&2; exit 1; }
+[[ ! -L "$LOCK" && ( ! -e "$LOCK" || -f "$LOCK" ) ]] || { echo "Unsafe operation lock." >&2; exit 1; }
+exec 9>>"$LOCK"
+flock -n 9 || { echo "Another Logscan operation is running." >&2; exit 1; }
+case "${1:-}" in
+  backup)
+    [[ $# == 1 ]] || { echo "Usage: logscan {backup|update|install}" >&2; exit 2; }
+    make_backup
+    ;;
+  update)
+    [[ $# == 1 ]] || { echo "Usage: logscan {backup|update|install}" >&2; exit 2; }
+    make_backup
+    echo "Updating Logscan from Git..."
+    git -C "$APP" pull --ff-only
+    echo "Building and starting Logscan..."
+    stopped=1
+    "${COMPOSE[@]}" up -d --build logscan
+    stopped=0
+    check_health
+    install_cli || { echo "Update completed but CLI upgrade failed; check the service and previous CLI." >&2; exit 1; }
+    echo "Logscan update completed."
+    ;;
+  install)
+    [[ $# == 1 ]] || { echo "Usage: logscan {backup|update|install}" >&2; exit 2; }
+    command -v mktemp >/dev/null && command -v cmp >/dev/null || { echo "Missing CLI installation dependencies." >&2; exit 1; }
+    install_cli
+    ;;
+  verify)
+    [[ $# == 2 ]] || { echo "Usage: logscan verify BACKUP_DIRECTORY" >&2; exit 2; }
+    command -v python3 >/dev/null && command -v tar >/dev/null && command -v sha256sum >/dev/null && command -v df >/dev/null && command -v du >/dev/null || { echo "Missing backup verification dependencies." >&2; exit 1; }
+    verify_backup "$2"
+    ;;
+  *) echo "Usage: logscan {backup|update|install|verify BACKUP_DIRECTORY}" >&2; exit 2 ;;
+esac
