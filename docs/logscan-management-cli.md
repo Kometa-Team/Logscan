@@ -21,7 +21,7 @@ bytes. If replacement or its verification fails, it attempts to restore the
 previous CLI. It does not touch `/opt/logscan/.env`, either Compose file, or the
 persistent data directory. A failed rollback reports the saved previous-copy path.
 The host needs Bash, `flock`, GNU core utilities and permission to write the target
-directory. Do not install from an unreviewed checkout.
+directory. Install only from a checkout that has been reviewed.
 
 ## Back up and update
 
@@ -30,7 +30,7 @@ sudo logscan backup
 sudo logscan update
 ```
 
-Both commands use the same nonblocking host lock. Backup checks available space,
+Both commands use the same host lock without waiting. Backup checks available space,
 stops the `logscan` Compose service, and archives `/opt/logscan/data`, `.env`,
 `compose.yml`, the installed CLI, and `compose.yml.pre-oauth` if present. It
 checks the archived SQLite database inventory, SQLite integrity and the archive
@@ -42,7 +42,7 @@ The 256 MiB safety margin, apparent-size estimate and per-entry allowance are
 conservative estimates, not a guarantee against concurrent disk consumption.
 The CLI stops the Logscan Compose service only; operators must stop any other
 writers to the data directory before relying on a consistent snapshot. Symlinks,
-hardlinks and special files in the archive are rejected. Verification extracts
+hard links and special files in the archive are rejected. Verification extracts
 data to a private temporary directory on the backup filesystem; an interrupted
 process may leave a private `.verify-*` directory there for operator review.
 
