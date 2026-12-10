@@ -130,3 +130,9 @@ test("service findings use bundled Quickstart icons without guessing from generi
     assert.equal(heading.children[0].textContent, "API key is missing");
   }
 });
+
+test("renders an out-of-range Plex cache warning in analysis results", () => {
+  const message = "Plex Database Cache Size is 2048 MB. Plex supports 8–1024 MB. Check Plex Settings → Server → Library → Show Advanced and any plex.db_cache override in your Kometa config.";
+  const body = context.recommendationBody(`Plex cache warning\n${message}`, [], 0, {});
+  assert.ok(body.children.some((child) => child.children?.includes(message)));
+});

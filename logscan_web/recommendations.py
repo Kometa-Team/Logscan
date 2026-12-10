@@ -1003,6 +1003,14 @@ RULE_SPECS = (
         "captures": ("Platform:", "-WSL"),
     },
     {
+        "id": "db_cache_out_of_range",
+        "category": "warning",
+        "title": "Plex database cache is outside the supported range",
+        "description": "Plex supports a database cache size from 8 to 1024 MB.",
+        "solution": "Check Plex Settings → Server → Library → Show Advanced and any plex.db_cache override in your Kometa config.",
+        "captures": ("Plex DB cache setting:",),
+    },
+    {
         "id": "db_cache_exceeds_memory",
         "category": "error",
         "title": "Plex database cache exceeds available memory",

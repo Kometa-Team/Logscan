@@ -284,6 +284,18 @@ class StreamingScanTests(unittest.TestCase):
         self.assertEqual(missing_config.status_code, 409)
         self.assertEqual(missing_config.get_json()["error"], "No redacted config block was found in this log.")
 
+    def test_upload_returns_cache_range_warning_without_memory(self):
+        content = b"[kometa.py:1] [INFO] | Version: 2.5.1 |\n" b"[config.py:2] [INFO] | Plex DB cache setting: 2048 MB |\n"
+        response = app.test_client().post(
+            "/api/scan",
+            data={"log": (BytesIO(content), "meta.log")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 200)
+        findings = {item["id"]: item for item in response.get_json()["recommendations"]}
+        self.assertIn("2048 MB", findings["db_cache_out_of_range"]["message"])
+        self.assertIn("plex.db_cache", findings["db_cache_out_of_range"]["message"])
+
     def test_stored_config_and_combined_downloads_use_extracted_config(self):
         content = "\n".join(
             [
@@ -1063,11 +1075,23 @@ class RuntimeMetadataTests(unittest.TestCase):
         findings = {item["id"]: item for item in result.recommendations}
 
         self.assertIn("3.50 GB", findings["memory_overlay_insufficient"]["message"])
-        self.assertIn("4.00 GB", findings["db_cache_exceeds_memory"]["message"])
+        self.assertIn("4096 MB", findings["db_cache_out_of_range"]["message"])
+        self.assertNotIn("db_cache_exceeds_memory", findings)
         schedule = findings["schedule_over_24_hours"]["message"]
         self.assertIn("01:00", schedule)
         self.assertIn("02:00-05:00", schedule)
         self.assertIn("support.plex.tv/articles/202197488", schedule)
+
+    def test_cache_range_without_memory(self):
+        for value, warning in (("7 MB", True), ("8 MB", False), ("1024 MB", False), ("2048 MB", True), ("Unknown", False), ("1..2 MB", False)):
+            with self.subTest(value=value):
+                content = f"[kometa.py:1] [INFO] | Version: 2.3.1 |\n[config.py:2] [INFO] | Plex DB cache setting: {value} |"
+                findings = {item["id"]: item for item in scan_log("meta.log", content.encode()).recommendations}
+                self.assertEqual("db_cache_out_of_range" in findings, warning)
+                if warning:
+                    self.assertIn("8–1024 MB", findings["db_cache_out_of_range"]["message"])
+                    self.assertIn("plex.db_cache", findings["db_cache_out_of_range"]["message"])
+                    self.assertNotIn("db_cache_undersized", findings)
 
     def test_schedule_conflict_prescribes_maintenance_end_and_plex_settings(self):
         content = "\n".join(
