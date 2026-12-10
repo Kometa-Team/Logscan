@@ -215,6 +215,8 @@ Open <http://127.0.0.1:8000>.
 
 ## Updating a Docker deployment
 
+For the `/opt/logscan` host deployment, see the [management CLI guide](docs/logscan-management-cli.md) for verified backups, application health checks, installation and recovery.
+
 From the directory containing the repository and Compose file, pull the
 latest application version and recreate the container with a newly built
 image:
