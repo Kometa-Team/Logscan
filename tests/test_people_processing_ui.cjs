@@ -741,6 +741,24 @@ test("exhausted inputs offer no retry that would exceed the preserved worker con
   assert.ok(children.some((item) => item.textContent.includes("budget exhausted")));
 });
 
+test("only maintainers can explicitly confirm a separate infrastructure recovery job", async () => {
+  const job = { id: "job", status: "Failed", attempts: 3, input_sha256: "a".repeat(64), can_recover_infrastructure: true };
+  const h = harness(() => ({ ...listed, people: [{ ...person, job }] }));
+  h.ui.authorization(verified); await h.click("open");
+  const recover = all(h.get("rows").children[0]).find((item) => item.textContent === "Recover infrastructure failure");
+  assert.ok(recover);
+  h.context.window.ConfirmDialog.show = async () => false;
+  await recover.events.click();
+  assert.equal(h.calls.some((call) => call.path.endsWith("/recover-infrastructure-failure")), false);
+  h.context.window.ConfirmDialog.show = async () => true;
+  await recover.events.click();
+  const call = h.calls.find((item) => item.path.endsWith("/recover-infrastructure-failure"));
+  assert.deepEqual(JSON.parse(call.options.body), { input_sha256: "a".repeat(64), confirmation: "infrastructure_failure" });
+  const contributor = harness(() => ({ ...listed, people: [{ ...person, job }] }));
+  contributor.ui.authorization({ ...verified, maintainer: false }); await contributor.click("open");
+  assert.equal(all(contributor.get("rows").children[0]).some((item) => item.textContent === "Recover infrastructure failure"), false);
+});
+
 test("strict-source choice is reviewed server-side and changing it invalidates an earlier review", async () => {
   const h = harness((path) => path.endsWith("/review") ? reviewed : listed);
   h.ui.authorization(verified); await h.click("open"); await h.click("select-page");

@@ -189,11 +189,17 @@ class PeopleJobStore:
         columns = {row[1] for row in db.execute("PRAGMA table_info(people_jobs)")}
         if "override_of" not in columns:
             db.execute("ALTER TABLE people_jobs ADD COLUMN override_of TEXT")
+        if "recovery_of" not in columns:
+            db.execute("ALTER TABLE people_jobs ADD COLUMN recovery_of TEXT")
         index = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='people_job_input'").fetchone()
-        if index and "WHERE override_of IS NULL" not in (index[0] or ""):
+        if index and "WHERE override_of IS NULL AND recovery_of IS NULL" not in (index[0] or ""):
             db.execute("DROP INDEX people_job_input")
-        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_job_input ON people_jobs(tmdb_id,input_sha) WHERE override_of IS NULL")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_job_input ON people_jobs(tmdb_id,input_sha) WHERE override_of IS NULL AND recovery_of IS NULL")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_job_override_input ON people_jobs(override_of,input_sha) WHERE override_of IS NOT NULL")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_job_recovery_parent ON people_jobs(recovery_of) WHERE recovery_of IS NOT NULL")
+        db.execute(
+            "CREATE TRIGGER IF NOT EXISTS people_job_recovery_immutable BEFORE UPDATE OF recovery_of ON people_jobs BEGIN SELECT RAISE(ABORT, 'Immutable recovery binding'); END"
+        )
         db.execute(
             "CREATE TRIGGER IF NOT EXISTS people_job_override_immutable BEFORE UPDATE OF override_of ON people_jobs BEGIN SELECT RAISE(ABORT, 'Immutable override binding'); END"
         )
@@ -353,7 +359,9 @@ class PeopleJobStore:
             previous = (
                 None
                 if override_of
-                else db.execute("SELECT id,manifest,owner,status FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND override_of IS NULL", (person["id"], sha)).fetchone()
+                else db.execute(
+                    "SELECT id,manifest,owner,status FROM people_jobs WHERE tmdb_id=? AND input_sha=? AND override_of IS NULL AND recovery_of IS NULL", (person["id"], sha)
+                ).fetchone()
             )
             if previous:
                 if previous["owner"] != owner[0]:

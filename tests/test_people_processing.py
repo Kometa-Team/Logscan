@@ -158,6 +158,74 @@ def test_approval_and_projection_reject_changed_or_missing_artifacts(console):
     assert inventory["total"] == 0 and inventory["counts"]["Failed / Needs attention"] == 1
 
 
+def test_maintainer_recovers_infrastructure_failure_without_resetting_history(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    job = submit(client, headers, review(client, headers)).json["people"][0]["job_id"]
+    with store.transaction() as db:
+        sha = db.execute("SELECT input_sha FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
+        db.execute("UPDATE people_jobs SET status='dead',attempts=3,error='lease_expired' WHERE id=?", (job,))
+        for _ in range(3):
+            store.event(db, job, "leased", "worker")
+            store.event(db, job, "lease_expired", "worker")
+        history = [tuple(row) for row in db.execute("SELECT id,event,actor FROM people_job_events WHERE job=? ORDER BY id", (job,))]
+    path = f"/api/people/jobs/{job}/recover-infrastructure-failure"
+    body = {"input_sha256": sha, "confirmation": "infrastructure_failure"}
+    contributor, contributor_headers = login(app, "111")
+    assert contributor.post(path, json=body, headers=contributor_headers).status_code == 403
+    assert client.post(path, json=body).status_code == 403
+    assert client.post(path, json={**body, "confirmation": ""}, headers=headers).status_code == 400
+    assert client.post(path, json={**body, "input_sha256": "0" * 64}, headers=headers).status_code == 409
+    recovered = client.post(path, json=body, headers=headers)
+    assert recovered.status_code == 200 and recovered.json["status"] == "Queued"
+    new_job = recovered.json["job_id"]
+    assert new_job != job
+    assert client.post(path, json=body, headers=headers).json["job_id"] == new_job
+    with store.transaction(read=True) as db:
+        old = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+        new = db.execute("SELECT * FROM people_jobs WHERE id=?", (new_job,)).fetchone()
+        assert (old["status"], old["attempts"], old["error"]) == ("dead", 3, "lease_expired")
+        assert (new["status"], new["attempts"], new["input_sha"], new["recovery_of"]) == ("queued", 0, sha, job)
+        assert json.loads(new["manifest"])["job_id"] == new_job
+        assert [tuple(row) for row in db.execute("SELECT id,event,actor FROM people_job_events WHERE job=? ORDER BY id", (job,))][: len(history)] == history
+        assert db.execute("SELECT COUNT(*) FROM people_job_events WHERE job=? AND event='infrastructure_recovery_requested'", (job,)).fetchone()[0] == 1
+
+
+def test_recovery_refuses_non_infrastructure_failure(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    job = submit(client, headers, review(client, headers)).json["people"][0]["job_id"]
+    with store.transaction() as db:
+        sha = db.execute("SELECT input_sha FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
+        db.execute("UPDATE people_jobs SET status='dead',attempts=3,error='invalid_output' WHERE id=?", (job,))
+    response = client.post(f"/api/people/jobs/{job}/recover-infrastructure-failure", json={"input_sha256": sha, "confirmation": "infrastructure_failure"}, headers=headers)
+    assert response.status_code == 409
+
+
+def test_concurrent_recovery_requests_create_only_one_new_job(console):
+    app, store, _, _ = console
+    client, headers = login(app)
+    job = submit(client, headers, review(client, headers)).json["people"][0]["job_id"]
+    with store.transaction() as db:
+        sha = db.execute("SELECT input_sha FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
+        db.execute("UPDATE people_jobs SET status='dead',attempts=3,error='lease_expired' WHERE id=?", (job,))
+    clients = [login(app), login(app)]
+    gate = Barrier(2)
+
+    def recover(pair):
+        test_client, auth = pair
+        gate.wait(timeout=10)
+        return test_client.post(f"/api/people/jobs/{job}/recover-infrastructure-failure", json={"input_sha256": sha, "confirmation": "infrastructure_failure"}, headers=auth)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(recover, clients))
+    assert [response.status_code for response in responses] == [200, 200]
+    assert responses[0].json["job_id"] == responses[1].json["job_id"]
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_jobs WHERE recovery_of=?", (job,)).fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM people_job_events WHERE job=? AND event='infrastructure_recovery_requested'", (job,)).fetchone()[0] == 1
+
+
 def test_existing_artwork_requires_explicit_maintainer_replacement(console):
     app, store, availability, _ = console
     availability["primary"]["status"] = availability["transparent"]["status"] = "present"
@@ -626,10 +694,12 @@ def test_override_migrates_actual_legacy_schema_idempotently():
     PeopleJobStore.schema(db)
     PeopleJobStore.schema(db)
     assert tuple(db.execute("SELECT id,owner,result,override_of FROM people_jobs").fetchone()) == ("old", "111", "evidence", None)
+    assert db.execute("SELECT recovery_of FROM people_jobs WHERE id='old'").fetchone()[0] is None
     assert tuple(db.execute("SELECT * FROM people_claims").fetchone()) == (777, "111", "Owner")
     assert tuple(db.execute("SELECT event,actor FROM people_job_events").fetchone()) == ("admitted", "111")
     assert tuple(db.execute("SELECT sha,source FROM people_job_candidates").fetchone()) == ("candidate", "metadata")
     assert "WHERE override_of IS NULL" in db.execute("SELECT sql FROM sqlite_master WHERE name='people_job_input'").fetchone()[0]
+    assert "recovery_of IS NULL" in db.execute("SELECT sql FROM sqlite_master WHERE name='people_job_input'").fetchone()[0]
     with pytest.raises(sqlite3.IntegrityError):
         db.execute("INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status) VALUES('duplicate',777,'111','{}','hash',2,'queued')")
 
