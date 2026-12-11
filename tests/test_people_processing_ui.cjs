@@ -473,10 +473,10 @@ test("a maintainer explicitly authorizes the selected photo and exact quality-re
   h.ui.authorization(verified); await h.click("open");
   const card = h.get("rows").children[0];
   const allow = all(card).find((item) => item.textContent === "Process with head-chop exception");
-  assert.equal(allow.hidden, true);
+  assert.equal(allow.disabled, true);
   await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
   await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
-  assert.equal(allow.hidden, false);
+  assert.equal(allow.disabled, false);
   h.context.window.ConfirmDialog.show = async () => false;
   await allow.events.click();
   assert.equal(h.calls.some((call) => call.path.endsWith("/head-chop-override")), false);
@@ -493,9 +493,32 @@ test("head-chop exception stays unavailable to contributors and for other photog
   const card = h.get("rows").children[0];
   await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
   await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
-  assert.equal(all(card).find((item) => item.textContent === "Process with head-chop exception").hidden, true);
+  assert.equal(all(card).find((item) => item.textContent === "Process with head-chop exception").disabled, true);
+  assert.ok(all(card).some((item) => item.textContent.includes("does not match an eligible evaluated photo")));
   const contributor = harness(response); contributor.ui.authorization({ ...verified, maintainer: false }); await contributor.click("open");
   assert.equal(all(contributor.get("rows").children[0]).some((item) => item.textContent === "Process with head-chop exception"), false);
+});
+
+test("a mismatched current photo offers the exact saved evaluated photo and exception", async () => {
+  const sha = "a".repeat(64), revision = "d".repeat(64);
+  const job = { id: "e".repeat(32), tmdb_id: 27589, status: "Requires review", result_revision: revision, head_chop_candidates: [sha], evaluated_sources: [{ sha256: sha, path: "/jackie.jpg", exception_eligible: true }] };
+  const jackie = { ...person, tmdb_id: 27589, name: "Jackie Tohn", job };
+  const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/jackie.jpg", preview_url: "/photo" }] } : path.endsWith("/stage-evaluated-source") ? { stage_id: "f".repeat(32), sha256: sha } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32), sha256: "c".repeat(64) } : { ...listed, people: [jackie] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  assert.ok(all(card).some((item) => item.textContent.includes("Previously evaluated TMDb path")));
+  await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  const action = all(card).find((item) => item.textContent === "Process with head-chop exception");
+  assert.equal(action.disabled, true);
+  assert.ok(all(card).some((item) => item.textContent.includes("does not match an eligible evaluated photo")));
+  await all(card).find((item) => item.textContent === "Select saved evaluated photo 1").events.click();
+  assert.equal(action.disabled, false);
+  await action.events.click();
+  const stage = h.calls.find((call) => call.path.endsWith("/stage-evaluated-source"));
+  assert.deepEqual(JSON.parse(stage.options.body), { revision, sha256: sha });
+  const override = h.calls.find((call) => call.path.endsWith("/head-chop-override"));
+  assert.deepEqual(JSON.parse(override.options.body), { revision, stage_id: "f".repeat(32), confirmation: "head_chop_exception" });
 });
 
 test("reviewer can explicitly prevent recovery from a selected TMDb photo", async () => {

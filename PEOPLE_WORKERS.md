@@ -62,6 +62,11 @@ authorize one previously evaluated, verified TMDb photo from a quality-review
 result, whether the outcome is `exhausted` or `requires_review`. The recorded
 candidate must have failed head-chop while passing both color and alpha checks.
 `requires_review` does not establish that all alternatives were discovered.
+The picker identifies saved evaluated photographs and offers their exact saved
+bytes when their TMDb provenance can still be verified. A current TMDb photo at
+the same path may contain different bytes; it cannot inherit the earlier QA
+decision. If saved provenance or the source blob is unavailable, choose a
+different current TMDb photo and run quality checks again.
 The exact result revision and source hash are recorded; color and alpha checks
 remain mandatory. The resulting head-chop failure remains visible and does not
 approve or publish the output. Unsupported workers cannot lease these jobs. An

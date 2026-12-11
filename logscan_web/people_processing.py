@@ -209,6 +209,25 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     def job_summary(row, owner_name=None):
         manifest = json.loads(row["manifest"])
         result = json.loads(row["result"]) if row["result"] else None
+        evaluated = {item["source_sha256"]: item for item in (result or {}).get("evidence", {}).get("candidate_evaluations", [])}
+        saved_sources = []
+        for source in (result or {}).get("sources", []):
+            item = evaluated.get(source.get("sha256"))
+            if not item:
+                continue
+            origin = source.get("provenance") or {}
+            path = origin.get("path") if origin.get("kind") == "tmdb" and origin.get("tmdb_id") == row["tmdb_id"] else None
+            saved_sources.append(
+                {
+                    "sha256": source["sha256"],
+                    "path": path,
+                    "reason": item.get("reason"),
+                    "exception_eligible": item.get("decision") == "rejected"
+                    and item.get("reason") == "head_chop"
+                    and item.get("qa", {}).get("head_chop") == "failed"
+                    and item.get("qa", {}).get("color") == item.get("qa", {}).get("alpha") == "passed",
+                }
+            )
         return {
             "id": row["id"],
             "status": STATES[row["status"]],
@@ -229,6 +248,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             "result_revision": result["revision"] if result else None,
             "processing_mode": manifest.get("processing_policy", {}).get("mode", "legacy"),
             "processing_outcome": result.get("outcome") if result else None,
+            "evaluated_sources": saved_sources,
             "head_chop_candidates": [
                 item["source_sha256"]
                 for item in (result or {}).get("evidence", {}).get("candidate_evaluations", [])
@@ -829,6 +849,40 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             store.event(db, recovered, "infrastructure_recovery_authorized", member["id"])
             store.authorize(db, recovered, member, reference)
         return jsonify(job_id=recovered, recovered_from=job, status="Queued")
+
+    @blueprint.post("/api/people/jobs/<job>/stage-evaluated-source")
+    def stage_evaluated_source(job):
+        member = human(mutate=True)
+        value = payload({"revision", "sha256"})
+        if (
+            not isinstance(value["revision"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value["revision"])
+            or not isinstance(value["sha256"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value["sha256"])
+        ):
+            raise JobError("Provide the exact result revision and photograph identity.", 400)
+        with store.transaction(read=True) as db:
+            row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
+            if not row:
+                abort(404)
+            person_owner(row["tmdb_id"], member, db)
+            latest = db.execute("SELECT id FROM people_jobs WHERE tmdb_id=? ORDER BY created DESC,rowid DESC LIMIT 1", (row["tmdb_id"],)).fetchone()
+            if not latest or latest[0] != job or row["status"] != "requires_review" or not row["result"]:
+                raise JobError("Review the latest quality result before selecting a saved photograph.")
+            result = json.loads(row["result"])
+            if result.get("revision") != value["revision"]:
+                raise JobError("The quality result changed. Review it again.")
+            if not any(item.get("source_sha256") == value["sha256"] for item in result.get("evidence", {}).get("candidate_evaluations", [])):
+                raise JobError("This photograph was not evaluated in this result.")
+            source = next((item for item in result.get("sources", []) if item.get("sha256") == value["sha256"]), None)
+            origin = (source or {}).get("provenance") or {}
+            if origin.get("kind") != "tmdb" or origin.get("tmdb_id") != row["tmdb_id"] or not origin.get("path"):
+                raise JobError("The saved photo lacks verified TMDb provenance. Choose another current TMDb photo for processing.")
+        person, _availability, _replacement = verified_job_inventory(row)
+        require_tmdb_source(row["tmdb_id"], person, {"origin": "tmdb", "tmdb_path": origin["path"]})
+        data = store.blob(value["sha256"])
+        stage_id, expires = stage(row["tmdb_id"], member, data, tmdb_origin(origin["path"]))
+        return jsonify(stage_id=stage_id, sha256=value["sha256"], expires_in=max(0, int(expires - time.time())), colour_hint=source_colour_hint(data)), 201
 
     @blueprint.post("/api/people/jobs/<job>/head-chop-override")
     def head_chop_override(job):
