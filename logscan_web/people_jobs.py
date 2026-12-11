@@ -334,12 +334,8 @@ class PeopleJobStore:
                 if not prior_row or prior_row["owner"] != owner[0] or prior_row["status"] != "requires_review" or not prior_row["result"]:
                     raise JobError("The earlier result is unavailable or its claim changed.")
                 prior_result = json.loads(prior_row["result"])
-                if (
-                    prior_result.get("revision") != override_revision
-                    or prior_result.get("outcome") != "exhausted"
-                    or json.loads(prior_row["manifest"]).get("processing_policy", {}).get("mode") != "automatic_recovery"
-                ):
-                    raise JobError("Only an exact exhausted automatic-recovery result can receive this exception.")
+                if prior_result.get("revision") != override_revision or prior_result.get("outcome") not in {"exhausted", "requires_review"}:
+                    raise JobError("Only the exact quality-review result can receive this exception.")
                 evaluations = prior_result.get("evidence", {}).get("candidate_evaluations", [])
                 if not any(
                     e.get("source_sha256") == sha

@@ -248,6 +248,7 @@
         item.setAttribute("aria-pressed", String(selectedPaths.get(person.tmdb_id) === photo.path));
         item.dataset.pending = String(state.pending?.photo.path === photo.path);
       });
+      if (state.qaUpdate) state.qaUpdate();
     }
     async function stageLoop() {
       while (state.next) {
@@ -259,7 +260,7 @@
           });
           if (!member || target.epoch !== authorizationEpoch) throw new Error("Verification changed. Select the photograph again.");
           if (target.serial === state.serial) {
-            stages.set(person.tmdb_id, result.stage_id); sourceModes.set(person.tmdb_id, "automatic_recovery"); selectedPaths.set(person.tmdb_id, target.photo.path);
+            stages.set(person.tmdb_id, result.stage_id); state.confirmedSha = result.sha256; sourceModes.set(person.tmdb_id, "automatic_recovery"); selectedPaths.set(person.tmdb_id, target.photo.path);
             const hint = result.colour_hint === "low_saturation" ? " This photo may be monochrome." : result.colour_hint === "colour_detected" ? " Colour detected in the source." : "";
             state.message = `Photo ${target.index + 1} selected and ready.${hint} The worker will check quality.`;
             state.error = "";
@@ -333,6 +334,21 @@
       historyList.replaceChildren(...data.events.map((event) => node("li", `${new Date(event.occurred * 1000).toLocaleString()} · ${event.event.replaceAll("_", " ")} · ${event.actor}`)));
     }));
     area.append(history);
+    const previous = node("details"); previous.append(node("summary", "Previous jobs"));
+    const previousList = node("div");
+    previous.append(button("Load previous jobs", async () => {
+      const data = await api(`/api/people/tmdb-${job.tmdb_id}/processing`);
+      previousList.replaceChildren();
+      for (const old of data.jobs.filter((item) => item.id !== job.id)) {
+        const entry = node("details"); entry.append(node("summary", `${new Date(old.created * 1000).toLocaleString()} · ${old.status}`));
+        const events = node("ol");
+        entry.append(button("Load technical events", async () => {
+          const historyData = await api(`/api/people/jobs/${old.id}/history`);
+          events.replaceChildren(...historyData.events.map((event) => node("li", `${new Date(event.occurred * 1000).toLocaleString()} · ${event.event.replaceAll("_", " ")} · ${event.actor}`)));
+        }), events); previousList.append(entry);
+      }
+      if (!previousList.children.length) previousList.append(node("p", "No previous jobs."));
+    }), previousList); area.append(previous);
     if (job.status === "Queued") area.append(button("Renew dispatch authority", async () => {
       if (!await window.ConfirmDialog.show({ title: "Renew dispatch authority", message: `Authorize the unchanged queued input ${job.input_sha256} using your current membership? The owner and original dispatcher remain recorded.`, confirmText: "Renew authority" })) return;
       await post(`/api/people/jobs/${job.id}/reauthorize`, { input_sha256: job.input_sha256 }); await load();
@@ -341,13 +357,13 @@
       if (!await window.ConfirmDialog.show({ title: "Cancel processing", message: "Cancel this exact job and fence its current worker attempt? Claims and saved evidence are preserved.", confirmText: "Cancel job" })) return;
       await post(`/api/people/jobs/${job.id}/cancel`, {}); invalidate(); await load();
     }));
-    if (["Failed", "Cancelled"].includes(job.status) && job.attempts >= 3) area.append(node("p", "Three-attempt budget exhausted. Inspect the failure before preparing a different source."));
-    if (maintainer && job.can_recover_infrastructure) area.append(button("Recover infrastructure failure", async () => {
-      if (!await window.ConfirmDialog.show({ title: "Recover infrastructure failure", message: "Confirm you investigated this failure as an infrastructure problem. This creates a new bounded job using the same input; the original attempts remain in history. Quality checks and approval are still required.", confirmText: "Create recovery job" })) return;
+    if (["Failed", "Cancelled"].includes(job.status) && job.attempts >= 3 && !job.can_recover_infrastructure) area.append(node("p", "Processing needs attention. Choose another photograph or ask a Maintainer for help."));
+    if (maintainer && job.can_recover_infrastructure) area.append(button("Retry processing", async () => {
+      if (!await window.ConfirmDialog.show({ title: "Retry processing", message: "Retry this technical failure with the same photograph and settings? Resolve any worker or memory issue first. Previous attempts remain in history. Quality checks and approval are still required.", confirmText: "Retry processing" })) return;
       await post(`/api/people/jobs/${job.id}/recover-infrastructure-failure`, { input_sha256: job.input_sha256, confirmation: "infrastructure_failure" }); invalidate(); await load();
     }));
-    if (["Failed", "Cancelled"].includes(job.status) && job.attempts < 3) area.append(button("Retry exact input", async () => {
-      if (!await window.ConfirmDialog.show({ title: "Retry processing", message: `Retry the saved input ${job.input_sha256}? OOM failures need a suitably sized worker first. This does not reset attempt history.`, confirmText: "Retry exact input" })) return;
+    if (job.status === "Cancelled" && job.attempts < 3) area.append(button("Resume cancelled processing", async () => {
+      if (!await window.ConfirmDialog.show({ title: "Resume processing", message: "Resume this cancelled job with its original photograph and settings? Its previous attempts remain in history.", confirmText: "Resume processing" })) return;
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
     }));
     if (job.status === "Completed") {
@@ -362,15 +378,19 @@
       }
     }
     if (["Completed", "Requires review"].includes(job.status)) {
-      if (maintainer && job.status === "Requires review" && job.processing_outcome === "exhausted" && job.processing_mode === "automatic_recovery") {
-        area.append(button("Allow head-chop for selected photo", async () => {
+      if (maintainer && job.status === "Requires review" && job.head_chop_candidates?.length) {
+        area.append(node("p", "Select a previously evaluated photograph to check whether a head-chop exception is available."));
+        const exception = button("Process with head-chop exception", async () => {
           if (galleries.get(job.tmdb_id)?.staging) throw new Error("Wait for the selected photograph to finish staging.");
           const stage = stages.get(job.tmdb_id);
           if (!stage) { element("message").textContent = "Choose a TMDb photograph first."; return; }
-          if (!await window.ConfirmDialog.show({ title: "Allow head-chop", message: "Process the selected photo even though it failed the head-chop check? Colour and transparency must still pass. The warning and this decision will be recorded. Nothing will be approved or published.", confirmText: "Allow and process" })) return;
-          await post(`/api/people/jobs/${job.id}/head-chop-override`, { revision: job.result_revision, stage_id: stage });
+          if (!await window.ConfirmDialog.show({ title: "Process with head-chop exception", message: "Process this photograph despite the head-chop failure? Other photographs may not have been checked. Colour and transparency must still pass. This decision will be recorded; nothing will be approved or published.", confirmText: "Process with exception" })) return;
+          await post(`/api/people/jobs/${job.id}/head-chop-override`, { revision: job.result_revision, stage_id: stage, confirmation: "head_chop_exception" });
           invalidate(); await load();
-        }));
+        });
+        const gallery = galleryFor(job.tmdb_id);
+        gallery.qaUpdate = () => { exception.hidden = !stages.has(job.tmdb_id) || !job.head_chop_candidates.includes(gallery.confirmedSha) || gallery.staging; };
+        gallery.qaUpdate(); area.append(exception);
       }
       const evidence = node("section", undefined, "processing-result-review");
       let evidenceLoaded = false;
@@ -383,7 +403,7 @@
           : data.source_changed
           ? "The worker replaced the submitted photograph after quality rejection. Compare the original and final sources and every decision below."
           : data.outcome === "succeeded" ? "The submitted photograph passed the required quality checks."
-            : "No photograph was accepted. Recovery exhausted or requires review; no defective output was selected.";
+            : "Quality checks did not pass; no defective output was selected. Choose another photo or ask a Maintainer to review the failure; alternative discovery may be incomplete.";
         evidence.append(node("p", explanation), node("p", "Worker QA is evidence for review, never Maintainer approval or publication."));
         if (data.replacement) evidence.append(node("p", "Replacement review: both existing canonical images remain unchanged until a later publication decision."));
         if (data.approved) evidence.append(node("p", `Approved by ${data.approval?.name || "Maintainer"}. Ready to publish; publication is not yet implemented.`));
@@ -467,7 +487,9 @@
         title.append(checkbox);
       }
       title.append(node("strong", `${person.name} · TMDb ${person.tmdb_id}`));
-      card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${person.job?.status || "Not queued"}` : ""}`));
+      const current = person.job;
+      const status = current?.status === "Requires review" ? (maintainer ? "Needs photo review" : "Awaiting Maintainer decision") : current?.status === "Processing" || current?.status === "Queued" ? "Processing" : current?.status === "Failed" ? "Choose another photo or retry processing" : current?.status || "Not queued";
+      card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${status}` : ""}`));
       if (maintainer && !individual) card.append(workflowStepper(person));
       card.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "Canonical artwork must be checked before processing; a claim does not authorize replacement."));
       if (!person.claimant) card.append(button("Claim work", async () => {
@@ -516,7 +538,7 @@
         card.append(advanced);
       }
       if (person.job) {
-        const details = node("details"); details.append(node("summary", "Results and troubleshooting"));
+        const details = node("details"); details.append(node("summary", "Review processing and next actions"));
         details.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
         jobActions(details, person.job); card.append(details);
       }
