@@ -256,17 +256,19 @@
         try {
           const result = await photoRequest(() => {
             if (!member || target.epoch !== authorizationEpoch) throw new Error("Verification changed. Select the photograph again.");
-            return post(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { source: "tmdb", path: target.photo.path });
+            return target.photo.savedSha
+              ? post(`/api/people/jobs/${person.job.id}/stage-evaluated-source`, { revision: person.job.result_revision, sha256: target.photo.savedSha })
+              : post(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { source: "tmdb", path: target.photo.path });
           });
           if (!member || target.epoch !== authorizationEpoch) throw new Error("Verification changed. Select the photograph again.");
           if (target.serial === state.serial) {
             stages.set(person.tmdb_id, result.stage_id); state.confirmedSha = result.sha256; sourceModes.set(person.tmdb_id, "automatic_recovery"); selectedPaths.set(person.tmdb_id, target.photo.path);
             const hint = result.colour_hint === "low_saturation" ? " This photo may be monochrome." : result.colour_hint === "colour_detected" ? " Colour detected in the source." : "";
-            state.message = `Photo ${target.index + 1} selected and ready.${hint} The worker will check quality.`;
+            state.message = `${target.photo.savedSha ? "Saved evaluated photo" : `Photo ${target.index + 1}`} selected and ready.${hint} The worker will check quality.`;
             state.error = "";
           }
         } catch (error) {
-          if (target.serial === state.serial) state.error = `Photo ${target.index + 1} could not be selected: ${error.message || "Please retry."}`;
+          if (target.serial === state.serial) state.error = `${target.photo.savedSha ? "Saved evaluated photo" : `Photo ${target.index + 1}`} could not be selected: ${error.message || "Please retry."}`;
         }
         if (state.update) state.update();
       }
@@ -283,6 +285,15 @@
     }
     function drawProfiles() {
       grid.replaceChildren(); choices.length = 0;
+      for (const [index, saved] of (person.job?.evaluated_sources || []).entries()) {
+        const photo = { path: `saved:${saved.sha256}`, savedSha: saved.sha256 };
+        const choice = node("button", `Select saved evaluated photo ${index + 1}`, "secondary-button"); choice.type = "button";
+        choice.disabled = !saved.path;
+        choice.addEventListener("click", () => choose(photo, index));
+        const image = node("img"); image.src = `/api/people/jobs/${person.job.id}/sources/${saved.sha256}`; image.alt = `Saved evaluated photo ${index + 1} of ${person.name}`; image.loading = "lazy";
+        choice.append(node("span", !saved.path ? "Cannot select: verified TMDb provenance is unavailable." : saved.exception_eligible ? "Previously evaluated · head-chop exception may be available" : "Previously evaluated · not eligible for head-chop exception", "processing-photo-size"));
+        choices.push([choice, photo]); choice.prepend(image); grid.append(choice);
+      }
       if (!state.profiles) return;
       if (!state.profiles.length) { grid.append(node("p", "No verified TMDb photographs available.")); return; }
       state.profiles.forEach((photo, index) => {
@@ -292,6 +303,7 @@
         const validSize = Number.isSafeInteger(photo.width) && photo.width > 0 && Number.isSafeInteger(photo.height) && photo.height > 0;
         const size = validSize ? `${photo.width} × ${photo.height} px${photo.width < 1000 || photo.height < 1500 ? " · May need upscaling" : ""}` : "Dimensions unavailable";
         choice.append(node("span", size, "processing-photo-size"));
+        if ((person.job?.evaluated_sources || []).some((saved) => saved.path === photo.path)) choice.append(node("span", "Previously evaluated TMDb path; bytes are checked after selection.", "processing-photo-size"));
         choices.push([choice, photo]); choice.prepend(image); grid.append(choice);
       });
     }
@@ -378,8 +390,9 @@
       }
     }
     if (["Completed", "Requires review"].includes(job.status)) {
+      if (job.status === "Requires review" && !maintainer) area.append(node("p", "A Maintainer must decide whether to allow a head-chop exception. You can choose and submit a different verified TMDb photograph."));
       if (maintainer && job.status === "Requires review" && job.head_chop_candidates?.length) {
-        area.append(node("p", "Select a previously evaluated photograph to check whether a head-chop exception is available."));
+        const eligibility = node("p"); eligibility.setAttribute("role", "status"); eligibility.setAttribute("aria-live", "polite");
         const exception = button("Process with head-chop exception", async () => {
           if (galleries.get(job.tmdb_id)?.staging) throw new Error("Wait for the selected photograph to finish staging.");
           const stage = stages.get(job.tmdb_id);
@@ -389,8 +402,14 @@
           invalidate(); await load();
         });
         const gallery = galleryFor(job.tmdb_id);
-        gallery.qaUpdate = () => { exception.hidden = !stages.has(job.tmdb_id) || !job.head_chop_candidates.includes(gallery.confirmedSha) || gallery.staging; };
-        gallery.qaUpdate(); area.append(exception);
+        gallery.qaUpdate = () => {
+          const hasStage = stages.has(job.tmdb_id), eligible = hasStage && job.head_chop_candidates.includes(gallery.confirmedSha);
+          exception.disabled = !eligible || gallery.staging;
+          eligibility.textContent = gallery.staging ? "Selecting photograph…" : eligible ? "This exact photo is eligible for a Maintainer head-chop exception." : hasStage ? "The selected photo does not match an eligible evaluated photo's saved bytes. Select a saved evaluated photo in the photograph picker, or choose a different photo for normal processing." : "Select a saved evaluated photo in the photograph picker to check eligibility, or choose a different photo for normal processing.";
+        };
+        gallery.qaUpdate(); area.append(eligibility, exception);
+      } else if (maintainer && job.status === "Requires review") {
+        area.append(node("p", "No evaluated photo qualifies for a head-chop exception. Choose another verified TMDb photo, or review the quality evidence."));
       }
       const evidence = node("section", undefined, "processing-result-review");
       let evidenceLoaded = false;
@@ -538,7 +557,7 @@
         card.append(advanced);
       }
       if (person.job) {
-        const details = node("details"); details.append(node("summary", "Review processing and next actions"));
+        const details = node("details"); details.open = person.job.status === "Requires review"; details.append(node("summary", "Review processing and next actions"));
         details.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
         jobActions(details, person.job); card.append(details);
       }

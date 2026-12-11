@@ -4,7 +4,10 @@ import io
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
@@ -14,6 +17,7 @@ from urllib.error import HTTPError
 
 import pytest
 from PIL import Image
+from werkzeug.serving import make_server
 
 from logscan_web import people_processing, support
 from logscan_web.discord_oauth import token_payload
@@ -659,6 +663,17 @@ def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, mon
     other_stage = client.post(f"/api/people/tmdb-{person_id}/processing/source", json={"source": "tmdb"}, headers=headers)
     assert other_stage.status_code == 201
     assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json={**request, "stage_id": other_stage.json["stage_id"]}, headers=headers).status_code == 409
+    saved_path = f"/api/people/jobs/{old_job}/stage-evaluated-source"
+    saved_request = {"revision": revision, "sha256": sha}
+    assert client.post(saved_path, json={**saved_request, "revision": "0" * 64}, headers=headers).status_code == 409
+    assert client.post(saved_path, json={**saved_request, "sha256": "0" * 64}, headers=headers).status_code == 409
+    assert client.post(saved_path, json=saved_request).status_code == 403
+    outsider, outsider_headers = login(app, "222")
+    assert outsider.post(saved_path, json=saved_request, headers=outsider_headers).status_code == 403
+    saved = client.post(saved_path, json=saved_request, headers=headers)
+    assert saved.status_code == 201 and saved.json["sha256"] == sha
+    assert client.get(f"/api/people/processing/sources/{saved.json['stage_id']}").data == store.blob(sha)
+    request["stage_id"] = saved.json["stage_id"]
     assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json=request).status_code == 403
     contributor, contributor_headers = login(app, "111")
     assert contributor.post(f"/api/people/jobs/{old_job}/head-chop-override", json=request, headers=contributor_headers).status_code == 403
@@ -697,6 +712,55 @@ def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, mon
     assert done.json["result"]["evidence"]["candidate_evaluations"][0]["qa"]["head_chop"] == "failed"
     with store.transaction(read=True) as db:
         assert db.execute("SELECT status FROM people_jobs WHERE id=?", (old_job,)).fetchone()[0] == "requires_review"
+
+
+def test_jackie_browser_and_api_use_exact_saved_evaluated_photo(console, monkeypatch):
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required for the browser-to-API integration test")
+    app, store, _, _ = console
+    add_person(store, 27589)
+    client, headers = login(app)
+    submit(client, headers, review(client, headers, ids=(27589,)))
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    manifest = lease["manifest"]
+    sha = manifest["input"]["sha256"]
+    evidence = {
+        "job_id": worker.job,
+        "attempt": 1,
+        "tmdb_id": 27589,
+        "input_sha256": sha,
+        "manifest_sha256": lease["manifest_sha256"],
+        "contract": manifest["contract"],
+        "models": manifest["models"],
+        "selected_input_sha256": None,
+        "output_sha256": {},
+        "processing_outcome": "requires_review",
+        "candidate_evaluations": [evaluation(sha)],
+    }
+    result = worker.client.post(f"/api/people-worker/jobs/{worker.job}/result", data={"evidence": json.dumps(evidence)}, headers=worker.attempt_headers)
+    assert result.status_code == 200
+    old_job = worker.job
+    revision = result.json["result"]["revision"]
+    monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda person: image_bytes(color="red"))
+    monkeypatch.setattr(people_processing, "verified_tmdb_profiles", lambda person_id: ["/verified.jpg"])
+    monkeypatch.setattr(people_processing, "verified_tmdb_profile_details", lambda person_id: [{"path": "/verified.jpg", "width": 120, "height": 180}])
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config = {"origin": f"http://127.0.0.1:{server.server_port}", "cookie": f"session={client.get_cookie('session').value}"}
+        completed = subprocess.run(["node", "tests/people_qa_api_flow.cjs"], input=json.dumps(config), text=True, capture_output=True, timeout=60, check=False)
+        assert completed.returncode == 0, completed.stderr
+        assert json.loads(completed.stdout)["revision"] == revision
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    with store.transaction(read=True) as db:
+        row = db.execute("SELECT * FROM people_jobs WHERE override_of=?", (old_job,)).fetchone()
+        assert row and row["status"] == "queued" and row["input_sha"] == sha
+        assert json.loads(row["manifest"])["processing_policy"]["head_chop_override"] == {"revision": revision, "source_sha256": sha}
+        assert not db.execute("SELECT 1 FROM people_result_approvals WHERE job=?", (row["id"],)).fetchone()
 
 
 @pytest.mark.parametrize("failed_check", ["color", "alpha"])
