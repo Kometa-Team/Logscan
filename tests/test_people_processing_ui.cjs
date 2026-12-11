@@ -467,16 +467,16 @@ test("photo choices show source dimensions and flag potential upscaling", async 
   assert.deepEqual(sizes, ["500 × 750 px · May need upscaling", "1200 × 1800 px", "Dimensions unavailable"]);
 });
 
-test("a maintainer explicitly authorizes the selected photo and exact exhausted revision", async () => {
-  const revision = "d".repeat(64), job = { id: "e".repeat(32), tmdb_id: 777, status: "Requires review", processing_outcome: "exhausted", processing_mode: "automatic_recovery", result_revision: revision };
-  const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/photo.jpg", preview_url: "/photo" }] } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32) } : { ...listed, people: [{ ...person, job }] });
+test("a maintainer explicitly authorizes the selected photo and exact quality-review revision", async () => {
+  const revision = "d".repeat(64), sha = "a".repeat(64), job = { id: "e".repeat(32), tmdb_id: 777, status: "Requires review", processing_outcome: "requires_review", head_chop_candidates: [sha], result_revision: revision };
+  const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/photo.jpg", preview_url: "/photo" }] } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32), sha256: sha } : { ...listed, people: [{ ...person, job }] });
   h.ui.authorization(verified); await h.click("open");
   const card = h.get("rows").children[0];
-  const allow = all(card).find((item) => item.textContent === "Allow head-chop for selected photo");
-  await allow.events.click();
-  assert.equal(h.get("message").textContent, "Choose a TMDb photograph first.");
+  const allow = all(card).find((item) => item.textContent === "Process with head-chop exception");
+  assert.equal(allow.hidden, true);
   await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
   await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  assert.equal(allow.hidden, false);
   h.context.window.ConfirmDialog.show = async () => false;
   await allow.events.click();
   assert.equal(h.calls.some((call) => call.path.endsWith("/head-chop-override")), false);
@@ -484,6 +484,18 @@ test("a maintainer explicitly authorizes the selected photo and exact exhausted 
   await allow.events.click();
   const call = h.calls.find((entry) => entry.path.endsWith("/head-chop-override"));
   assert.deepEqual(JSON.parse(call.options.body), { revision, stage_id: "b".repeat(32) });
+});
+
+test("head-chop exception stays unavailable to contributors and for other photographs", async () => {
+  const sha = "a".repeat(64), job = { id: "e".repeat(32), tmdb_id: 777, status: "Requires review", head_chop_candidates: [sha], result_revision: "d".repeat(64) };
+  const response = (path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/other.jpg", preview_url: "/other" }] } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32), sha256: "c".repeat(64) } : { ...listed, people: [{ ...person, job }] };
+  const h = harness(response); h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  assert.equal(all(card).find((item) => item.textContent === "Process with head-chop exception").hidden, true);
+  const contributor = harness(response); contributor.ui.authorization({ ...verified, maintainer: false }); await contributor.click("open");
+  assert.equal(all(contributor.get("rows").children[0]).some((item) => item.textContent === "Process with head-chop exception"), false);
 });
 
 test("reviewer can explicitly prevent recovery from a selected TMDb photo", async () => {
@@ -713,8 +725,8 @@ test("Contributor individual flow reviews only their claimed person and has no i
 });
 
 test("each queue state renders safe actions while completed output stays explicitly unapproved", async () => {
-  for (const [status, expected] of [["Queued", "Renew dispatch authority"], ["Processing", "Cancel job"], ["Failed", "Retry exact input"], ["Cancelled", "Retry exact input"], ["Completed", "View original"]]) {
-    const job = { id: "job", status, attempts: 1, input_sha256: "c".repeat(64), result_revision: "revision", submitted_by: "Maintainer" };
+  for (const [status, expected] of [["Queued", "Renew dispatch authority"], ["Processing", "Cancel job"], ["Failed", "Retry processing"], ["Completed", "View original"]]) {
+    const job = { id: "job", tmdb_id: 777, status, attempts: 1, can_recover_infrastructure: status === "Failed", input_sha256: "c".repeat(64), result_revision: "revision", submitted_by: "Maintainer" };
     const h = harness(() => ({ ...listed, people: [{ ...person, job }] }));
     h.ui.authorization(verified); await h.click("open");
     assert.ok(all(h.get("rows").children[0]).some((item) => item.textContent === expected), status);
@@ -738,14 +750,14 @@ test("exhausted inputs offer no retry that would exceed the preserved worker con
   h.ui.authorization(verified); await h.click("open");
   const children = all(h.get("rows").children[0]);
   assert.equal(children.some((item) => item.textContent === "Retry exact input"), false);
-  assert.ok(children.some((item) => item.textContent.includes("budget exhausted")));
+  assert.ok(children.some((item) => item.textContent.includes("Processing needs attention")));
 });
 
 test("only maintainers can explicitly confirm a separate infrastructure recovery job", async () => {
   const job = { id: "job", status: "Failed", attempts: 3, input_sha256: "a".repeat(64), can_recover_infrastructure: true };
   const h = harness(() => ({ ...listed, people: [{ ...person, job }] }));
   h.ui.authorization(verified); await h.click("open");
-  const recover = all(h.get("rows").children[0]).find((item) => item.textContent === "Recover infrastructure failure");
+  const recover = all(h.get("rows").children[0]).find((item) => item.textContent === "Retry processing");
   assert.ok(recover);
   h.context.window.ConfirmDialog.show = async () => false;
   await recover.events.click();
@@ -756,7 +768,7 @@ test("only maintainers can explicitly confirm a separate infrastructure recovery
   assert.deepEqual(JSON.parse(call.options.body), { input_sha256: "a".repeat(64), confirmation: "infrastructure_failure" });
   const contributor = harness(() => ({ ...listed, people: [{ ...person, job }] }));
   contributor.ui.authorization({ ...verified, maintainer: false }); await contributor.click("open");
-  assert.equal(all(contributor.get("rows").children[0]).some((item) => item.textContent === "Recover infrastructure failure"), false);
+  assert.equal(all(contributor.get("rows").children[0]).some((item) => item.textContent === "Retry processing"), false);
 });
 
 test("strict-source choice is reviewed server-side and changing it invalidates an earlier review", async () => {

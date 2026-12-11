@@ -158,14 +158,15 @@ def test_approval_and_projection_reject_changed_or_missing_artifacts(console):
     assert inventory["total"] == 0 and inventory["counts"]["Failed / Needs attention"] == 1
 
 
-def test_maintainer_recovers_infrastructure_failure_without_resetting_history(console):
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_maintainer_recovers_infrastructure_failure_without_resetting_history(console, attempts):
     app, store, _, _ = console
     client, headers = login(app)
     job = submit(client, headers, review(client, headers)).json["people"][0]["job_id"]
     with store.transaction() as db:
         sha = db.execute("SELECT input_sha FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
-        db.execute("UPDATE people_jobs SET status='dead',attempts=3,error='lease_expired' WHERE id=?", (job,))
-        for _ in range(3):
+        db.execute("UPDATE people_jobs SET status='dead',attempts=?,error='lease_expired' WHERE id=?", (attempts, job))
+        for _ in range(attempts):
             store.event(db, job, "leased", "worker")
             store.event(db, job, "lease_expired", "worker")
         history = [tuple(row) for row in db.execute("SELECT id,event,actor FROM people_job_events WHERE job=? ORDER BY id", (job,))]
@@ -184,7 +185,7 @@ def test_maintainer_recovers_infrastructure_failure_without_resetting_history(co
     with store.transaction(read=True) as db:
         old = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
         new = db.execute("SELECT * FROM people_jobs WHERE id=?", (new_job,)).fetchone()
-        assert (old["status"], old["attempts"], old["error"]) == ("dead", 3, "lease_expired")
+        assert (old["status"], old["attempts"], old["error"]) == ("dead", attempts, "lease_expired")
         assert (new["status"], new["attempts"], new["input_sha"], new["recovery_of"]) == ("queued", 0, sha, job)
         assert json.loads(new["manifest"])["job_id"] == new_job
         assert [tuple(row) for row in db.execute("SELECT id,event,actor FROM people_job_events WHERE job=? ORDER BY id", (job,))][: len(history)] == history
@@ -620,10 +621,13 @@ def test_exhausted_quality_has_review_evidence_no_previews_and_no_infrastructure
     assert staged.status_code == 400
 
 
-def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, monkeypatch):
+@pytest.mark.parametrize("person_id,outcome", [(777, "exhausted"), (27589, "requires_review")])
+def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, monkeypatch, person_id, outcome):
     app, store, _, _ = console
     client, headers = login(app)
-    submit(client, headers, review(client, headers))
+    if person_id != 777:
+        add_person(store, person_id)
+    submit(client, headers, review(client, headers, ids=(person_id,)))
     worker = FakeWorker(app, store)
     lease = worker.lease()
     manifest = lease["manifest"]
@@ -631,25 +635,27 @@ def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, mon
     evidence = {
         "job_id": worker.job,
         "attempt": 1,
-        "tmdb_id": 777,
+        "tmdb_id": person_id,
         "input_sha256": sha,
         "manifest_sha256": lease["manifest_sha256"],
         "contract": manifest["contract"],
         "models": manifest["models"],
         "selected_input_sha256": None,
         "output_sha256": {},
-        "processing_outcome": "exhausted",
+        "processing_outcome": outcome,
         "candidate_evaluations": [evaluation(sha)],
     }
     result = worker.client.post(f"/api/people-worker/jobs/{worker.job}/result", data={"evidence": json.dumps(evidence)}, headers=worker.attempt_headers)
     assert result.status_code == 200
+    summary = next(person["job"] for person in client.get("/api/people/processing").json["people"] if person["tmdb_id"] == person_id)
+    assert summary["head_chop_candidates"] == [sha]
     old_job = worker.job
     revision = result.json["result"]["revision"]
-    staged = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    staged = client.post(f"/api/people/tmdb-{person_id}/processing/source", json={"source": "tmdb"}, headers=headers)
     assert staged.status_code == 201
     request = {"stage_id": staged.json["stage_id"], "revision": revision}
     monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda person: image_bytes(color="red"))
-    other_stage = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    other_stage = client.post(f"/api/people/tmdb-{person_id}/processing/source", json={"source": "tmdb"}, headers=headers)
     assert other_stage.status_code == 201
     assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json={**request, "stage_id": other_stage.json["stage_id"]}, headers=headers).status_code == 409
     assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json=request).status_code == 403
@@ -676,6 +682,41 @@ def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, mon
     assert done.json["result"]["evidence"]["candidate_evaluations"][0]["qa"]["head_chop"] == "failed"
     with store.transaction(read=True) as db:
         assert db.execute("SELECT status FROM people_jobs WHERE id=?", (old_job,)).fetchone()[0] == "requires_review"
+
+
+@pytest.mark.parametrize("failed_check", ["color", "alpha"])
+def test_head_chop_exception_rejects_other_failed_required_qa(console, failed_check):
+    app, store, _, _ = console
+    client, headers = login(app)
+    submit(client, headers, review(client, headers))
+    worker = FakeWorker(app, store)
+    lease = worker.lease()
+    manifest = lease["manifest"]
+    sha = manifest["input"]["sha256"]
+    candidate = evaluation(sha)
+    candidate["qa"][failed_check] = "failed"
+    evidence = {
+        "job_id": worker.job,
+        "attempt": 1,
+        "tmdb_id": 777,
+        "input_sha256": sha,
+        "manifest_sha256": lease["manifest_sha256"],
+        "contract": manifest["contract"],
+        "models": manifest["models"],
+        "selected_input_sha256": None,
+        "output_sha256": {},
+        "processing_outcome": "requires_review",
+        "candidate_evaluations": [candidate],
+    }
+    result = worker.client.post(f"/api/people-worker/jobs/{worker.job}/result", data={"evidence": json.dumps(evidence)}, headers=worker.attempt_headers)
+    assert result.status_code == 200
+    summary = client.get("/api/people/processing").json["people"][0]["job"]
+    assert summary["head_chop_candidates"] == []
+    stage = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
+    response = client.post(
+        f"/api/people/jobs/{worker.job}/head-chop-override", json={"stage_id": stage.json["stage_id"], "revision": result.json["result"]["revision"]}, headers=headers
+    )
+    assert response.status_code == 409
 
 
 def test_override_migrates_actual_legacy_schema_idempotently():

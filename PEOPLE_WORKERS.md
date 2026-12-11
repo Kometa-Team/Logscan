@@ -58,7 +58,10 @@ high-memory and People source processing capabilities.
 
 The head-chop exception capability is opt-in and must only be enabled after the
 matching worker implementation is installed and qualified. It lets a Maintainer
-authorize one previously evaluated, verified TMDb photo from an exhausted result.
+authorize one previously evaluated, verified TMDb photo from a quality-review
+result, whether the outcome is `exhausted` or `requires_review`. The recorded
+candidate must have failed head-chop while passing both color and alpha checks.
+`requires_review` does not establish that all alternatives were discovered.
 The exact result revision and source hash are recorded; color and alpha checks
 remain mandatory. The resulting head-chop failure remains visible and does not
 approve or publish the output. Unsupported workers cannot lease these jobs. An
@@ -274,14 +277,16 @@ invalid output and failure outcomes stop in `dead` state. Dead inputs are retain
 for inspection, not automatically requeued. A new source can be prepared after
 terminal failure. This is at-least-once processing with fenced, idempotent results.
 
-After investigating an infrastructure failure, a Maintainer can explicitly
-create one linked recovery job for an exhausted original job whose final error is
-`lease_expired`, `timeout` or `interrupted`. The original job, its three attempts,
+After investigating an infrastructure failure, a Maintainer can use **Retry
+processing** to explicitly
+create one linked recovery job for an original job whose final error is
+`lease_expired`, `timeout`, `interrupted` or `oom`. Resolve the underlying worker
+or memory problem first. The original job, its attempts,
 events and candidate provenance remain intact. The new job has a fresh bounded
 three-attempt budget and uses the same immutable input and processing policy;
 its history links back to the original. A lease expiration alone does not prove
 an infrastructure cause. Investigate before confirming this action. Recovery is
-not available for quality results, deterministic failures, exception jobs or an
+not available for quality results, invalid-output failures, exception jobs or an
 already recovered job. Claims, current inventory, queue and daily limits are
 rechecked. No QA, approval or publication step is bypassed.
 

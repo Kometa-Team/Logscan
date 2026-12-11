@@ -215,8 +215,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             "attempts": row["attempts"],
             "error": row["error"],
             "can_recover_infrastructure": row["status"] == "dead"
-            and row["attempts"] == MAX_ATTEMPTS
-            and row["error"] in {"lease_expired", "timeout", "interrupted"}
+            and 0 < row["attempts"] <= MAX_ATTEMPTS
+            and row["error"] in {"lease_expired", "timeout", "interrupted", "oom"}
             and row["result"] is None
             and row["override_of"] is None
             and row["recovery_of"] is None,
@@ -230,6 +230,14 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             "result_revision": result["revision"] if result else None,
             "processing_mode": manifest.get("processing_policy", {}).get("mode", "legacy"),
             "processing_outcome": result.get("outcome") if result else None,
+            "head_chop_candidates": [
+                item["source_sha256"]
+                for item in (result or {}).get("evidence", {}).get("candidate_evaluations", [])
+                if item.get("decision") == "rejected"
+                and item.get("reason") == "head_chop"
+                and item.get("qa", {}).get("head_chop") == "failed"
+                and item.get("qa", {}).get("color") == item.get("qa", {}).get("alpha") == "passed"
+            ],
             "head_chop_override": bool(manifest.get("processing_policy", {}).get("head_chop_override")),
             "source_changed": result.get("source_changed", False) if result else False,
             "replacement": all(manifest.get("inventory", {}).get(kind, {}).get("status") == "present" for kind in ("primary", "transparent")),
@@ -791,12 +799,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 or row["input_sha"] != value["input_sha256"]
                 or row["status"] != "dead"
                 or row["result"] is not None
-                or row["attempts"] != MAX_ATTEMPTS
-                or row["error"] not in {"lease_expired", "timeout", "interrupted"}
+                or not 0 < row["attempts"] <= MAX_ATTEMPTS
+                or row["error"] not in {"lease_expired", "timeout", "interrupted", "oom"}
                 or row["override_of"] is not None
                 or row["recovery_of"] is not None
             ):
-                raise JobError("Only an exhausted infrastructure-failed original job without a result can be recovered.")
+                raise JobError("Only a technical-failed original job without a result can be recovered.")
             existing = db.execute("SELECT id FROM people_jobs WHERE recovery_of=?", (job,)).fetchone()
             if existing:
                 return jsonify(job_id=existing[0], recovered_from=job, status="Already created")
