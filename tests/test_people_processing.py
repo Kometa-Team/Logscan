@@ -653,7 +653,8 @@ def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, mon
     revision = result.json["result"]["revision"]
     staged = client.post(f"/api/people/tmdb-{person_id}/processing/source", json={"source": "tmdb"}, headers=headers)
     assert staged.status_code == 201
-    request = {"stage_id": staged.json["stage_id"], "revision": revision}
+    request = {"stage_id": staged.json["stage_id"], "revision": revision, "confirmation": "head_chop_exception"}
+    assert client.post(f"/api/people/jobs/{old_job}/head-chop-override", json={**request, "confirmation": ""}, headers=headers).status_code == 400
     monkeypatch.setattr(people_processing, "import_tmdb_profile", lambda person: image_bytes(color="red"))
     other_stage = client.post(f"/api/people/tmdb-{person_id}/processing/source", json={"source": "tmdb"}, headers=headers)
     assert other_stage.status_code == 201
@@ -714,7 +715,9 @@ def test_head_chop_exception_rejects_other_failed_required_qa(console, failed_ch
     assert summary["head_chop_candidates"] == []
     stage = client.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers)
     response = client.post(
-        f"/api/people/jobs/{worker.job}/head-chop-override", json={"stage_id": stage.json["stage_id"], "revision": result.json["result"]["revision"]}, headers=headers
+        f"/api/people/jobs/{worker.job}/head-chop-override",
+        json={"stage_id": stage.json["stage_id"], "revision": result.json["result"]["revision"], "confirmation": "head_chop_exception"},
+        headers=headers,
     )
     assert response.status_code == 409
 

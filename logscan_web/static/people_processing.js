@@ -385,7 +385,7 @@
           const stage = stages.get(job.tmdb_id);
           if (!stage) { element("message").textContent = "Choose a TMDb photograph first."; return; }
           if (!await window.ConfirmDialog.show({ title: "Process with head-chop exception", message: "Process this photograph despite the head-chop failure? Other photographs may not have been checked. Colour and transparency must still pass. This decision will be recorded; nothing will be approved or published.", confirmText: "Process with exception" })) return;
-          await post(`/api/people/jobs/${job.id}/head-chop-override`, { revision: job.result_revision, stage_id: stage });
+          await post(`/api/people/jobs/${job.id}/head-chop-override`, { revision: job.result_revision, stage_id: stage, confirmation: "head_chop_exception" });
           invalidate(); await load();
         });
         const gallery = galleryFor(job.tmdb_id);

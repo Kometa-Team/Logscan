@@ -835,7 +835,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     @blueprint.post("/api/people/jobs/<job>/head-chop-override")
     def head_chop_override(job):
         member = maintainer(mutate=True)
-        value = payload({"revision", "stage_id"})
+        value = payload({"revision", "stage_id", "confirmation"})
+        if value["confirmation"] != "head_chop_exception":
+            raise JobError("Explicitly confirm the head-chop exception.", 400)
         if not isinstance(value["revision"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["revision"]):
             raise JobError("Provide the exact prior result revision.", 400)
         if not isinstance(value["stage_id"], str) or not re.fullmatch(r"[a-f0-9]{32}", value["stage_id"]):

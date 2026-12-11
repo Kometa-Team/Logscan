@@ -483,7 +483,7 @@ test("a maintainer explicitly authorizes the selected photo and exact quality-re
   h.context.window.ConfirmDialog.show = async () => true;
   await allow.events.click();
   const call = h.calls.find((entry) => entry.path.endsWith("/head-chop-override"));
-  assert.deepEqual(JSON.parse(call.options.body), { revision, stage_id: "b".repeat(32) });
+  assert.deepEqual(JSON.parse(call.options.body), { revision, stage_id: "b".repeat(32), confirmation: "head_chop_exception" });
 });
 
 test("head-chop exception stays unavailable to contributors and for other photographs", async () => {
