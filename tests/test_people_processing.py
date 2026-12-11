@@ -158,14 +158,14 @@ def test_approval_and_projection_reject_changed_or_missing_artifacts(console):
     assert inventory["total"] == 0 and inventory["counts"]["Failed / Needs attention"] == 1
 
 
-@pytest.mark.parametrize("attempts", [1, 3])
-def test_maintainer_recovers_infrastructure_failure_without_resetting_history(console, attempts):
+@pytest.mark.parametrize("attempts,error", [(1, "oom"), (3, "lease_expired")])
+def test_maintainer_recovers_infrastructure_failure_without_resetting_history(console, attempts, error):
     app, store, _, _ = console
     client, headers = login(app)
     job = submit(client, headers, review(client, headers)).json["people"][0]["job_id"]
     with store.transaction() as db:
         sha = db.execute("SELECT input_sha FROM people_jobs WHERE id=?", (job,)).fetchone()[0]
-        db.execute("UPDATE people_jobs SET status='dead',attempts=?,error='lease_expired' WHERE id=?", (attempts, job))
+        db.execute("UPDATE people_jobs SET status='dead',attempts=?,error=? WHERE id=?", (attempts, error, job))
         for _ in range(attempts):
             store.event(db, job, "leased", "worker")
             store.event(db, job, "lease_expired", "worker")
@@ -185,7 +185,7 @@ def test_maintainer_recovers_infrastructure_failure_without_resetting_history(co
     with store.transaction(read=True) as db:
         old = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
         new = db.execute("SELECT * FROM people_jobs WHERE id=?", (new_job,)).fetchone()
-        assert (old["status"], old["attempts"], old["error"]) == ("dead", attempts, "lease_expired")
+        assert (old["status"], old["attempts"], old["error"]) == ("dead", attempts, error)
         assert (new["status"], new["attempts"], new["input_sha"], new["recovery_of"]) == ("queued", 0, sha, job)
         assert json.loads(new["manifest"])["job_id"] == new_job
         assert [tuple(row) for row in db.execute("SELECT id,event,actor FROM people_job_events WHERE job=? ORDER BY id", (job,))][: len(history)] == history

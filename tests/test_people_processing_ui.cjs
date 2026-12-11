@@ -771,6 +771,18 @@ test("only maintainers can explicitly confirm a separate infrastructure recovery
   assert.equal(all(contributor.get("rows").children[0]).some((item) => item.textContent === "Retry processing"), false);
 });
 
+test("previous jobs are expandable history without old job actions", async () => {
+  const current = { id: "current", tmdb_id: 777, status: "Processing", attempts: 1 };
+  const old = { id: "previous", tmdb_id: 777, status: "Failed", created: 1700000000 };
+  const h = harness((path) => path === "/api/people/tmdb-777/processing" ? { jobs: [current, old] } : path === "/api/people/jobs/previous/history" ? { events: [{ occurred: 1700000000, event: "lease_expired", actor: "Verified operator" }] } : { ...listed, people: [{ ...person, job: current }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Load previous jobs").events.click();
+  await all(card).find((item) => item.textContent === "Load technical events").events.click();
+  assert.ok(all(card).some((item) => item.textContent.includes("lease expired")));
+  assert.equal(all(card).filter((item) => item.textContent === "Cancel job").length, 1);
+});
+
 test("strict-source choice is reviewed server-side and changing it invalidates an earlier review", async () => {
   const h = harness((path) => path.endsWith("/review") ? reviewed : listed);
   h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
