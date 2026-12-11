@@ -286,7 +286,7 @@ events and candidate provenance remain intact. The new job has a fresh bounded
 three-attempt budget and uses the same immutable input and processing policy;
 its history links back to the original. A lease expiration alone does not prove
 an infrastructure cause. Investigate before confirming this action. Recovery is
-not available for quality results, invalid-output failures, exception jobs or an
+not available for quality results, invalid-output failures or an
 already recovered job. Claims, current inventory, queue and daily limits are
 rechecked. No QA, approval or publication step is bypassed.
 

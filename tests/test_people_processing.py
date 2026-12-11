@@ -671,6 +671,20 @@ def test_maintainer_head_chop_exception_is_revision_and_photo_bound(console, mon
         db.execute("UPDATE people_workers SET capabilities=json_insert(capabilities, '$[#]', ?) WHERE id=?", ("people-headchop-review-v1", worker.id))
     override_lease = worker.lease()
     assert override_lease["manifest"]["processing_policy"]["head_chop_override"] == {"revision": revision, "source_sha256": sha}
+    if outcome == "requires_review":
+        exception_job = worker.job
+        with store.transaction() as db:
+            db.execute("UPDATE people_jobs SET status='dead',attempts=3,error='lease_expired',token=NULL,expires=NULL WHERE id=?", (exception_job,))
+        recovered = client.post(
+            f"/api/people/jobs/{exception_job}/recover-infrastructure-failure",
+            json={"input_sha256": sha, "confirmation": "infrastructure_failure"},
+            headers=headers,
+        )
+        assert recovered.status_code == 200
+        override_lease = worker.lease()
+        assert override_lease["manifest"]["processing_policy"]["head_chop_override"] == {"revision": revision, "source_sha256": sha}
+        with store.transaction(read=True) as db:
+            assert tuple(db.execute("SELECT recovery_of,override_of FROM people_jobs WHERE id=?", (worker.job,)).fetchone()) == (exception_job, exception_job)
     allowed = evaluation(sha, accepted=True)
     allowed["reason"] = "head_chop_override"
     allowed["qa"]["head_chop"] = "failed"

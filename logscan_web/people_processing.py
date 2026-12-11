@@ -218,7 +218,6 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             and 0 < row["attempts"] <= MAX_ATTEMPTS
             and row["error"] in {"lease_expired", "timeout", "interrupted", "oom"}
             and row["result"] is None
-            and row["override_of"] is None
             and row["recovery_of"] is None,
             "recovery_of": row["recovery_of"],
             "created": row["created"],
@@ -801,7 +800,6 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 or row["result"] is not None
                 or not 0 < row["attempts"] <= MAX_ATTEMPTS
                 or row["error"] not in {"lease_expired", "timeout", "interrupted", "oom"}
-                or row["override_of"] is not None
                 or row["recovery_of"] is not None
             ):
                 raise JobError("Only a technical-failed original job without a result can be recovered.")
@@ -823,8 +821,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             recovered = uuid.uuid4().hex
             manifest["job_id"] = recovered
             db.execute(
-                "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status,recovery_of) VALUES (?,?,?,?,?,?,'queued',?)",
-                (recovered, person_id, row["owner"], encoded(manifest), row["input_sha"], time.time(), job),
+                "INSERT INTO people_jobs(id,tmdb_id,owner,manifest,input_sha,created,status,recovery_of,override_of) VALUES (?,?,?,?,?,?,'queued',?,?)",
+                (recovered, person_id, row["owner"], encoded(manifest), row["input_sha"], time.time(), job, job if row["override_of"] is not None else None),
             )
             db.execute("INSERT INTO people_job_candidates(job,ordinal,sha,source) SELECT ?,ordinal,sha,source FROM people_job_candidates WHERE job=?", (recovered, job))
             store.event(db, job, "infrastructure_recovery_requested", member["id"])
