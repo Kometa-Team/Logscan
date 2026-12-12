@@ -179,14 +179,21 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
         with store.transaction() as db:
             now = time.time()
             row = db.execute(
-                "SELECT * FROM people_publications WHERE status IN ('queued','awaiting_merge','partially_merged') OR (status='publishing' AND lease_until<=?) ORDER BY CASE WHEN status='queued' THEN 0 ELSE 1 END, created LIMIT 1",
+                "SELECT * FROM people_publications WHERE status IN ('queued','awaiting_merge','partially_merged') OR (status='publishing' AND lease_until<=?) ORDER BY CASE WHEN status='queued' THEN 0 ELSE 1 END, COALESCE(lease_until,0), created LIMIT 1",
                 (now,),
             ).fetchone()
             if not row:
                 return jsonify(publication=None)
-            job, result = checked(db, row["job"])
-            if row["revision"] != result["revision"] or row["binding"] != encoded(result["approval_binding"]):
-                raise JobError("The saved publication binding is stale.")
+            try:
+                job, result = checked(db, row["job"])
+                if row["revision"] != result["revision"] or row["binding"] != encoded(result["approval_binding"]):
+                    raise JobError("The saved publication binding is stale.")
+            except JobError as error:
+                if error.status in {429, 503}:
+                    raise
+                db.execute("UPDATE people_publications SET status='needs_attention',error='approval_integrity_failed',lease_hash=NULL,lease_until=NULL WHERE id=?", (row["id"],))
+                event(db, row["id"], "approval_integrity_failed", "publisher")
+                return jsonify(publication=None, attention="approval_integrity_failed")
             token = secrets.token_urlsafe(32)
             db.execute(
                 "UPDATE people_publications SET status='publishing',lease_hash=?,lease_until=?,attempts=attempts+1 WHERE id=?",
@@ -310,8 +317,8 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                 )
             )
             db.execute(
-                "UPDATE people_publications SET status=?,lease_hash=NULL,lease_until=NULL,error=? WHERE id=?",
-                (status, "pull_request_closed" if status == "needs_attention" else None, pub),
+                "UPDATE people_publications SET status=?,lease_hash=NULL,lease_until=?,error=? WHERE id=?",
+                (status, time.time() if status in {"awaiting_merge", "partially_merged"} else None, "pull_request_closed" if status == "needs_attention" else None, pub),
             )
             event(db, pub, "reconciled", "publisher", {"status": status})
             return jsonify(publication=projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()))

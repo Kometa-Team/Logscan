@@ -1829,6 +1829,8 @@ def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp
     assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"transparent": wrong}}, headers=leased).status_code == 409
     finished = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"transparent": merged_png}}, headers=leased)
     assert finished.status_code == 200 and finished.json["publication"]["status"] == "published"
+    assert client.get("/api/people/processing").json["people"][0]["workflow"] == "Published"
+    assert client.get("/api/people/tmdb-777/processing").json["jobs"][0]["published"] is True
     with store.transaction(read=True) as db:
         assert db.execute("SELECT COUNT(*) FROM people_result_approvals WHERE job=?", (job,)).fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM people_publications WHERE job=?", (job,)).fetchone()[0] == 1
@@ -1906,3 +1908,34 @@ def test_publication_closed_pr_requires_maintainer_retry(console, monkeypatch, t
     assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": replacement}}, headers=active).status_code == 200
     with store.transaction(read=True) as db:
         assert db.execute("SELECT COUNT(*) FROM people_publication_events WHERE publication=? AND event='receipt_recorded'", (pub,)).fetchone()[0] == 3
+
+
+def test_publication_batch_is_bounded_and_reports_each_item(console):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    assert client.post(f"/api/people/jobs/{job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers).status_code == 200
+    item = {"job_id": job, "revision": result["revision"]}
+    assert client.post("/api/people/publications", json={"jobs": [item] * 21, "confirmation": "publish"}, headers=headers).status_code == 400
+    body = {"jobs": [item, {"job_id": "missing", "revision": "a" * 64}], "confirmation": "publish"}
+    outcomes = client.post("/api/people/publications", json=body, headers=headers).json["publications"]
+    assert outcomes[0]["status"] == "queued"
+    assert outcomes[1]["job_id"] == "missing" and "error" in outcomes[1]
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_publications").fetchone()[0] == 1
+
+
+def test_publication_missing_artifact_does_not_block_queue(console, monkeypatch, tmp_path):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    assert client.post(f"/api/people/jobs/{job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers).status_code == 200
+    body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=body, headers=headers).json["publications"][0]["id"]
+    tokenfile = tmp_path / "publisher-token"
+    tokenfile.write_text("a" * 48)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    (store.root / result["outputs"]["original"]["sha256"]).unlink()
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    assert client.post("/api/people-publisher/lease", headers=auth).json == {"publication": None, "attention": "approval_integrity_failed"}
+    assert client.get(f"/api/people/jobs/{job}/publication").json["publication"]["status"] == "needs_attention"
+    assert client.post("/api/people-publisher/lease", headers=auth).json == {"publication": None}
+    assert client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).status_code == 409
