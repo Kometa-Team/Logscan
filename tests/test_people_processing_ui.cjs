@@ -571,6 +571,39 @@ test("review and submit show local accessible progress while requests are pendin
   assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Queued/);
 });
 
+test("inventory failure during submission retains the selected photo for a fresh review", async () => {
+  let reviews = 0;
+  const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/chosen.jpg", preview_url: "/photo" }] }
+    : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32), sha256: "c".repeat(64) }
+    : path.endsWith("/processing/review") ? (reviews++, reviewed)
+    : path.endsWith("/processing/submit") ? { people: [{ tmdb_id: 777, error: "Artwork verification unavailable", retry_artwork_verification: true }] }
+    : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  await h.click("review"); await h.click("submit");
+  assert.equal(h.get("count").textContent, "1 selected");
+  const retry = all(h.get("message")).find((item) => item.textContent === "Retry artwork verification");
+  assert.ok(retry); await retry.events.click();
+  assert.equal(reviews, 2);
+  const calls = h.calls.filter((item) => item.path.endsWith("/processing/review"));
+  assert.equal(JSON.parse(calls[0].options.body).stages["777"], JSON.parse(calls[1].options.body).stages["777"]);
+});
+
+test("partial submission keeps requests whose artwork verification failed", async () => {
+  const h = harness((path) => path.includes("select_all=1") ? { ids: [777, 778] }
+    : path.endsWith("/processing/review") ? { ...reviewed, people: [reviewed.people[0], { tmdb_id: 778, name: "Other", eligible: false, error: "Artwork verification unavailable", retry_artwork_verification: true }] }
+    : path.endsWith("/processing/submit") ? { people: [{ tmdb_id: 777, status: "Queued" }] }
+    : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all");
+  await h.click("review"); await h.click("submit");
+  assert.equal(h.get("count").textContent, "1 selected");
+  await all(h.get("message")).find((item) => item.textContent === "Retry artwork verification").events.click();
+  const calls = h.calls.filter((item) => item.path.endsWith("/processing/review"));
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body).ids, [778]);
+});
+
 test("failed submission clears local progress and leaves the review retryable", async () => {
   const h = harness((path) => path.endsWith("/review") ? reviewed : path.endsWith("/submit") ? Promise.reject(new Error("network lost")) : listed);
   h.ui.authorization(verified); await h.click("open"); await h.click("select-page"); await h.click("review"); await h.click("submit");

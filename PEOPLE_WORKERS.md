@@ -200,6 +200,12 @@ available. Worker-discovered TMDb candidates must pass the fenced source
 verification endpoint described below; arbitrary URLs and unverified
 substitutions remain forbidden.
 
+Selecting and staging a verified TMDb photograph does not require GitHub
+inventory to be available. Both canonical repositories are independently checked
+when reviewing and again when submitting. If verification is unavailable or
+incomplete, retry the artwork check; staged photographs remain available until
+their existing expiry. Unknown never authorizes processing or replacement.
+
 The People console can also list verified TMDb profiles for the exact claimed
 person and stage an explicitly selected profile. The server checks that its
 TMDb path belongs to that person, downloads the image itself and presents the

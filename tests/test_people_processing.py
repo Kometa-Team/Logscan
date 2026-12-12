@@ -1059,6 +1059,61 @@ def test_inventory_unknown_or_complete_cannot_admit(console, status):
     assert not checked.json["people"][0]["eligible"] and not store.status(777)
 
 
+@pytest.mark.parametrize("status", ["unknown", "present", "missing"])
+def test_selecting_photo_does_not_require_inventory_but_review_still_does(console, status):
+    app, store, availability, _ = console
+    availability["primary"]["status"] = availability["transparent"]["status"] = status
+    owner, headers = login(app, "111")
+    outsider, outsider_headers = login(app, "222")
+    path = "/api/people/tmdb-777/processing/source"
+    assert app.test_client().post(path, json={"source": "tmdb"}).status_code in {401, 403}
+    assert outsider.post(path, json={"source": "tmdb"}, headers=outsider_headers).status_code == 403
+    staged = owner.post(path, json={"source": "tmdb"}, headers=headers)
+    assert staged.status_code == 201
+    result = review(owner, headers, stages={"777": staged.json["stage_id"]}).json["people"][0]
+    assert result["eligible"] is (status == "missing")
+    if status == "unknown":
+        assert result["retry_artwork_verification"] and not store.status(777)
+    if status == "present":
+        assert "already exist" in result["error"] and not store.status(777)
+        assert (
+            owner.post("/api/people/processing/review", json={"ids": [777], "stages": {"777": staged.json["stage_id"]}, "replacement_ids": [777]}, headers=headers).status_code
+            == 403
+        )
+
+
+def test_contributor_browser_stages_before_inventory_retry_and_submits(console, monkeypatch):
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required for the browser-to-API integration test")
+    app, store, availability, _ = console
+    availability["primary"]["status"] = availability["transparent"]["status"] = "unknown"
+
+    def artwork_ready():
+        availability["primary"]["status"] = availability["transparent"]["status"] = "missing"
+        return {"ok": True}
+
+    app.add_url_rule("/__test__/artwork-ready", view_func=artwork_ready, methods=["POST"])
+    monkeypatch.setattr(people_processing, "verified_tmdb_profiles", lambda person_id: ["/verified.jpg"])
+    monkeypatch.setattr(people_processing, "verified_tmdb_profile_details", lambda person_id: [{"path": "/verified.jpg", "width": 120, "height": 180}])
+    owner, _headers = login(app, "111")
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config = {"origin": f"http://127.0.0.1:{server.server_port}", "cookie": f"session={owner.get_cookie('session').value}"}
+        completed = subprocess.run(["node", "tests/people_inventory_api_flow.cjs"], input=json.dumps(config), text=True, capture_output=True, timeout=60, check=False)
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stdout.strip() == "queued"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    with store.transaction(read=True) as db:
+        job = db.execute("SELECT * FROM people_jobs WHERE tmdb_id=777").fetchone()
+        assert job and job["status"] == "queued"
+        assert json.loads(job["manifest"])["source_provenance"]["path"] == "/verified.jpg"
+        assert not db.execute("SELECT 1 FROM people_result_approvals WHERE job=?", (job["id"],)).fetchone()
+
+
 def test_inventory_change_after_review_requires_new_review(console):
     app, store, availability, _ = console
     client, headers = login(app)
@@ -1066,6 +1121,22 @@ def test_inventory_change_after_review_requires_new_review(console):
     availability["primary"]["revision"] = "changed"
     response = submit(client, headers, checked)
     assert response.json["people"][0]["status"] == 409 and not store.status(777)
+
+
+def test_inventory_outage_at_submission_keeps_staged_photo_for_new_review(console):
+    app, store, availability, _ = console
+    owner, headers = login(app, "111")
+    stage = owner.post("/api/people/tmdb-777/processing/source", json={"source": "tmdb"}, headers=headers).json["stage_id"]
+    checked = review(owner, headers, stages={"777": stage})
+    assert checked.json["people"][0]["eligible"]
+    availability["primary"]["status"] = "unknown"
+    outcome = submit(owner, headers, checked).json["people"][0]
+    assert outcome["retry_artwork_verification"] and not store.status(777)
+    assert owner.get(f"/api/people/processing/sources/{stage}").status_code == 200
+    availability["primary"]["status"] = "missing"
+    retried = review(owner, headers, stages={"777": stage})
+    assert retried.json["people"][0]["eligible"]
+    assert submit(owner, headers, retried).json["people"][0]["status"] == "Queued"
 
 
 def test_role_revocation_and_membership_removal_block_dispatch_and_leasing(console):
