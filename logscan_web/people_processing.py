@@ -100,7 +100,7 @@ def canonical_inventory(availability, *, allow_replacement=False):
     value = {key: {field: availability.get(key, {}).get(field) for field in ("repository", "status", "revision")} for key in ("primary", "transparent")}
     if any(item["status"] not in {"present", "missing"} for item in value.values()):
         raise InventoryUnavailable(
-            "GitHub artwork verification is temporarily unavailable or incomplete. Any selected photo stays staged until it expires. Retry artwork verification before processing."
+            "GitHub artwork verification is temporarily unavailable or incomplete. Any selected photo stays staged until it expires. Retry artwork verification; if it still fails, wait a few minutes."
         )
     present = sum(item["status"] == "present" for item in value.values())
     if present == 2 and not allow_replacement:
@@ -167,7 +167,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             availability = inventory(person).get("style_availability") or {}
         except (OSError, HTTPException) as error:
             raise InventoryUnavailable(
-                "GitHub artwork verification is temporarily unavailable. Any selected photo stays staged until it expires. Retry artwork verification before processing."
+                "GitHub artwork verification is temporarily unavailable. Any selected photo stays staged until it expires. Retry artwork verification; if it still fails, wait a few minutes."
             ) from error
         return person, availability, canonical_inventory(availability, allow_replacement=allow_replacement)
 

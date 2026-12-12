@@ -205,6 +205,8 @@ inventory to be available. Both canonical repositories are independently checked
 when reviewing and again when submitting. If verification is unavailable or
 incomplete, retry the artwork check; staged photographs remain available until
 their existing expiry. Unknown never authorizes processing or replacement.
+Unsuccessful inventory lookups can be cached for five minutes; retries respect
+the existing GitHub backoff rather than forcing new requests during a cooldown.
 
 The People console can also list verified TMDb profiles for the exact claimed
 person and stage an explicitly selected profile. The server checks that its
