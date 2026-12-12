@@ -268,7 +268,7 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                     receipt["repository"] != REPOS[kind]
                     or type(pr) is not int
                     or pr < 1
-                    or receipt["state"] not in {"pr_open", "pr_closed", "merged_verified"}
+                    or receipt["state"] not in ("pr_open", "pr_closed", "merged_verified")
                     or not isinstance(path, str)
                     or not 1 <= len(path) <= 512
                     or any(ord(c) < 32 for c in path)
@@ -281,18 +281,17 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                 previous = json.loads(target["receipt"]) if target["receipt"] else None
                 if previous and (previous["repository"], previous["path"]) != (receipt["repository"], path):
                     raise JobError("The publication already has a different repository or path.")
-                if previous and previous["pr"] != pr and not (previous["state"] == "pr_closed" and receipt["state"] == "pr_open"):
+                # A closed receipt can be leased again only after a Maintainer retries.
+                if previous and previous["pr"] != pr and previous["state"] != "pr_closed":
                     raise JobError("The publication already has an active or merged PR.")
                 if target["state"] == "merged_verified" and receipt != previous:
                     raise JobError("A verified merged receipt is immutable.")
                 expected_path = f"{safe_name[:1].upper()}/Images/{safe_name}{'.jpg' if kind == 'original' else '.png'}"
                 if path != expected_path:
                     raise JobError("Receipt path does not match the approved person name.")
-                if receipt["state"] == "pr_closed" and (not previous or previous["state"] not in {"pr_open", "pr_closed"}):
-                    raise JobError("Record the open pull request before reporting closure.")
+                # The publisher may have lost the first receipt after GitHub created the PR.
+                # Accept the current verified observation without inventing an earlier open state.
                 if receipt["state"] == "merged_verified":
-                    if not previous or previous["state"] not in {"pr_open", "merged_verified"}:
-                        raise JobError("Record the publication pull request before reconciliation.")
                     if (
                         not isinstance(receipt["default_commit"], str)
                         or not GIT.fullmatch(receipt["default_commit"])
