@@ -686,9 +686,9 @@
     element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
     if (failed.some((person) => person.retry_artwork_verification)) element("message").append(button("Retry artwork verification", reviewSelected));
   }
-  async function confirmPublication(selection, title) {
+  async function confirmPublication(requestSelection, title) {
     if (!member || !maintainer) throw new Error("Maintainer access is required.");
-    const preview = await post("/api/people/publications/plan", selection);
+    const preview = await post("/api/people/publications/plan", requestSelection);
     const detail = node("div");
     for (const [kind, repo] of Object.entries(preview.repositories)) {
       detail.append(node("h3", kind === "original" ? "JPEG batches" : "PNG batches"), node("p", repo.repository));
@@ -718,7 +718,7 @@
       confirmText: "Authorize publication",
     });
     if (!confirmed) return false;
-    const result = await post("/api/people/publications/confirm", { selection, fingerprint: preview.fingerprint });
+    const result = await post("/api/people/publications/confirm", { selection: requestSelection, fingerprint: preview.fingerprint });
     element("message").textContent = result.authorized + " requests authorized across " + result.pr_count + " planned PRs.";
     return true;
   }
