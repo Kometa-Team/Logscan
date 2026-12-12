@@ -45,6 +45,9 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
             "CREATE TRIGGER IF NOT EXISTS people_publication_target_immutable BEFORE UPDATE OF publication,kind,repository,sha256 ON people_publication_targets BEGIN SELECT RAISE(ABORT, 'Publication target is immutable'); END"
         )
 
+        for table in ("people_publications", "people_publication_targets"):
+            db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_delete BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'Publication history is immutable'); END")
+
     def event(db, pub, name, actor, detail=None):
         db.execute("INSERT INTO people_publication_events VALUES (NULL,?,?,?,?,?)", (pub, time.time(), name, actor, encoded(detail or {})))
 

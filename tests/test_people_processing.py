@@ -1939,3 +1939,17 @@ def test_publication_missing_artifact_does_not_block_queue(console, monkeypatch,
     assert client.get(f"/api/people/jobs/{job}/publication").json["publication"]["status"] == "needs_attention"
     assert client.post("/api/people-publisher/lease", headers=auth).json == {"publication": None}
     assert client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).status_code == 409
+
+
+def test_publication_records_cannot_be_deleted(console):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    assert client.post(f"/api/people/jobs/{job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers).status_code == 200
+    body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=body, headers=headers).json["publications"][0]["id"]
+    for table in ("people_publications", "people_publication_targets", "people_publication_events"):
+        with pytest.raises(sqlite3.IntegrityError):
+            with store.transaction() as db:
+                db.execute(f"DELETE FROM {table}")
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_publications WHERE id=?", (pub,)).fetchone()[0] == 1
