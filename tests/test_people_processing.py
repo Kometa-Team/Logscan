@@ -1783,21 +1783,48 @@ def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp
         artifact = client.get(f"/api/people-publisher/{pub}/artifacts/{kind}", headers=leased)
         assert artifact.status_code == 200
         import hashlib
+
         assert hashlib.sha256(artifact.data).hexdigest() == result["outputs"][kind]["sha256"]
     receipts = {}
     for kind, repo, extension in (("original", "People-Images-1500", "jpg"), ("transparent", "People-Images-transparent-1500", "png")):
-        receipts[kind] = {"repository": "Kometa-Team/" + repo, "path": "V/Images/Verified Person." + extension, "pr": 10 if kind == "original" else 11, "state": "pr_open", "merge_commit": None, "merged_at": None, "default_branch": None, "default_commit": None, "sha256": None}
+        receipts[kind] = {
+            "repository": "Kometa-Team/" + repo,
+            "path": "V/Images/Verified Person." + extension,
+            "pr": 10 if kind == "original" else 11,
+            "state": "pr_open",
+            "merge_commit": None,
+            "merged_at": None,
+            "default_branch": None,
+            "default_commit": None,
+            "sha256": None,
+        }
     recorded = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": receipts}, headers=leased)
     assert recorded.status_code == 200 and recorded.json["publication"]["status"] == "awaiting_merge"
     assert client.post(f"/api/people-publisher/{pub}/heartbeat", headers=leased).status_code == 409
     lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
     leased = {**auth, "X-Publication-Lease": lease["lease"]}
-    merged = {**receipts["original"], "state": "merged_verified", "merge_commit": "c" * 40, "merged_at": "2026-12-12T12:00:00Z", "default_branch": "main", "default_commit": "a" * 40, "sha256": result["outputs"]["original"]["sha256"]}
+    merged = {
+        **receipts["original"],
+        "state": "merged_verified",
+        "merge_commit": "c" * 40,
+        "merged_at": "2026-12-12T12:00:00Z",
+        "default_branch": "main",
+        "default_commit": "a" * 40,
+        "sha256": result["outputs"]["original"]["sha256"],
+    }
     partial = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": merged}}, headers=leased)
     assert partial.status_code == 200 and partial.json["publication"]["status"] == "partially_merged"
     lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
     leased = {**auth, "X-Publication-Lease": lease["lease"]}
-    merged_png = {**receipts["transparent"], "state": "merged_verified", "merge_commit": "d" * 40, "merged_at": "2026-12-12T12:00:00Z", "default_branch": "main", "default_commit": "b" * 40, "sha256": result["outputs"]["transparent"]["sha256"]}
+    merged_png = {
+        **receipts["transparent"],
+        "state": "merged_verified",
+        "merge_commit": "d" * 40,
+        "merged_at": "2026-12-12T12:00:00Z",
+        "default_branch": "main",
+        "default_commit": "b" * 40,
+        "sha256": result["outputs"]["transparent"]["sha256"],
+    }
     wrong = {**merged_png, "sha256": "0" * 64}
     assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"transparent": wrong}}, headers=leased).status_code == 409
     finished = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"transparent": merged_png}}, headers=leased)
@@ -1805,3 +1832,77 @@ def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp
     with store.transaction(read=True) as db:
         assert db.execute("SELECT COUNT(*) FROM people_result_approvals WHERE job=?", (job,)).fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM people_publications WHERE job=?", (job,)).fetchone()[0] == 1
+
+
+def test_publication_reclaims_expired_lease_and_preserves_failure_history(console, monkeypatch, tmp_path):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    approval = {"revision": result["revision"], "approval_binding": result["approval_binding"]}
+    assert client.post(f"/api/people/jobs/{job}/approve", json=approval, headers=headers).status_code == 200
+    stale = {"jobs": [{"job_id": job, "revision": "0" * 64}], "confirmation": "publish"}
+    assert "error" in client.post("/api/people/publications", json=stale, headers=headers).json["publications"][0]
+    request_body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=request_body, headers=headers).json["publications"][0]["id"]
+    tokenfile = tmp_path / "token"
+    tokenfile.write_text("a" * 48)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    old = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    with store.transaction() as db:
+        db.execute("UPDATE people_publications SET lease_until=0 WHERE id=?", (pub,))
+    new = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    assert new["id"] == pub and new["lease"] != old["lease"]
+    old_headers = {**auth, "X-Publication-Lease": old["lease"]}
+    new_headers = {**auth, "X-Publication-Lease": new["lease"]}
+    assert client.post(f"/api/people-publisher/{pub}/heartbeat", headers=old_headers).status_code == 409
+    assert client.post(f"/api/people-publisher/{pub}/failure", json={"code": "github_unavailable"}, headers=new_headers).status_code == 200
+    assert contributor_cannot_retry(app, pub)
+    assert client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).json["publication"]["status"] == "queued"
+    with store.transaction(read=True) as db:
+        events = [row[0] for row in db.execute("SELECT event FROM people_publication_events WHERE publication=? ORDER BY id", (pub,))]
+    assert events == ["authorized", "leased", "leased", "failed", "retry_requested"]
+
+
+def contributor_cannot_retry(app, pub):
+    contributor, headers = login(app, "111")
+    return contributor.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).status_code == 403
+
+
+def test_publication_closed_pr_requires_maintainer_retry(console, monkeypatch, tmp_path):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    assert client.post(f"/api/people/jobs/{job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers).status_code == 200
+    body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=body, headers=headers).json["publications"][0]["id"]
+    tokenfile = tmp_path / "publisher-token"
+    tokenfile.write_text("a" * 48)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    active = {**auth, "X-Publication-Lease": lease["lease"]}
+    pr = {
+        "repository": "Kometa-Team/People-Images-1500",
+        "path": "V/Images/Verified Person.jpg",
+        "pr": 42,
+        "state": "pr_open",
+        "merge_commit": None,
+        "merged_at": None,
+        "default_branch": None,
+        "default_commit": None,
+        "sha256": None,
+    }
+    closed = {**pr, "state": "pr_closed"}
+    assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": closed}}, headers=active).status_code == 409
+    assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": pr}}, headers=active).status_code == 200
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    active = {**auth, "X-Publication-Lease": lease["lease"]}
+    result = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": closed}}, headers=active)
+    assert result.json["publication"]["status"] == "needs_attention"
+    assert client.post("/api/people-publisher/lease", headers=auth).json["publication"] is None
+    assert client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).status_code == 200
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    active = {**auth, "X-Publication-Lease": lease["lease"]}
+    replacement = {**pr, "pr": 43}
+    assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": replacement}}, headers=active).status_code == 200
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_publication_events WHERE publication=? AND event='receipt_recorded'", (pub,)).fetchone()[0] == 3

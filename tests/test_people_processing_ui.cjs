@@ -1025,3 +1025,21 @@ test("publication controls expose confirmation and per-repository PR status", ()
   assert.match(source, /Retry publication/);
   assert.match(source, /github\.com\/\$\{target\.repository\}\/pull/);
 });
+
+test("publication requires confirmation and submits the approved revision", async () => {
+  const job = { id: "job777", tmdb_id: 777, name: "Verified Person", status: "Completed", approved: true, result_revision: "a".repeat(64) };
+  const h = harness((path) => path === "/api/people/publications" ? { publications: [{ id: "pub1", job_id: job.id, status: "queued" }] }
+    : path.endsWith("/publication") ? { publication: { id: "pub1", status: "queued", targets: {} } }
+    : { ...listed, people: [{ ...person, workflow: "Approved / Ready to publish", job }] });
+  h.ui.authorization(verified); await h.click("open");
+  const card = h.get("rows").children[0];
+  const publish = all(card).find((item) => item.textContent === "Publish");
+  assert.ok(publish);
+  h.context.window.ConfirmDialog.show = async () => false; await publish.events.click();
+  assert.equal(h.calls.some((call) => call.path === "/api/people/publications"), false);
+  h.context.window.ConfirmDialog.show = async () => true; await publish.events.click();
+  const sent = JSON.parse(h.calls.find((call) => call.path === "/api/people/publications").options.body);
+  assert.deepEqual(sent.jobs, [{ job_id: job.id, revision: job.result_revision }]);
+  assert.equal(sent.confirmation, "publish");
+  assert.ok(all(card).some((item) => item.textContent === "Queued for publisher"));
+});

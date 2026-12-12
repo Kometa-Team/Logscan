@@ -25,13 +25,25 @@ MAX_BATCH = 20
 
 def register_publication_routes(blueprint, store, human, maintainer, verified_result):
     with store.transaction() as db:
-        db.execute("CREATE TABLE IF NOT EXISTS people_publications (id TEXT PRIMARY KEY, job TEXT UNIQUE NOT NULL, tmdb_id INTEGER NOT NULL, revision TEXT NOT NULL, binding TEXT NOT NULL, actor TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL, lease_hash TEXT, lease_until REAL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT)")
-        db.execute("CREATE TABLE IF NOT EXISTS people_publication_targets (publication TEXT NOT NULL, kind TEXT NOT NULL, repository TEXT NOT NULL, sha256 TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, PRIMARY KEY(publication,kind))")
-        db.execute("CREATE TABLE IF NOT EXISTS people_publication_events (id INTEGER PRIMARY KEY, publication TEXT NOT NULL, occurred REAL NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT NOT NULL)")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS people_publications (id TEXT PRIMARY KEY, job TEXT UNIQUE NOT NULL, tmdb_id INTEGER NOT NULL, revision TEXT NOT NULL, binding TEXT NOT NULL, actor TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL, lease_hash TEXT, lease_until REAL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS people_publication_targets (publication TEXT NOT NULL, kind TEXT NOT NULL, repository TEXT NOT NULL, sha256 TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, PRIMARY KEY(publication,kind))"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS people_publication_events (id INTEGER PRIMARY KEY, publication TEXT NOT NULL, occurred REAL NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT NOT NULL)"
+        )
         for op in ("UPDATE", "DELETE"):
-            db.execute(f"CREATE TRIGGER IF NOT EXISTS people_publication_events_no_{op.lower()} BEFORE {op} ON people_publication_events BEGIN SELECT RAISE(ABORT, 'Publication events are immutable'); END")
-        db.execute("CREATE TRIGGER IF NOT EXISTS people_publication_binding_immutable BEFORE UPDATE OF job,tmdb_id,revision,binding,actor,created ON people_publications BEGIN SELECT RAISE(ABORT, 'Publication authorization is immutable'); END")
-        db.execute("CREATE TRIGGER IF NOT EXISTS people_publication_target_immutable BEFORE UPDATE OF publication,kind,repository,sha256 ON people_publication_targets BEGIN SELECT RAISE(ABORT, 'Publication target is immutable'); END")
+            db.execute(
+                f"CREATE TRIGGER IF NOT EXISTS people_publication_events_no_{op.lower()} BEFORE {op} ON people_publication_events BEGIN SELECT RAISE(ABORT, 'Publication events are immutable'); END"
+            )
+        db.execute(
+            "CREATE TRIGGER IF NOT EXISTS people_publication_binding_immutable BEFORE UPDATE OF job,tmdb_id,revision,binding,actor,created ON people_publications BEGIN SELECT RAISE(ABORT, 'Publication authorization is immutable'); END"
+        )
+        db.execute(
+            "CREATE TRIGGER IF NOT EXISTS people_publication_target_immutable BEFORE UPDATE OF publication,kind,repository,sha256 ON people_publication_targets BEGIN SELECT RAISE(ABORT, 'Publication target is immutable'); END"
+        )
 
     def event(db, pub, name, actor, detail=None):
         db.execute("INSERT INTO people_publication_events VALUES (NULL,?,?,?,?,?)", (pub, time.time(), name, actor, encoded(detail or {})))
@@ -45,10 +57,12 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
         except (OSError, ValueError):
             raise JobError("Publisher authentication is unavailable.", 503) from None
         supplied = request.headers.get("Authorization", "")
-        if len(expected) < 32 or len(expected) > 512 or not hmac.compare_digest(supplied, "Bearer " + expected):
+        if len(expected) < 32 or len(expected) > 512 or not hmac.compare_digest(supplied.encode("utf-8"), ("Bearer " + expected).encode("utf-8")):
             raise JobError("Invalid publisher credential.", 401)
 
     def checked(db, job):
+        if not db.execute("SELECT 1 FROM people_jobs WHERE id=?", (job,)).fetchone():
+            raise JobError("The processing job no longer exists.", 404)
         row, result = verified_result(db, job)
         approval = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (job,)).fetchone()
         if not approval or approval["revision"] != result["revision"] or approval["binding"] != encoded(result["approval_binding"]):
@@ -58,7 +72,14 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
     def fenced(db, pub):
         row = db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()
         token = request.headers.get("X-Publication-Lease", "")
-        if not row or row["status"] != "publishing" or not row["lease_until"] or row["lease_until"] <= time.time() or not row["lease_hash"] or not hmac.compare_digest(row["lease_hash"], hashlib.sha256(token.encode()).hexdigest()):
+        if (
+            not row
+            or row["status"] != "publishing"
+            or not row["lease_until"]
+            or row["lease_until"] <= time.time()
+            or not row["lease_hash"]
+            or not hmac.compare_digest(row["lease_hash"], hashlib.sha256(token.encode()).hexdigest())
+        ):
             raise JobError("Publication lease is invalid or expired.", 409)
         job, result = checked(db, row["job"])
         if row["revision"] != result["revision"] or row["binding"] != encoded(result["approval_binding"]):
@@ -68,16 +89,34 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
     def projection(db, row):
         targets = {}
         for target in db.execute("SELECT * FROM people_publication_targets WHERE publication=? ORDER BY kind", (row["id"],)):
-            targets[target["kind"]] = {"repository": target["repository"], "sha256": target["sha256"], "state": target["state"], "receipt": json.loads(target["receipt"]) if target["receipt"] else None}
+            targets[target["kind"]] = {
+                "repository": target["repository"],
+                "sha256": target["sha256"],
+                "state": target["state"],
+                "receipt": json.loads(target["receipt"]) if target["receipt"] else None,
+            }
         return {"id": row["id"], "job_id": row["job"], "tmdb_id": row["tmdb_id"], "revision": row["revision"], "status": row["status"], "error": row["error"], "targets": targets}
 
     @blueprint.post("/api/people/publications")
     def authorize_publications():
         member = maintainer(mutate=True)
         value = request.get_json(silent=True)
-        if not isinstance(value, dict) or set(value) != {"jobs", "confirmation"} or value["confirmation"] != "publish" or not isinstance(value["jobs"], list) or not 1 <= len(value["jobs"]) <= MAX_BATCH:
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"jobs", "confirmation"}
+            or value["confirmation"] != "publish"
+            or not isinstance(value["jobs"], list)
+            or not 1 <= len(value["jobs"]) <= MAX_BATCH
+        ):
             raise JobError("Confirm publication of 1 to 20 approved results.", 400)
-        if any(not isinstance(item, dict) or set(item) != {"job_id", "revision"} or not isinstance(item["job_id"], str) or not isinstance(item["revision"], str) or not HEX.fullmatch(item["revision"]) for item in value["jobs"]):
+        if any(
+            not isinstance(item, dict)
+            or set(item) != {"job_id", "revision"}
+            or not isinstance(item["job_id"], str)
+            or not isinstance(item["revision"], str)
+            or not HEX.fullmatch(item["revision"])
+            for item in value["jobs"]
+        ):
             raise JobError("Provide each job and its exact reviewed revision.", 400)
         if len({item["job_id"] for item in value["jobs"]}) != len(value["jobs"]):
             raise JobError("Duplicate jobs in publication request.", 400)
@@ -97,7 +136,10 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                         outcomes.append(projection(db, existing))
                         continue
                     pub = uuid.uuid4().hex
-                    db.execute("INSERT INTO people_publications(id,job,tmdb_id,revision,binding,actor,created,status) VALUES (?,?,?,?,?,?,?,?)", (pub, row["id"], row["tmdb_id"], result["revision"], encoded(result["approval_binding"]), member["id"], time.time(), "queued"))
+                    db.execute(
+                        "INSERT INTO people_publications(id,job,tmdb_id,revision,binding,actor,created,status) VALUES (?,?,?,?,?,?,?,?)",
+                        (pub, row["id"], row["tmdb_id"], result["revision"], encoded(result["approval_binding"]), member["id"], time.time(), "queued"),
+                    )
                     for kind in KINDS:
                         db.execute("INSERT INTO people_publication_targets VALUES (?,?,?,?,?,NULL)", (pub, kind, REPOS[kind], result["outputs"][kind]["sha256"], "pending"))
                     event(db, pub, "authorized", member["id"])
@@ -136,14 +178,20 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
         publisher()
         with store.transaction() as db:
             now = time.time()
-            row = db.execute("SELECT * FROM people_publications WHERE status IN ('queued','awaiting_merge','partially_merged') OR (status='publishing' AND lease_until<=?) ORDER BY CASE WHEN status='queued' THEN 0 ELSE 1 END, created LIMIT 1", (now,)).fetchone()
+            row = db.execute(
+                "SELECT * FROM people_publications WHERE status IN ('queued','awaiting_merge','partially_merged') OR (status='publishing' AND lease_until<=?) ORDER BY CASE WHEN status='queued' THEN 0 ELSE 1 END, created LIMIT 1",
+                (now,),
+            ).fetchone()
             if not row:
                 return jsonify(publication=None)
             job, result = checked(db, row["job"])
             if row["revision"] != result["revision"] or row["binding"] != encoded(result["approval_binding"]):
                 raise JobError("The saved publication binding is stale.")
             token = secrets.token_urlsafe(32)
-            db.execute("UPDATE people_publications SET status='publishing',lease_hash=?,lease_until=?,attempts=attempts+1 WHERE id=?", (hashlib.sha256(token.encode()).hexdigest(), now + LEASE_SECONDS, row["id"]))
+            db.execute(
+                "UPDATE people_publications SET status='publishing',lease_hash=?,lease_until=?,attempts=attempts+1 WHERE id=?",
+                (hashlib.sha256(token.encode()).hexdigest(), now + LEASE_SECONDS, row["id"]),
+            )
             event(db, row["id"], "leased", "publisher")
             publication = projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (row["id"],)).fetchone())
             publication.update(name=json.loads(job["manifest"])["name"], binding=result["approval_binding"], lease=token, expires=now + LEASE_SECONDS)
@@ -193,24 +241,58 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
             if not safe_name or safe_name in {".", ".."} or any(ord(c) < 32 for c in safe_name):
                 raise JobError("The approved person name cannot safely identify a canonical path.")
             for kind, receipt in value["targets"].items():
-                if not isinstance(receipt, dict) or set(receipt) != {"repository", "path", "pr", "state", "merge_commit", "merged_at", "default_branch", "default_commit", "sha256"}:
+                if not isinstance(receipt, dict) or set(receipt) != {
+                    "repository",
+                    "path",
+                    "pr",
+                    "state",
+                    "merge_commit",
+                    "merged_at",
+                    "default_branch",
+                    "default_commit",
+                    "sha256",
+                }:
                     raise JobError("Invalid publication receipt.", 400)
                 pr, path = receipt["pr"], receipt["path"]
-                if receipt["repository"] != REPOS[kind] or type(pr) is not int or pr < 1 or receipt["state"] not in {"pr_open", "merged_verified"} or not isinstance(path, str) or not 1 <= len(path) <= 512 or any(ord(c) < 32 for c in path) or "\\" in path or any(x in {"", ".", ".."} for x in path.split("/")) or not path.endswith(".jpg" if kind == "original" else ".png"):
+                if (
+                    receipt["repository"] != REPOS[kind]
+                    or type(pr) is not int
+                    or pr < 1
+                    or receipt["state"] not in {"pr_open", "pr_closed", "merged_verified"}
+                    or not isinstance(path, str)
+                    or not 1 <= len(path) <= 512
+                    or any(ord(c) < 32 for c in path)
+                    or "\\" in path
+                    or any(x in {"", ".", ".."} for x in path.split("/"))
+                    or not path.endswith(".jpg" if kind == "original" else ".png")
+                ):
                     raise JobError("Receipt does not identify the authorized destination.", 400)
                 target = db.execute("SELECT * FROM people_publication_targets WHERE publication=? AND kind=?", (pub, kind)).fetchone()
                 previous = json.loads(target["receipt"]) if target["receipt"] else None
-                if previous and (previous["repository"], previous["path"], previous["pr"]) != (receipt["repository"], path, pr):
-                    raise JobError("The publication already has a different PR or path.")
+                if previous and (previous["repository"], previous["path"]) != (receipt["repository"], path):
+                    raise JobError("The publication already has a different repository or path.")
+                if previous and previous["pr"] != pr and not (previous["state"] == "pr_closed" and receipt["state"] == "pr_open"):
+                    raise JobError("The publication already has an active or merged PR.")
                 if target["state"] == "merged_verified" and receipt != previous:
                     raise JobError("A verified merged receipt is immutable.")
                 expected_path = f"{safe_name[:1].upper()}/Images/{safe_name}{'.jpg' if kind == 'original' else '.png'}"
                 if path != expected_path:
                     raise JobError("Receipt path does not match the approved person name.")
+                if receipt["state"] == "pr_closed" and (not previous or previous["state"] not in {"pr_open", "pr_closed"}):
+                    raise JobError("Record the open pull request before reporting closure.")
                 if receipt["state"] == "merged_verified":
                     if not previous or previous["state"] not in {"pr_open", "merged_verified"}:
                         raise JobError("Record the publication pull request before reconciliation.")
-                    if not isinstance(receipt["default_commit"], str) or not GIT.fullmatch(receipt["default_commit"]) or receipt["sha256"] != result["outputs"][kind]["sha256"] or not isinstance(receipt["merge_commit"], str) or not GIT.fullmatch(receipt["merge_commit"]) or not isinstance(receipt["merged_at"], str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", receipt["merged_at"]) or receipt["default_branch"] != "main":
+                    if (
+                        not isinstance(receipt["default_commit"], str)
+                        or not GIT.fullmatch(receipt["default_commit"])
+                        or receipt["sha256"] != result["outputs"][kind]["sha256"]
+                        or not isinstance(receipt["merge_commit"], str)
+                        or not GIT.fullmatch(receipt["merge_commit"])
+                        or not isinstance(receipt["merged_at"], str)
+                        or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", receipt["merged_at"])
+                        or receipt["default_branch"] != "main"
+                    ):
                         raise JobError("A merged PR and the exact approved default-branch artifact must be verified.")
                 elif any(receipt[field] is not None for field in ("merge_commit", "merged_at", "default_branch", "default_commit", "sha256")):
                     raise JobError("An open PR cannot claim default-branch verification.")
@@ -218,7 +300,18 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                     db.execute("UPDATE people_publication_targets SET state=?,receipt=? WHERE publication=? AND kind=?", (receipt["state"], encoded(receipt), pub, kind))
                     event(db, pub, "receipt_recorded", "publisher", {"kind": kind, "receipt": receipt})
             states = [item[0] for item in db.execute("SELECT state FROM people_publication_targets WHERE publication=?", (pub,))]
-            status = "published" if states.count("merged_verified") == 2 else "partially_merged" if "merged_verified" in states else "awaiting_merge" if states.count("pr_open") == 2 else "queued"
-            db.execute("UPDATE people_publications SET status=?,lease_hash=NULL,lease_until=NULL,error=NULL WHERE id=?", (status, pub))
+            status = (
+                "needs_attention"
+                if "pr_closed" in states
+                else (
+                    "published"
+                    if states.count("merged_verified") == 2
+                    else "partially_merged" if "merged_verified" in states else "awaiting_merge" if states.count("pr_open") == 2 else "queued"
+                )
+            )
+            db.execute(
+                "UPDATE people_publications SET status=?,lease_hash=NULL,lease_until=NULL,error=? WHERE id=?",
+                (status, "pull_request_closed" if status == "needs_attention" else None, pub),
+            )
             event(db, pub, "reconciled", "publisher", {"status": status})
             return jsonify(publication=projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()))

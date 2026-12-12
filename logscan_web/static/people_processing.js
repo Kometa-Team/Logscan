@@ -384,13 +384,15 @@
       area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? "Approved and ready for a Maintainer to authorize publication." : "Completed, not approved; awaiting Maintainer review."));
       if (job.approved && !job.approval_integrity_failed) {
         const publication = node("div"); publication.setAttribute("aria-live", "polite");
+        const publicationLabels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
+        if (job.publication_status) publication.append(node("p", publicationLabels[job.publication_status] || "Publication status unavailable"));
         const showPublication = async () => {
           const data = await api(`/api/people/jobs/${job.id}/publication`);
           publication.replaceChildren();
           if (!data.publication) { publication.append(node("p", "Ready to publish. A Maintainer must authorize publication.")); return; }
           const value = data.publication;
-          const labels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
-          publication.append(node("p", labels[value.status] || "Publication status unavailable"));
+
+          publication.append(node("p", publicationLabels[value.status] || "Publication status unavailable"));
           if (value.error) publication.append(node("p", `Publisher needs attention: ${value.error}. A Maintainer can retry.`));
           for (const [kind, target] of Object.entries(value.targets)) {
             if (!target.receipt?.pr) continue;
@@ -403,7 +405,7 @@
             await post(`/api/people/publications/${value.id}/retry`, { confirmation: "retry" }); await showPublication();
           }));
         };
-        if (maintainer) area.append(button("Publish", async () => {
+        if (maintainer && !job.publication_status) area.append(button("Publish", async () => {
           if (!await window.ConfirmDialog.show({ title: "Publish artwork", message: "Create reviewable GitHub pull requests for the approved JPEG and PNG? They will not be merged automatically.", confirmText: "Publish" })) return;
           const data = await post("/api/people/publications", { jobs: [{ job_id: job.id, revision: job.result_revision }], confirmation: "publish" });
           const error = data.publications[0]?.error; if (error) throw new Error(error); await showPublication();
@@ -508,7 +510,7 @@
   function workflowStepper(person) {
     const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"]];
     const state = person.workflow || "Unclaimed";
-    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Failed / Needs attention": 4 }[state] ?? 0;
+    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Publishing": 7, "PRs awaiting merge": 7, "Partially merged": 7, "Published": 7, "Failed / Needs attention": 4 }[state] ?? 0;
     const blocked = ["Requires QA intervention", "Failed / Needs attention"].includes(state);
     const steps = node("ol", undefined, "processing-workflow");
     phases.forEach(([label, role], position) => {
@@ -517,7 +519,7 @@
       if (position === index) item.setAttribute("aria-current", "step");
       steps.append(item);
     });
-    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "A Maintainer can authorize publication.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
+    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "A Maintainer can authorize publication.", "Publishing": "Wait for the publisher.", "PRs awaiting merge": "Review both GitHub pull requests.", "Partially merged": "Review the remaining GitHub pull request.", "Published": "Both repository images are published.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
     const section = node("section", undefined, "processing-workflow-section");
     section.setAttribute("aria-label", "People workflow"); section.append(steps, node("p", `Next: ${next[state] || "Review this request."}`));
     return section;
