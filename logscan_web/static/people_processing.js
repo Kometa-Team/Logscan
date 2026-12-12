@@ -476,7 +476,7 @@
     }
   }
   function workflowStepper(person) {
-    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Ready to process", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"]];
+    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"]];
     const state = person.workflow || "Unclaimed";
     const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Failed / Needs attention": 4 }[state] ?? 0;
     const blocked = ["Requires QA intervention", "Failed / Needs attention"].includes(state);
@@ -510,7 +510,7 @@
       const status = current?.status === "Requires review" ? (maintainer ? "Needs photo review" : "Awaiting Maintainer decision") : current?.status === "Processing" || current?.status === "Queued" ? "Processing" : current?.status === "Failed" ? "Choose another photo or retry processing" : current?.status || "Not queued";
       card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${status}` : ""}`));
       if (maintainer && !individual) card.append(workflowStepper(person));
-      card.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "Canonical artwork must be checked before processing; a claim does not authorize replacement."));
+      card.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "You can select a photo now. Both repositories must be checked before processing; a claim does not authorize replacement."));
       if (!person.claimant) card.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
         const result = await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {});
@@ -527,10 +527,11 @@
         const existing = node("section");
         const progress = node("span", "", "processing-action-progress");
         progress.setAttribute("role", "status"); progress.setAttribute("aria-live", "polite");
-        card.append(button("Review existing artwork", async () => {
+        const artworkButton = button("Review existing artwork", async () => {
           progress.dataset.loading = "true"; progress.textContent = "Checking existing artwork…";
           try {
           const data = await api(`/api/people/tmdb-${person.tmdb_id}/processing/artwork`);
+          artworkButton.textContent = data.classification === "unknown" ? "Retry artwork verification" : "Review existing artwork";
           existing.replaceChildren(node("p", data.classification === "existing" ? "Both canonical images already exist. They remain unchanged until a later authorized publication." : data.classification === "partial" ? "One canonical image is missing. Missing-output-only processing is not supported by this worker yet; the existing image will not be regenerated." : data.classification === "missing" ? "Both canonical images are missing; ordinary processing may be reviewed." : "Canonical inventory is unverified; processing is blocked until verified."));
           for (const [kind, label] of [["primary", "Original JPEG"], ["transparent", "Transparent PNG"]]) {
             const source = data.styles[kind];
@@ -542,8 +543,13 @@
             replacements.add(person.tmdb_id); selected.add([person.tmdb_id]); invalidate(); count(); sync();
             existing.append(node("p", "Replacement selected. Review sources before submitting; publication is separate."));
           }));
+          } catch (error) {
+            artworkButton.textContent = "Retry artwork verification";
+            existing.replaceChildren(node("p", "Artwork verification could not complete. Retry when the service is available."));
+            throw error;
           } finally { progress.dataset.loading = "false"; progress.textContent = ""; }
-        }), progress, existing);
+        });
+        card.append(artworkButton, progress, existing);
       }
       if (maintainer || individual) {
         card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
@@ -615,7 +621,10 @@
           else if (person.colour_hint === "colour_detected") card.append(node("p", "Colour detected in the source; worker quality checks still apply."));
           card.append(node("p", person.processing_mode === "strict_source" ? "Only this photograph will be used." : "If needed, another verified TMDb photograph may be used."));
           const details = node("details"); details.append(node("summary", "Technical details"), node("code", person.sha256), node("p", `Original JPEG: ${person.inventory.primary.status} · Transparent PNG: ${person.inventory.transparent.status}`), node("p", person.tmdb_path || "Source path not recorded")); card.append(details);
-        } else card.append(node("p", `Not eligible: ${person.error}`));
+        } else {
+          card.append(node("p", `Not eligible: ${person.error}`));
+          if (person.retry_artwork_verification) card.append(button("Retry artwork verification", reviewSelected));
+        }
         container.append(card);
       });
     }
@@ -634,8 +643,12 @@
       element("message").textContent = results.map((person) => `${person.name || names.get(person.tmdb_id) || "Person"} · TMDb ${person.tmdb_id}: ${person.error || person.status}`).join(" · ");
     }
     const report = element("message").textContent;
-    invalidate(); selected.clear(); replacements.clear(); await load();
+    const failed = [...results.filter((person) => person.error), ...reviews.flatMap((review) => review.people.filter((person) => !person.eligible))];
+    invalidate(); selected.clear(); selected.add(failed.map((person) => person.tmdb_id));
+    for (const person of results) if (!person.error) replacements.delete(person.tmdb_id);
+    await load();
     element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
+    if (failed.some((person) => person.retry_artwork_verification)) element("message").append(button("Retry artwork verification", reviewSelected));
   }
   async function reviewSelectedResults() {
     if (!maintainer) throw new Error("Maintainer access is required.");

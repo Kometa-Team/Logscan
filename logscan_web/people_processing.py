@@ -8,6 +8,7 @@ import json
 import re
 import time
 import uuid
+from http.client import HTTPException
 from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -91,13 +92,19 @@ def tmdb_origin(path):
     return "tmdb:" + path if isinstance(path, str) and tmdb_image_path("https://image.tmdb.org/t/p/original" + path) == path else "tmdb"
 
 
+class InventoryUnavailable(JobError):
+    """Canonical artwork could not be independently verified."""
+
+
 def canonical_inventory(availability, *, allow_replacement=False):
     value = {key: {field: availability.get(key, {}).get(field) for field in ("repository", "status", "revision")} for key in ("primary", "transparent")}
     if any(item["status"] not in {"present", "missing"} for item in value.values()):
-        raise JobError("Both canonical inventories must be verified; Unknown does not mean Missing.")
+        raise InventoryUnavailable(
+            "GitHub artwork verification is temporarily unavailable or incomplete. Any selected photo stays staged until it expires. Retry artwork verification; if it still fails, wait a few minutes."
+        )
     present = sum(item["status"] == "present" for item in value.values())
     if present == 2 and not allow_replacement:
-        raise JobError("Both canonical outputs already exist. Review existing artwork and explicitly authorize replacement.")
+        raise JobError("Both canonical outputs already exist. Ask a Maintainer to review the artwork and explicitly authorize replacement.")
     if present == 1:
         raise JobError("One canonical output already exists. Missing-output-only processing is not supported by the current worker; no existing artwork will be regenerated.")
     return value
@@ -148,11 +155,20 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             raise JobError("The canonical request is absent.")
         return {"id": owner[0], "name": owner[1]}
 
-    def verified(person_id, *, allow_replacement=False):
+    def verified_person(person_id):
         person, status = verify_person(person_id)
         if not person or person.get("id") != person_id:
             raise JobError("TMDb identity could not be independently verified.", status if status >= 400 else 409)
-        availability = inventory(person)["style_availability"]
+        return person
+
+    def verified(person_id, *, allow_replacement=False):
+        person = verified_person(person_id)
+        try:
+            availability = inventory(person).get("style_availability") or {}
+        except (OSError, HTTPException) as error:
+            raise InventoryUnavailable(
+                "GitHub artwork verification is temporarily unavailable. Any selected photo stays staged until it expires. Retry artwork verification; if it still fails, wait a few minutes."
+            ) from error
         return person, availability, canonical_inventory(availability, allow_replacement=allow_replacement)
 
     def verified_job_inventory(row):
@@ -496,7 +512,10 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         person, status = verify_person(person_id)
         if not person or person.get("id") != person_id:
             raise JobError("TMDb identity could not be independently verified.", status if status >= 400 else 409)
-        availability = inventory(person)["style_availability"]
+        try:
+            availability = inventory(person).get("style_availability") or {}
+        except (OSError, HTTPException):
+            availability = {}
         styles = {}
         for kind in ("primary", "transparent"):
             item = availability.get(kind, {})
@@ -541,7 +560,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
     def stage_source(person_id):
         member = human(mutate=True)
         person_owner(person_id, member)
-        person, _availability, _identity = verified(person_id, allow_replacement=bool(member.get("maintainer")))
+        person = verified_person(person_id)
         value = request.get_json(silent=True) if request.is_json else None
         if not isinstance(value, dict) or set(value) not in ({"source"}, {"source", "path"}) or value.get("source") != "tmdb":
             raise JobError("Only photographs imported from TMDb are accepted. Add a photo on TMDb first.", 400)
@@ -660,7 +679,10 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     }
                 )
             except JobError as error:
-                public.append({"tmdb_id": person_id, "name": saved_names.get(person_id) or f"TMDb {person_id}", "eligible": False, "error": str(error), "status": error.status})
+                failure = {"tmdb_id": person_id, "name": saved_names.get(person_id) or f"TMDb {person_id}", "eligible": False, "error": str(error), "status": error.status}
+                if isinstance(error, InventoryUnavailable):
+                    failure["retry_artwork_verification"] = True
+                public.append(failure)
         review_id = uuid.uuid4().hex
         with store.transaction() as db:
             db.execute("INSERT INTO people_processing_reviews VALUES (?,?,?,?)", (review_id, member["id"], time.time() + REVIEW_SECONDS, encoded(items)))
@@ -739,6 +761,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     store.event(db, job, "reviewed_batch_admitted", member["id"])
             except JobError as error:
                 outcome = {"tmdb_id": person_id, "error": str(error), "status": error.status}
+                if isinstance(error, InventoryUnavailable):
+                    outcome["retry_artwork_verification"] = True
                 with store.transaction() as db:
                     db.execute("INSERT OR IGNORE INTO people_processing_batch_items VALUES (?,?,?)", (batch, person_id, encoded(outcome)))
                     outcome = json.loads(db.execute("SELECT outcome FROM people_processing_batch_items WHERE batch=? AND tmdb_id=?", (batch, person_id)).fetchone()[0])
@@ -878,7 +902,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             origin = (source or {}).get("provenance") or {}
             if origin.get("kind") != "tmdb" or origin.get("tmdb_id") != row["tmdb_id"] or not origin.get("path"):
                 raise JobError("The saved photo lacks verified TMDb provenance. Choose another current TMDb photo for processing.")
-        person, _availability, _replacement = verified_job_inventory(row)
+        person = verified_person(row["tmdb_id"])
         require_tmdb_source(row["tmdb_id"], person, {"origin": "tmdb", "tmdb_path": origin["path"]})
         data = store.blob(value["sha256"])
         stage_id, expires = stage(row["tmdb_id"], member, data, tmdb_origin(origin["path"]))
