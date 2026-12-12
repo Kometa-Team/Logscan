@@ -262,6 +262,10 @@ def test_existing_artwork_requires_explicit_maintainer_replacement(console):
         == 200
     )
     assert maintainer.get(f"/api/people/jobs/{worker.job}/publication-ready").json["replacement"]
+    publication = maintainer.post("/api/people/publications", json={"jobs": [{"job_id": worker.job, "revision": result["revision"]}], "confirmation": "publish"}, headers=headers)
+    assert "requires explicit replacement authorization" in publication.json["publications"][0]["error"]
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_publications WHERE job=?", (worker.job,)).fetchone()[0] == 0
 
 
 def test_partial_artwork_is_identified_and_not_regenerated(console):
@@ -1754,3 +1758,308 @@ def test_unclaimed_count_uses_full_matching_inventory_not_current_page_or_claim_
     assert unclaimed["counts"]["Unclaimed"] == 31 and unclaimed["counts"]["all"] == 32
     filtered = client.get("/api/people/processing?claim=claimed&q=Person+80").json
     assert filtered["counts"]["Unclaimed"] == 10 and filtered["total"] == 0
+
+
+@pytest.mark.parametrize("record_original_open", [True, False])
+def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp_path, record_original_open):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    approval = {"revision": result["revision"], "approval_binding": result["approval_binding"]}
+    request_body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    denied = client.post("/api/people/publications", json=request_body, headers=headers)
+    assert "not approved" in denied.json["publications"][0]["error"]
+    assert client.post(f"/api/people/jobs/{job}/approve", json=approval, headers=headers).status_code == 200
+    contributor, contributor_headers = login(app, "111")
+    assert contributor.post("/api/people/publications", json=request_body, headers=contributor_headers).status_code == 403
+    assert client.post("/api/people/publications", json=request_body).status_code == 403
+    first = client.post("/api/people/publications", json=request_body, headers=headers)
+    assert first.status_code == 200 and first.json["publications"][0]["status"] == "queued"
+    pub = first.json["publications"][0]["id"]
+    assert client.post("/api/people/publications", json=request_body, headers=headers).json["publications"][0]["id"] == pub
+    assert client.post(f"/api/people/jobs/{job}/reject", json={"revision": result["revision"]}, headers=headers).status_code == 409
+    tokenfile = tmp_path / "publisher-token"
+    tokenfile.write_text("test-credential-" + "x" * 40)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    assert client.post("/api/people-publisher/lease").status_code == 401
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    assert lease["id"] == pub and lease["binding"] == result["approval_binding"]
+    assert client.get(f"/api/people-publisher/{pub}/artifacts/original", headers=auth).status_code == 409
+    leased = {**auth, "X-Publication-Lease": lease["lease"]}
+    for kind in ("original", "transparent"):
+        artifact = client.get(f"/api/people-publisher/{pub}/artifacts/{kind}", headers=leased)
+        assert artifact.status_code == 200
+        import hashlib
+
+        assert hashlib.sha256(artifact.data).hexdigest() == result["outputs"][kind]["sha256"]
+    receipts = {}
+    for kind, repo, extension in (("original", "People-Images-1500", "jpg"), ("transparent", "People-Images-transparent-1500", "png")):
+        receipts[kind] = {
+            "repository": "Kometa-Team/" + repo,
+            "path": "V/Images/Verified Person." + extension,
+            "pr": 10 if kind == "original" else 11,
+            "state": "pr_open",
+            "merge_commit": None,
+            "merged_at": None,
+            "default_branch": None,
+            "default_commit": None,
+            "sha256": None,
+        }
+    first_receipts = receipts if record_original_open else {"transparent": receipts["transparent"]}
+    recorded = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": first_receipts}, headers=leased)
+    assert recorded.status_code == 200
+    assert recorded.json["publication"]["status"] == ("awaiting_merge" if record_original_open else "queued")
+    assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": first_receipts}, headers=leased).status_code == 409
+    assert client.post(f"/api/people-publisher/{pub}/heartbeat", headers=leased).status_code == 409
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    leased = {**auth, "X-Publication-Lease": lease["lease"]}
+    merged = {
+        **receipts["original"],
+        "state": "merged_verified",
+        "merge_commit": "c" * 40,
+        "merged_at": "2026-12-12T12:00:00Z",
+        "default_branch": "main",
+        "default_commit": "a" * 40,
+        "sha256": result["outputs"]["original"]["sha256"],
+    }
+    bad_first = {**merged, "sha256": "0" * 64}
+    assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": bad_first}}, headers=leased).status_code == 409
+    partial = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": merged}}, headers=leased)
+    assert partial.status_code == 200 and partial.json["publication"]["status"] == "partially_merged"
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    leased = {**auth, "X-Publication-Lease": lease["lease"]}
+    mismatched = {**merged, "pr": 99}
+    assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": mismatched}}, headers=leased).status_code == 409
+    merged_png = {
+        **receipts["transparent"],
+        "state": "merged_verified",
+        "merge_commit": "d" * 40,
+        "merged_at": "2026-12-12T12:00:00Z",
+        "default_branch": "main",
+        "default_commit": "b" * 40,
+        "sha256": result["outputs"]["transparent"]["sha256"],
+    }
+    wrong = {**merged_png, "sha256": "0" * 64}
+    assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"transparent": wrong}}, headers=leased).status_code == 409
+    finished = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"transparent": merged_png}}, headers=leased)
+    assert finished.status_code == 200 and finished.json["publication"]["status"] == "published"
+    assert client.get("/api/people/processing").json["people"][0]["workflow"] == "Published"
+    assert client.get("/api/people/tmdb-777/processing").json["jobs"][0]["published"] is True
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_result_approvals WHERE job=?", (job,)).fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM people_publications WHERE job=?", (job,)).fetchone()[0] == 1
+
+
+def test_publication_reclaims_expired_lease_and_preserves_failure_history(console, monkeypatch, tmp_path):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    approval = {"revision": result["revision"], "approval_binding": result["approval_binding"]}
+    assert client.post(f"/api/people/jobs/{job}/approve", json=approval, headers=headers).status_code == 200
+    stale = {"jobs": [{"job_id": job, "revision": "0" * 64}], "confirmation": "publish"}
+    assert "error" in client.post("/api/people/publications", json=stale, headers=headers).json["publications"][0]
+    request_body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=request_body, headers=headers).json["publications"][0]["id"]
+    tokenfile = tmp_path / "token"
+    tokenfile.write_text("a" * 48)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    old = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    with store.transaction() as db:
+        db.execute("UPDATE people_publications SET lease_until=0 WHERE id=?", (pub,))
+    new = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    assert new["id"] == pub and new["lease"] != old["lease"]
+    old_headers = {**auth, "X-Publication-Lease": old["lease"]}
+    new_headers = {**auth, "X-Publication-Lease": new["lease"]}
+    assert client.post(f"/api/people-publisher/{pub}/heartbeat", headers=old_headers).status_code == 409
+    assert client.post(f"/api/people-publisher/{pub}/failure", json={"code": "github_unavailable"}, headers=new_headers).status_code == 200
+    assert contributor_cannot_retry(app, pub)
+    assert client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).json["publication"]["status"] == "queued"
+    with store.transaction(read=True) as db:
+        events = [row[0] for row in db.execute("SELECT event FROM people_publication_events WHERE publication=? ORDER BY id", (pub,))]
+    assert events == ["authorized", "leased", "leased", "failed", "retry_requested"]
+
+
+def contributor_cannot_retry(app, pub):
+    contributor, headers = login(app, "111")
+    return contributor.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).status_code == 403
+
+
+@pytest.mark.parametrize("record_open", [True, False])
+def test_publication_closed_pr_requires_maintainer_retry(console, monkeypatch, tmp_path, record_open):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    assert client.post(f"/api/people/jobs/{job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers).status_code == 200
+    body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=body, headers=headers).json["publications"][0]["id"]
+    tokenfile = tmp_path / "publisher-token"
+    tokenfile.write_text("a" * 48)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    active = {**auth, "X-Publication-Lease": lease["lease"]}
+    pr = {
+        "repository": "Kometa-Team/People-Images-1500",
+        "path": "V/Images/Verified Person.jpg",
+        "pr": 42,
+        "state": "pr_open",
+        "merge_commit": None,
+        "merged_at": None,
+        "default_branch": None,
+        "default_commit": None,
+        "sha256": None,
+    }
+    closed = {**pr, "state": "pr_closed"}
+    if record_open:
+        assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": pr}}, headers=active).status_code == 200
+        lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+        active = {**auth, "X-Publication-Lease": lease["lease"]}
+    result = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": closed}}, headers=active)
+    assert result.json["publication"]["status"] == "needs_attention"
+    assert client.post("/api/people-publisher/lease", headers=auth).json["publication"] is None
+    assert client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).status_code == 200
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    active = {**auth, "X-Publication-Lease": lease["lease"]}
+    replacement = {**pr, "pr": 43}
+    assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": replacement}}, headers=active).status_code == 200
+    with store.transaction(read=True) as db:
+        rows = db.execute("SELECT detail FROM people_publication_events WHERE publication=? AND event='receipt_recorded' ORDER BY id", (pub,)).fetchall()
+        assert [(json.loads(row[0])["receipt"]["pr"], json.loads(row[0])["receipt"]["state"]) for row in rows] == ([(42, "pr_open")] if record_open else []) + [
+            (42, "pr_closed"),
+            (43, "pr_open"),
+        ]
+
+
+def test_publication_batch_is_bounded_and_reports_each_item(console):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    assert client.post(f"/api/people/jobs/{job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers).status_code == 200
+    item = {"job_id": job, "revision": result["revision"]}
+    assert client.post("/api/people/publications", json={"jobs": [item] * 21, "confirmation": "publish"}, headers=headers).status_code == 400
+    body = {"jobs": [item, {"job_id": "missing", "revision": "a" * 64}], "confirmation": "publish"}
+    outcomes = client.post("/api/people/publications", json=body, headers=headers).json["publications"]
+    assert outcomes[0]["status"] == "queued"
+    assert outcomes[1]["job_id"] == "missing" and "error" in outcomes[1]
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_publications").fetchone()[0] == 1
+
+
+def test_publication_missing_artifact_does_not_block_queue(console, monkeypatch, tmp_path):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    assert client.post(f"/api/people/jobs/{job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers).status_code == 200
+    body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=body, headers=headers).json["publications"][0]["id"]
+    tokenfile = tmp_path / "publisher-token"
+    tokenfile.write_text("a" * 48)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    (store.root / result["outputs"]["original"]["sha256"]).unlink()
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    assert client.post("/api/people-publisher/lease", headers=auth).json == {"publication": None, "attention": "approval_integrity_failed"}
+    assert client.get(f"/api/people/jobs/{job}/publication").json["publication"]["status"] == "needs_attention"
+    assert client.post("/api/people-publisher/lease", headers=auth).json == {"publication": None}
+    assert client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).status_code == 409
+
+
+@pytest.mark.parametrize("change", ["newer_job", "substituted_artifact"])
+def test_publication_revalidates_approval_after_leasing(console, monkeypatch, tmp_path, change):
+    _, store, availability, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    approved = {"revision": result["revision"], "approval_binding": result["approval_binding"]}
+    assert client.post(f"/api/people/jobs/{job}/approve", json=approved, headers=headers).status_code == 200
+    body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=body, headers=headers).json["publications"][0]["id"]
+    tokenfile = tmp_path / "token"
+    tokenfile.write_text("a" * 48)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    active = {**auth, "X-Publication-Lease": lease["lease"]}
+    if change == "newer_job":
+        newer, created = store.admit({"id": 777, "name": "Verified Person"}, {"id": "111"}, image_bytes(color="red"), availability)
+        assert created and newer != job
+    else:
+        (store.root / result["outputs"]["original"]["sha256"]).write_bytes(image_bytes("original", color="red"))
+    routes = f"/api/people-publisher/{pub}"
+    assert client.post(routes + "/heartbeat", headers=active).status_code == 409
+    assert client.get(routes + "/artifacts/original", headers=active).status_code == 409
+    receipt = {
+        "repository": "Kometa-Team/People-Images-1500",
+        "path": "V/Images/Verified Person.jpg",
+        "pr": 1,
+        "state": "merged_verified",
+        "merge_commit": "c" * 40,
+        "merged_at": "2026-12-12T12:00:00Z",
+        "default_branch": "main",
+        "default_commit": "a" * 40,
+        "sha256": result["outputs"]["original"]["sha256"],
+    }
+    assert client.post(routes + "/receipts", json={"targets": {"original": receipt}}, headers=active).status_code == 409
+    with store.transaction() as db:
+        db.execute("UPDATE people_publications SET lease_until=0 WHERE id=?", (pub,))
+    assert client.post("/api/people-publisher/lease", headers=auth).json == {"publication": None, "attention": "approval_integrity_failed"}
+    status = client.get(f"/api/people/jobs/{job}/publication").json["publication"]
+    assert status["status"] == "needs_attention"
+    assert all(target["receipt"] is None for target in status["targets"].values())
+
+
+def test_publication_records_cannot_be_deleted(console):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    assert client.post(f"/api/people/jobs/{job}/approve", json={"revision": result["revision"], "approval_binding": result["approval_binding"]}, headers=headers).status_code == 200
+    body = {"jobs": [{"job_id": job, "revision": result["revision"]}], "confirmation": "publish"}
+    pub = client.post("/api/people/publications", json=body, headers=headers).json["publications"][0]["id"]
+    for table in ("people_publications", "people_publication_targets", "people_publication_events"):
+        with pytest.raises(sqlite3.IntegrityError):
+            with store.transaction() as db:
+                db.execute(f"DELETE FROM {table}")
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_publications WHERE id=?", (pub,)).fetchone()[0] == 1
+
+
+def test_automatic_publication_plan_splits_each_repository_independently(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    completed = [(job, result)]
+    app.config["TEST_TMDB_NAMES"] = {778: "Second Person", 779: "Third Person"}
+    for person in (778, 779):
+        add_person(store, person)
+        assert submit(client, headers, review(client, headers, ids=(person,))).status_code == 200
+        worker = FakeWorker(app, store)
+        worker.lease()
+        assert worker.result().status_code == 200
+        completed.append((worker.job, client.get(f"/api/people/jobs/{worker.job}/review").json))
+
+    for jid, approval in completed:
+        body = {"revision": approval["revision"], "approval_binding": approval["approval_binding"]}
+        assert client.post(f"/api/people/jobs/{jid}/approve", json=body, headers=headers).status_code == 200
+
+    sizes = sorted(result["outputs"][kind]["bytes"] for kind in ("original", "transparent"))
+    cap = max(3 * sizes[0], 2 * sizes[1])
+    assert cap < 3 * sizes[1]
+    monkeypatch.setenv("PEOPLE_PUBLICATION_BATCH_BYTES", str(cap))
+    preview = client.post("/api/people/publications/plan", json={"all": True}, headers=headers)
+    assert preview.status_code == 200
+    assert preview.json["eligible"] == 3, preview.json
+    assert preview.json["pr_count"] == 3
+    assert sorted(len(repo["batches"]) for repo in preview.json["repositories"].values()) == [1, 2]
+    assert all(batch["bytes"] <= cap for repo in preview.json["repositories"].values() for batch in repo["batches"])
+    with store.transaction(read=True) as db:
+        assert not db.execute("SELECT 1 FROM people_publications").fetchone()
+    confirmation = {"selection": {"all": True}, "fingerprint": preview.json["fingerprint"]}
+    wrong = {**confirmation, "fingerprint": "0" * 64}
+    assert client.post("/api/people/publications/confirm", json=wrong, headers=headers).status_code == 409
+    first = client.post("/api/people/publications/confirm", json=confirmation, headers=headers)
+    assert first.status_code == 200 and first.json["authorized"] == 3 and first.json["pr_count"] == 3
+    assert client.post("/api/people/publications/confirm", json=confirmation, headers=headers).json == first.json
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT count(*) FROM people_publications").fetchone()[0] == 3
+        assert db.execute("SELECT count(*) FROM people_publication_batch_members").fetchone()[0] == 6
+
+
+def test_automatic_batch_file_cap_handles_a_267_person_selection():
+    from logscan_web.people_publication_batch import MAX_BYTES, MAX_FILES, partition
+
+    items = [{"job_id": str(index), "path": f"A/Images/Person {index}.jpg", "bytes": 100_000} for index in range(267)]
+    result = partition(items, MAX_FILES, MAX_BYTES)
+    assert [len(group) for group in result] == [100, 100, 67]
+    assert result == partition(reversed(items), MAX_FILES, MAX_BYTES)

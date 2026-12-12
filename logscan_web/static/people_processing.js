@@ -6,12 +6,12 @@
     for (let index = 0; index < values.length; index += size) result.push(values.slice(index, index + size));
     return result;
   }
-  function selection() {
+  function selection(currentLimit = () => limit) {
     const values = new Set();
     return {
       add(ids) {
         const combined = new Set([...values, ...ids]);
-        if (combined.size > limit) throw new Error(`Select at most ${limit} requests. Narrow the filter first.`);
+        if (combined.size > currentLimit()) throw new Error(`Select at most ${currentLimit()} requests. Narrow the filter first.`);
         combined.forEach((id) => values.add(id));
       },
       toggle(id, checked) { if (checked) this.add([id]); else values.delete(id); },
@@ -34,7 +34,7 @@
   let busy = false;
   let generation = 0;
   let authorizationEpoch = 0;
-  const selected = selection();
+  const selected = selection(() => maintainer && element("status").value === "Approved / Ready to publish" ? 2000 : limit);
   let pendingOwnership = null;
   const stages = new Map();
   const sourceModes = new Map();
@@ -160,7 +160,14 @@
     element("options").hidden = !maintainer && !individual;
     element("review").hidden = !maintainer && !individual;
     element("review-results").hidden = !maintainer || Boolean(individual);
-    element("review-results").disabled = busy || !member || !selected.ids().length;
+    element("publish-selected").hidden = !maintainer || Boolean(individual);
+    element("publish-selected").disabled = busy || !member || !selected.ids().length;
+    for (const id of ["publish-all", "publication-batches"]) {
+      element(id).hidden = !maintainer || Boolean(individual);
+      element(id).disabled = busy || !member;
+    }
+    if (!maintainer || individual) element("batch-progress").hidden = true;
+    element("review-results").disabled = busy || !member || !selected.ids().length || selected.ids().length > limit;
     element("approve-reviewed").hidden = !maintainer;
     element("approve-reviewed").disabled = busy || !member || !markedResults.size;
     element("controls").disabled = busy || !member;
@@ -168,6 +175,7 @@
     element("prev").disabled = busy || !member || Boolean(individual) || page <= 1;
     element("next").disabled = busy || !member || Boolean(individual) || page >= totalPages;
     ["review", "select-page", "select-all", "clear", "refresh", "claim-selected", "unclaim-selected"].forEach((id) => { element(id).disabled = busy || !member; });
+    if (selected.ids().length > limit) for (const id of ["review", "claim-selected", "unclaim-selected"]) element(id).disabled = true;
     element("refresh").disabled ||= manualRefreshPending;
     ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = Boolean(individual); element(id).disabled ||= !selected.ids().length; });
     const pendingSelection = selected.ids().some((id) => galleries.get(id)?.staging);
@@ -379,7 +387,35 @@
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
     }));
     if (job.status === "Completed") {
-      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? "Approved and ready to publish. Publication is not yet implemented." : "Completed, not approved; awaiting Maintainer review."));
+      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? (job.publication_status ? "Approved artwork: publication progress is shown below." : "Approved and ready for a Maintainer to authorize publication.") : "Completed, not approved; awaiting Maintainer review."));
+      if (job.approved && !job.approval_integrity_failed) {
+        const publication = node("div"); publication.setAttribute("aria-live", "polite");
+        const publicationLabels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
+        if (job.publication_status) publication.append(node("p", publicationLabels[job.publication_status] || "Publication status unavailable"));
+        const showPublication = async () => {
+          const data = await api(`/api/people/jobs/${job.id}/publication`);
+          publication.replaceChildren();
+          if (!data.publication) { publication.append(node("p", "Ready to publish. A Maintainer must authorize publication.")); return; }
+          const value = data.publication;
+
+          publication.append(node("p", publicationLabels[value.status] || "Publication status unavailable"));
+          if (value.error) publication.append(node("p", `Publisher needs attention: ${value.error}. A Maintainer can retry.`));
+          for (const [kind, target] of Object.entries(value.targets)) {
+            if (!target.receipt?.pr) continue;
+            const link = node("a", `${outputLabel(kind)} pull request #${target.receipt.pr}`);
+            link.href = `https://github.com/${target.repository}/pull/${target.receipt.pr}`;
+            link.target = "_blank"; link.rel = "noopener noreferrer"; publication.append(link);
+          }
+          if (maintainer && value.status === "needs_attention") publication.append(button("Retry publication", async () => {
+            if (!await window.ConfirmDialog.show({ title: "Retry publication", message: "Retry this approved publication? Existing PRs and receipts will be retained.", confirmText: "Retry" })) return;
+            await post(`/api/people/publications/${value.id}/retry`, { confirmation: "retry" }); await showPublication();
+          }));
+        };
+        if (maintainer && !job.publication_status) area.append(button("Publish", async () => {
+          if (await confirmPublication({ jobs: [{ job_id: job.id, revision: job.result_revision }] }, "Publish artwork")) await showPublication();
+        }));
+        area.append(button("Show publication status", showPublication), publication);
+      }
       if (!job.rejected) area.append(button("Reject result and choose another photo", async () => {
         if (!await window.ConfirmDialog.show({ title: "Reject result", message: "Reject this exact result so you can select another TMDb photograph? The result and its evidence will be kept; no new job is submitted yet.", confirmText: "Reject result" })) return;
         await post(`/api/people/jobs/${job.id}/reject`, { revision: job.result_revision }); invalidate(); await load();
@@ -425,7 +461,7 @@
             : "Quality checks did not pass; no defective output was selected. Choose another photo or ask a Maintainer to review the failure; alternative discovery may be incomplete.";
         evidence.append(node("p", explanation), node("p", "Worker QA is evidence for review, never Maintainer approval or publication."));
         if (data.replacement) evidence.append(node("p", "Replacement review: both existing canonical images remain unchanged until a later publication decision."));
-        if (data.approved) evidence.append(node("p", `Approved by ${data.approval?.name || "Maintainer"}. Ready to publish; publication is not yet implemented.`));
+        if (data.approved) evidence.append(node("p", `Approved by ${data.approval?.name || "Maintainer"}. A separate publication authorization is required.`));
         else if (data.approval_recorded) evidence.append(node("p", "The saved approval is not ready to publish because its artifacts could not be verified."));
         const outputs = node("div", undefined, "processing-output-grid");
         for (const kind of ["original", "transparent"]) outputs.append(outputPreview(job, kind, data.outputs[kind]));
@@ -476,9 +512,9 @@
     }
   }
   function workflowStepper(person) {
-    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"]];
+    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"], ["Published", "GitHub"]];
     const state = person.workflow || "Unclaimed";
-    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Failed / Needs attention": 4 }[state] ?? 0;
+    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Publishing": 7, "PRs awaiting merge": 7, "Partially merged": 7, "Published": 8, "Failed / Needs attention": 4 }[state] ?? 0;
     const blocked = ["Requires QA intervention", "Failed / Needs attention"].includes(state);
     const steps = node("ol", undefined, "processing-workflow");
     phases.forEach(([label, role], position) => {
@@ -487,7 +523,7 @@
       if (position === index) item.setAttribute("aria-current", "step");
       steps.append(item);
     });
-    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "Approved; publication is not yet implemented.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
+    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "A Maintainer can authorize publication.", "Publishing": "Wait for the publisher.", "PRs awaiting merge": "Review both GitHub pull requests.", "Partially merged": "Review the remaining GitHub pull request.", "Published": "Both repository images are published.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
     const section = node("section", undefined, "processing-workflow-section");
     section.setAttribute("aria-label", "People workflow"); section.append(steps, node("p", `Next: ${next[state] || "Review this request."}`));
     return section;
@@ -650,6 +686,76 @@
     element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
     if (failed.some((person) => person.retry_artwork_verification)) element("message").append(button("Retry artwork verification", reviewSelected));
   }
+  async function confirmPublication(requestSelection, title) {
+    if (!member || !maintainer) throw new Error("Maintainer access is required.");
+    const preview = await post("/api/people/publications/plan", requestSelection);
+    const detail = node("div");
+    for (const [kind, repo] of Object.entries(preview.repositories)) {
+      detail.append(node("h3", kind === "original" ? "JPEG batches" : "PNG batches"), node("p", repo.repository));
+      for (const [index, batch] of repo.batches.entries()) {
+        const files = node("details");
+        files.append(node("summary", "PR " + (index + 1) + " · " + batch.files + " files · " + batch.bytes.toLocaleString() + " bytes"));
+        const names = node("ul");
+        for (const path of batch.paths) names.append(node("li", path));
+        files.append(names);
+        detail.append(files);
+      }
+    }
+    if (preview.exclusions.length) {
+      const excluded = node("details");
+      excluded.append(node("summary", preview.exclusions.length + " excluded"));
+      const reasons = node("ul");
+      for (const item of preview.exclusions) reasons.append(node("li", (item.name || item.job_id) + " · " + item.reason));
+      excluded.append(reasons);
+      detail.append(excluded);
+    }
+    if (!preview.eligible) {
+      await window.ConfirmDialog.show({ title, message: "No requests are eligible for publication.", confirmText: "Done", detail });
+      return false;
+    }
+    const confirmed = await window.ConfirmDialog.show({
+      title, detail, message: preview.eligible + " approved requests · " + preview.pr_count + " planned artwork PRs. The publisher checks both destinations before opening PRs.",
+      confirmText: "Authorize publication",
+    });
+    if (!confirmed) return false;
+    const result = await post("/api/people/publications/confirm", { selection: requestSelection, fingerprint: preview.fingerprint });
+    element("message").textContent = result.authorized + " requests authorized across " + result.pr_count + " planned PRs.";
+    return true;
+  }
+  async function showPublicationBatches() {
+    const { batches } = await api("/api/people/publications/batches");
+    const section = element("batch-progress");
+    const labels = { queued: "Queued", publishing: "Publishing", watching: "Awaiting merge", closed: "PR closed", done: "Verified", split: "Replanned", attention: "Needs attention" };
+    section.replaceChildren(node("h3", "Publication batches"));
+    if (!batches.length) section.append(node("p", "No publication batches yet."));
+    for (const batch of batches) {
+      const row = node("p", batch.repository + " · " + (labels[batch.status] || batch.status) + " · " + batch.verified + "/" + batch.people + " verified");
+      if (batch.pr) {
+        const link = node("a", " PR #" + batch.pr);
+        link.href = "https://github.com/" + batch.repository + "/pull/" + batch.pr;
+        link.target = "_blank"; link.rel = "noopener noreferrer";
+        row.append(link);
+      }
+      section.append(row);
+      if (batch.issues?.length) {
+        const details = node("details");
+        details.append(node("summary", batch.issues.length + " need attention"));
+        const issues = node("ul");
+        for (const issue of batch.issues) issues.append(node("li", issue.path + " · " + issue.code));
+        details.append(issues);
+        section.append(details);
+      }
+    }
+    section.hidden = false;
+  }
+  async function publishSelected() {
+    const ids = selected.ids();
+    if (!ids.length) throw new Error("Select approved requests first.");
+    if (await confirmPublication({ person_ids: ids.map(Number) }, "Publish selected artwork")) await showPublicationBatches();
+  }
+  async function publishAllEligible() {
+    if (await confirmPublication({ all: true }, "Publish all eligible artwork")) await showPublicationBatches();
+  }
   async function reviewSelectedResults() {
     if (!maintainer) throw new Error("Maintainer access is required.");
     const ids = selected.ids();
@@ -764,6 +870,9 @@
     }, description);
   }
   element("review").addEventListener("click", () => runWithProgress(reviewSelected, "review-progress", "Reviewing selected requests…"));
+  element("publish-selected").addEventListener("click", () => run(publishSelected, "Planning publication…"));
+  element("publish-all").addEventListener("click", () => run(publishAllEligible, "Planning publication…"));
+  element("publication-batches").addEventListener("click", () => run(showPublicationBatches, "Loading publication batches…"));
   element("review-results").addEventListener("click", () => runWithProgress(reviewSelectedResults, "results-progress", "Loading selected results…"));
   element("approve-reviewed").addEventListener("click", () => runWithProgress(approveMarkedResults, "approval-progress", "Approving marked results…"));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });

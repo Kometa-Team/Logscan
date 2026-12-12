@@ -45,10 +45,14 @@
     <button id="processing-clear" type="button" class="secondary-button">Clear selection</button>
     <button id="processing-claim-selected" type="button" class="secondary-button">Claim selected</button>
     <button id="processing-unclaim-selected" type="button" class="secondary-button">Unclaim selected</button>
+    <button id="processing-publish-selected" type="button" class="secondary-button">Publish selected</button>
+    <button id="processing-publish-all" type="button" class="secondary-button">Publish all eligible</button>
+    <button id="processing-publication-batches" type="button" class="secondary-button">Show publication batches</button>
     <button id="processing-review-results" type="button" class="secondary-button">Review selected results</button>
     <span id="processing-results-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
     <output id="processing-count" aria-live="polite">0 selected</output>
   </div>
+  <section id="processing-batch-progress" aria-label="Publication batch progress" aria-live="polite" hidden></section>
   <div id="processing-rows" class="processing-rows"></div>
   <section id="processing-results-panel" aria-labelledby="processing-results-title" hidden>
     <h3 id="processing-results-title">Review processed artwork</h3>
