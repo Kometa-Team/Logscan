@@ -679,16 +679,10 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     }
                 )
             except JobError as error:
-                public.append(
-                    {
-                        "tmdb_id": person_id,
-                        "name": saved_names.get(person_id) or f"TMDb {person_id}",
-                        "eligible": False,
-                        "error": str(error),
-                        "status": error.status,
-                        "retry_artwork_verification": isinstance(error, InventoryUnavailable),
-                    }
-                )
+                failure = {"tmdb_id": person_id, "name": saved_names.get(person_id) or f"TMDb {person_id}", "eligible": False, "error": str(error), "status": error.status}
+                if isinstance(error, InventoryUnavailable):
+                    failure["retry_artwork_verification"] = True
+                public.append(failure)
         review_id = uuid.uuid4().hex
         with store.transaction() as db:
             db.execute("INSERT INTO people_processing_reviews VALUES (?,?,?,?)", (review_id, member["id"], time.time() + REVIEW_SECONDS, encoded(items)))
@@ -766,7 +760,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     db.execute("INSERT INTO people_processing_batch_items VALUES (?,?,?)", (batch, person_id, encoded(outcome)))
                     store.event(db, job, "reviewed_batch_admitted", member["id"])
             except JobError as error:
-                outcome = {"tmdb_id": person_id, "error": str(error), "status": error.status, "retry_artwork_verification": isinstance(error, InventoryUnavailable)}
+                outcome = {"tmdb_id": person_id, "error": str(error), "status": error.status}
+                if isinstance(error, InventoryUnavailable):
+                    outcome["retry_artwork_verification"] = True
                 with store.transaction() as db:
                     db.execute("INSERT OR IGNORE INTO people_processing_batch_items VALUES (?,?,?)", (batch, person_id, encoded(outcome)))
                     outcome = json.loads(db.execute("SELECT outcome FROM people_processing_batch_items WHERE batch=? AND tmdb_id=?", (batch, person_id)).fetchone()[0])
