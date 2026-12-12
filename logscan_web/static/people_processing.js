@@ -160,6 +160,8 @@
     element("options").hidden = !maintainer && !individual;
     element("review").hidden = !maintainer && !individual;
     element("review-results").hidden = !maintainer || Boolean(individual);
+    element("publish-selected").hidden = !maintainer || Boolean(individual);
+    element("publish-selected").disabled = busy || !member || !selected.ids().length;
     element("review-results").disabled = busy || !member || !selected.ids().length;
     element("approve-reviewed").hidden = !maintainer;
     element("approve-reviewed").disabled = busy || !member || !markedResults.size;
@@ -379,7 +381,35 @@
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
     }));
     if (job.status === "Completed") {
-      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? "Approved and ready to publish. Publication is not yet implemented." : "Completed, not approved; awaiting Maintainer review."));
+      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? "Approved and ready for a Maintainer to authorize publication." : "Completed, not approved; awaiting Maintainer review."));
+      if (job.approved && !job.approval_integrity_failed) {
+        const publication = node("div"); publication.setAttribute("aria-live", "polite");
+        const showPublication = async () => {
+          const data = await api(`/api/people/jobs/${job.id}/publication`);
+          publication.replaceChildren();
+          if (!data.publication) { publication.append(node("p", "Ready to publish. A Maintainer must authorize publication.")); return; }
+          const value = data.publication;
+          const labels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
+          publication.append(node("p", labels[value.status] || "Publication status unavailable"));
+          if (value.error) publication.append(node("p", `Publisher needs attention: ${value.error}. A Maintainer can retry.`));
+          for (const [kind, target] of Object.entries(value.targets)) {
+            if (!target.receipt?.pr) continue;
+            const link = node("a", `${outputLabel(kind)} pull request #${target.receipt.pr}`);
+            link.href = `https://github.com/${target.repository}/pull/${target.receipt.pr}`;
+            link.target = "_blank"; link.rel = "noopener noreferrer"; publication.append(link);
+          }
+          if (maintainer && value.status === "needs_attention") publication.append(button("Retry publication", async () => {
+            if (!await window.ConfirmDialog.show({ title: "Retry publication", message: "Retry this approved publication? Existing PRs and receipts will be retained.", confirmText: "Retry" })) return;
+            await post(`/api/people/publications/${value.id}/retry`, { confirmation: "retry" }); await showPublication();
+          }));
+        };
+        if (maintainer) area.append(button("Publish", async () => {
+          if (!await window.ConfirmDialog.show({ title: "Publish artwork", message: "Create reviewable GitHub pull requests for the approved JPEG and PNG? They will not be merged automatically.", confirmText: "Publish" })) return;
+          const data = await post("/api/people/publications", { jobs: [{ job_id: job.id, revision: job.result_revision }], confirmation: "publish" });
+          const error = data.publications[0]?.error; if (error) throw new Error(error); await showPublication();
+        }));
+        area.append(button("Show publication status", showPublication), publication);
+      }
       if (!job.rejected) area.append(button("Reject result and choose another photo", async () => {
         if (!await window.ConfirmDialog.show({ title: "Reject result", message: "Reject this exact result so you can select another TMDb photograph? The result and its evidence will be kept; no new job is submitted yet.", confirmText: "Reject result" })) return;
         await post(`/api/people/jobs/${job.id}/reject`, { revision: job.result_revision }); invalidate(); await load();
@@ -425,7 +455,7 @@
             : "Quality checks did not pass; no defective output was selected. Choose another photo or ask a Maintainer to review the failure; alternative discovery may be incomplete.";
         evidence.append(node("p", explanation), node("p", "Worker QA is evidence for review, never Maintainer approval or publication."));
         if (data.replacement) evidence.append(node("p", "Replacement review: both existing canonical images remain unchanged until a later publication decision."));
-        if (data.approved) evidence.append(node("p", `Approved by ${data.approval?.name || "Maintainer"}. Ready to publish; publication is not yet implemented.`));
+        if (data.approved) evidence.append(node("p", `Approved by ${data.approval?.name || "Maintainer"}. A separate publication authorization is required.`));
         else if (data.approval_recorded) evidence.append(node("p", "The saved approval is not ready to publish because its artifacts could not be verified."));
         const outputs = node("div", undefined, "processing-output-grid");
         for (const kind of ["original", "transparent"]) outputs.append(outputPreview(job, kind, data.outputs[kind]));
@@ -487,7 +517,7 @@
       if (position === index) item.setAttribute("aria-current", "step");
       steps.append(item);
     });
-    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "Approved; publication is not yet implemented.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
+    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "A Maintainer can authorize publication.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
     const section = node("section", undefined, "processing-workflow-section");
     section.setAttribute("aria-label", "People workflow"); section.append(steps, node("p", `Next: ${next[state] || "Review this request."}`));
     return section;
@@ -650,6 +680,26 @@
     element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
     if (failed.some((person) => person.retry_artwork_verification)) element("message").append(button("Retry artwork verification", reviewSelected));
   }
+  async function publishSelected() {
+    if (!member || !maintainer) throw new Error("Maintainer access is required.");
+    const ids = selected.ids();
+    if (!ids.length) throw new Error("Select approved requests first.");
+    if (!await window.ConfirmDialog.show({ title: "Publish selected artwork", message: `Authorize GitHub PRs for up to ${ids.length} selected approved results? Results will not be merged automatically.`, confirmText: "Publish selected" })) return;
+    const items = []; const messages = [];
+    for (const id of ids) {
+      try {
+        const response = await api(`/api/people/tmdb-${id}/processing`);
+        const job = response.jobs?.[0];
+        if (!job?.approved || job.rejected || !job.result_revision) { messages.push(`${job?.name || `TMDb ${id}`}: not an approved result`); continue; }
+        items.push({ job_id: job.id, revision: job.result_revision, name: job.name || `TMDb ${id}` });
+      } catch (error) { messages.push(`TMDb ${id}: ${error.message}`); }
+    }
+    for (const batch of chunks(items, 20)) {
+      const response = await post("/api/people/publications", { jobs: batch.map(({job_id, revision}) => ({job_id, revision})), confirmation: "publish" });
+      for (const result of response.publications) messages.push(`${batch.find((item) => item.job_id === result.job_id)?.name || result.job_id}: ${result.error || "publication requested"}`);
+    }
+    element("message").textContent = messages.join(" · ");
+  }
   async function reviewSelectedResults() {
     if (!maintainer) throw new Error("Maintainer access is required.");
     const ids = selected.ids();
@@ -764,6 +814,7 @@
     }, description);
   }
   element("review").addEventListener("click", () => runWithProgress(reviewSelected, "review-progress", "Reviewing selected requests…"));
+  element("publish-selected").addEventListener("click", () => run(() => publishSelected(), "Requesting publication…"));
   element("review-results").addEventListener("click", () => runWithProgress(reviewSelectedResults, "results-progress", "Loading selected results…"));
   element("approve-reviewed").addEventListener("click", () => runWithProgress(approveMarkedResults, "approval-progress", "Approving marked results…"));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });

@@ -987,6 +987,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             latest = db.execute("SELECT id FROM people_jobs WHERE tmdb_id=? ORDER BY created DESC,rowid DESC LIMIT 1", (row["tmdb_id"],)).fetchone()
             if not latest or latest[0] != job:
                 raise JobError("A newer job exists. Review the latest result instead.")
+            if db.execute("SELECT 1 FROM people_publications WHERE job=?", (job,)).fetchone():
+                raise JobError("This result has a publication request. Resolve publication before changing the approved result.")
             prior = db.execute("SELECT revision FROM people_result_rejections WHERE job=?", (job,)).fetchone()
             if prior and prior[0] != value["revision"]:
                 raise JobError("This rejection is bound to a different result revision.")
@@ -1031,6 +1033,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             if verify_images and validate_image(data, kind) != outputs[kind]:
                 raise JobError("An output artifact failed integrity verification.")
         return row, result
+
+    from .people_publication import register_publication_routes
+    register_publication_routes(blueprint, store, human, maintainer, verified_approval_result)
 
     @blueprint.post("/api/people/jobs/<job>/approve")
     def approve_processing_result(job):

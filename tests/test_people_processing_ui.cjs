@@ -1014,3 +1014,14 @@ test("status summaries toggle off and All requests clears Unclaimed without clea
   assert.equal(h.get("unclaimed")["aria-pressed"], "false");
   assert.match(h.calls.at(-1).path, /q=Fina&claim=all&status=all/);
 });
+
+test("publication controls expose confirmation and per-repository PR status", () => {
+  const template = readFileSync("logscan_web/templates/_people_processing.html", "utf8");
+  assert.match(template, /id="processing-publish-selected"/);
+  assert.match(source, /title: "Publish artwork"/);
+  assert.match(source, /title: "Publish selected artwork"/);
+  assert.match(source, /PRs awaiting merge/);
+  assert.match(source, /Partially merged/);
+  assert.match(source, /Retry publication/);
+  assert.match(source, /github\.com\/\$\{target\.repository\}\/pull/);
+});
