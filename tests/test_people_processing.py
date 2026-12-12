@@ -2014,3 +2014,52 @@ def test_publication_records_cannot_be_deleted(console):
                 db.execute(f"DELETE FROM {table}")
     with store.transaction(read=True) as db:
         assert db.execute("SELECT COUNT(*) FROM people_publications WHERE id=?", (pub,)).fetchone()[0] == 1
+
+
+def test_automatic_publication_plan_splits_each_repository_independently(console, monkeypatch):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    completed = [(job, result)]
+    app.config["TEST_TMDB_NAMES"] = {778: "Second Person", 779: "Third Person"}
+    for person in (778, 779):
+        add_person(store, person)
+        assert submit(client, headers, review(client, headers, ids=(person,))).status_code == 200
+        worker = FakeWorker(app, store)
+        worker.lease()
+        assert worker.result().status_code == 200
+        completed.append((worker.job, client.get(f"/api/people/jobs/{worker.job}/review").json))
+
+    for jid, approval in completed:
+        body = {"revision": approval["revision"], "approval_binding": approval["approval_binding"]}
+        assert client.post(f"/api/people/jobs/{jid}/approve", json=body, headers=headers).status_code == 200
+
+    sizes = sorted(result["outputs"][kind]["bytes"] for kind in ("original", "transparent"))
+    cap = max(3 * sizes[0], 2 * sizes[1])
+    assert cap < 3 * sizes[1]
+    monkeypatch.setenv("PEOPLE_PUBLICATION_BATCH_BYTES", str(cap))
+    preview = client.post("/api/people/publications/plan", json={"all": True}, headers=headers)
+    assert preview.status_code == 200
+    assert preview.json["eligible"] == 3, preview.json
+    assert preview.json["pr_count"] == 3
+    assert sorted(len(repo["batches"]) for repo in preview.json["repositories"].values()) == [1, 2]
+    assert all(batch["bytes"] <= cap for repo in preview.json["repositories"].values() for batch in repo["batches"])
+    with store.transaction(read=True) as db:
+        assert not db.execute("SELECT 1 FROM people_publications").fetchone()
+    confirmation = {"selection": {"all": True}, "fingerprint": preview.json["fingerprint"]}
+    wrong = {**confirmation, "fingerprint": "0" * 64}
+    assert client.post("/api/people/publications/confirm", json=wrong, headers=headers).status_code == 409
+    first = client.post("/api/people/publications/confirm", json=confirmation, headers=headers)
+    assert first.status_code == 200 and first.json["authorized"] == 3 and first.json["pr_count"] == 3
+    assert client.post("/api/people/publications/confirm", json=confirmation, headers=headers).json == first.json
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT count(*) FROM people_publications").fetchone()[0] == 3
+        assert db.execute("SELECT count(*) FROM people_publication_batch_members").fetchone()[0] == 6
+
+
+def test_automatic_batch_file_cap_handles_a_267_person_selection():
+    from logscan_web.people_publication_batch import MAX_BYTES, MAX_FILES, partition
+
+    items = [{"job_id": str(index), "path": f"A/Images/Person {index}.jpg", "bytes": 100_000} for index in range(267)]
+    result = partition(items, MAX_FILES, MAX_BYTES)
+    assert [len(group) for group in result] == [100, 100, 67]
+    assert result == partition(reversed(items), MAX_FILES, MAX_BYTES)

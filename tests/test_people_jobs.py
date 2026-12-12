@@ -46,7 +46,14 @@ def service(tmp_path, monkeypatch):
     app.register_blueprint(
         create_people_jobs_blueprint(
             tmp_path,
-            lambda person_id: ({"id": person_id, "name": "Verified Person", "profile_path": app.config.get("TEST_TMDB_PROFILE", "/verified.jpg")}, 200),
+            lambda person_id: (
+                {
+                    "id": person_id,
+                    "name": app.config.get("TEST_TMDB_NAMES", {}).get(person_id, "Verified Person"),
+                    "profile_path": app.config.get("TEST_TMDB_PROFILE", "/verified.jpg"),
+                },
+                200,
+            ),
             lambda person: {"style_availability": availability},
         )
     )

@@ -1,5 +1,5 @@
 window.ConfirmDialog = {
-  show({ title = "Confirm action", message, confirmText = "Confirm" }) {
+  show({ title = "Confirm action", message, detail, confirmText = "Confirm" }) {
     return new Promise((resolve) => {
       const dialog = document.createElement("dialog");
       dialog.className = "confirm-dialog";
@@ -24,7 +24,9 @@ window.ConfirmDialog = {
       dialog.addEventListener("cancel", (event) => { event.preventDefault(); dialog.close("cancel"); });
       dialog.addEventListener("close", () => { const approved = dialog.returnValue === "confirm"; dialog.remove(); resolve(approved); });
       actions.append(cancel, confirm);
-      content.append(heading, copy, actions);
+      content.append(heading, copy);
+      if (detail) content.append(detail);
+      content.append(actions);
       dialog.append(content);
       document.body.append(dialog);
       dialog.showModal();

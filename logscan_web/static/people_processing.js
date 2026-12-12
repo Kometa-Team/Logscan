@@ -6,12 +6,12 @@
     for (let index = 0; index < values.length; index += size) result.push(values.slice(index, index + size));
     return result;
   }
-  function selection() {
+  function selection(currentLimit = () => limit) {
     const values = new Set();
     return {
       add(ids) {
         const combined = new Set([...values, ...ids]);
-        if (combined.size > limit) throw new Error(`Select at most ${limit} requests. Narrow the filter first.`);
+        if (combined.size > currentLimit()) throw new Error(`Select at most ${currentLimit()} requests. Narrow the filter first.`);
         combined.forEach((id) => values.add(id));
       },
       toggle(id, checked) { if (checked) this.add([id]); else values.delete(id); },
@@ -34,7 +34,7 @@
   let busy = false;
   let generation = 0;
   let authorizationEpoch = 0;
-  const selected = selection();
+  const selected = selection(() => maintainer && element("status").value === "Approved / Ready to publish" ? 2000 : limit);
   let pendingOwnership = null;
   const stages = new Map();
   const sourceModes = new Map();
@@ -162,7 +162,12 @@
     element("review-results").hidden = !maintainer || Boolean(individual);
     element("publish-selected").hidden = !maintainer || Boolean(individual);
     element("publish-selected").disabled = busy || !member || !selected.ids().length;
-    element("review-results").disabled = busy || !member || !selected.ids().length;
+    for (const id of ["publish-all", "publication-batches"]) {
+      element(id).hidden = !maintainer || Boolean(individual);
+      element(id).disabled = busy || !member;
+    }
+    if (!maintainer || individual) element("batch-progress").hidden = true;
+    element("review-results").disabled = busy || !member || !selected.ids().length || selected.ids().length > limit;
     element("approve-reviewed").hidden = !maintainer;
     element("approve-reviewed").disabled = busy || !member || !markedResults.size;
     element("controls").disabled = busy || !member;
@@ -170,6 +175,7 @@
     element("prev").disabled = busy || !member || Boolean(individual) || page <= 1;
     element("next").disabled = busy || !member || Boolean(individual) || page >= totalPages;
     ["review", "select-page", "select-all", "clear", "refresh", "claim-selected", "unclaim-selected"].forEach((id) => { element(id).disabled = busy || !member; });
+    if (selected.ids().length > limit) for (const id of ["review", "claim-selected", "unclaim-selected"]) element(id).disabled = true;
     element("refresh").disabled ||= manualRefreshPending;
     ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = Boolean(individual); element(id).disabled ||= !selected.ids().length; });
     const pendingSelection = selected.ids().some((id) => galleries.get(id)?.staging);
@@ -406,9 +412,7 @@
           }));
         };
         if (maintainer && !job.publication_status) area.append(button("Publish", async () => {
-          if (!await window.ConfirmDialog.show({ title: "Publish artwork", message: "Create reviewable GitHub pull requests for the approved JPEG and PNG? They will not be merged automatically.", confirmText: "Publish" })) return;
-          const data = await post("/api/people/publications", { jobs: [{ job_id: job.id, revision: job.result_revision }], confirmation: "publish" });
-          const error = data.publications[0]?.error; if (error) throw new Error(error); await showPublication();
+          if (await confirmPublication({ jobs: [{ job_id: job.id, revision: job.result_revision }] }, "Publish artwork")) await showPublication();
         }));
         area.append(button("Show publication status", showPublication), publication);
       }
@@ -682,25 +686,75 @@
     element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
     if (failed.some((person) => person.retry_artwork_verification)) element("message").append(button("Retry artwork verification", reviewSelected));
   }
-  async function publishSelected() {
+  async function confirmPublication(selection, title) {
     if (!member || !maintainer) throw new Error("Maintainer access is required.");
+    const preview = await post("/api/people/publications/plan", selection);
+    const detail = node("div");
+    for (const [kind, repo] of Object.entries(preview.repositories)) {
+      detail.append(node("h3", kind === "original" ? "JPEG batches" : "PNG batches"), node("p", repo.repository));
+      for (const [index, batch] of repo.batches.entries()) {
+        const files = node("details");
+        files.append(node("summary", "PR " + (index + 1) + " · " + batch.files + " files · " + batch.bytes.toLocaleString() + " bytes"));
+        const names = node("ul");
+        for (const path of batch.paths) names.append(node("li", path));
+        files.append(names);
+        detail.append(files);
+      }
+    }
+    if (preview.exclusions.length) {
+      const excluded = node("details");
+      excluded.append(node("summary", preview.exclusions.length + " excluded"));
+      const reasons = node("ul");
+      for (const item of preview.exclusions) reasons.append(node("li", (item.name || item.job_id) + " · " + item.reason));
+      excluded.append(reasons);
+      detail.append(excluded);
+    }
+    if (!preview.eligible) {
+      await window.ConfirmDialog.show({ title, message: "No requests are eligible for publication.", confirmText: "Done", detail });
+      return false;
+    }
+    const confirmed = await window.ConfirmDialog.show({
+      title, detail, message: preview.eligible + " approved requests · " + preview.pr_count + " planned artwork PRs. The publisher checks both destinations before opening PRs.",
+      confirmText: "Authorize publication",
+    });
+    if (!confirmed) return false;
+    const result = await post("/api/people/publications/confirm", { selection, fingerprint: preview.fingerprint });
+    element("message").textContent = result.authorized + " requests authorized across " + result.pr_count + " planned PRs.";
+    return true;
+  }
+  async function showPublicationBatches() {
+    const { batches } = await api("/api/people/publications/batches");
+    const section = element("batch-progress");
+    const labels = { queued: "Queued", publishing: "Publishing", watching: "Awaiting merge", closed: "PR closed", done: "Verified", split: "Replanned", attention: "Needs attention" };
+    section.replaceChildren(node("h3", "Publication batches"));
+    if (!batches.length) section.append(node("p", "No publication batches yet."));
+    for (const batch of batches) {
+      const row = node("p", batch.repository + " · " + (labels[batch.status] || batch.status) + " · " + batch.verified + "/" + batch.people + " verified");
+      if (batch.pr) {
+        const link = node("a", " PR #" + batch.pr);
+        link.href = "https://github.com/" + batch.repository + "/pull/" + batch.pr;
+        link.target = "_blank"; link.rel = "noopener noreferrer";
+        row.append(link);
+      }
+      section.append(row);
+      if (batch.issues?.length) {
+        const details = node("details");
+        details.append(node("summary", batch.issues.length + " need attention"));
+        const issues = node("ul");
+        for (const issue of batch.issues) issues.append(node("li", issue.path + " · " + issue.code));
+        details.append(issues);
+        section.append(details);
+      }
+    }
+    section.hidden = false;
+  }
+  async function publishSelected() {
     const ids = selected.ids();
     if (!ids.length) throw new Error("Select approved requests first.");
-    if (!await window.ConfirmDialog.show({ title: "Publish selected artwork", message: `Authorize GitHub PRs for up to ${ids.length} selected approved results? Results will not be merged automatically.`, confirmText: "Publish selected" })) return;
-    const items = []; const messages = [];
-    for (const id of ids) {
-      try {
-        const response = await api(`/api/people/tmdb-${id}/processing`);
-        const job = response.jobs?.[0];
-        if (!job?.approved || job.rejected || !job.result_revision) { messages.push(`${job?.name || `TMDb ${id}`}: not an approved result`); continue; }
-        items.push({ job_id: job.id, revision: job.result_revision, name: job.name || `TMDb ${id}` });
-      } catch (error) { messages.push(`TMDb ${id}: ${error.message}`); }
-    }
-    for (const batch of chunks(items, 20)) {
-      const response = await post("/api/people/publications", { jobs: batch.map(({job_id, revision}) => ({job_id, revision})), confirmation: "publish" });
-      for (const result of response.publications) messages.push(`${batch.find((item) => item.job_id === result.job_id)?.name || result.job_id}: ${result.error || "publication requested"}`);
-    }
-    element("message").textContent = messages.join(" · ");
+    if (await confirmPublication({ person_ids: ids.map(Number) }, "Publish selected artwork")) await showPublicationBatches();
+  }
+  async function publishAllEligible() {
+    if (await confirmPublication({ all: true }, "Publish all eligible artwork")) await showPublicationBatches();
   }
   async function reviewSelectedResults() {
     if (!maintainer) throw new Error("Maintainer access is required.");
@@ -816,7 +870,9 @@
     }, description);
   }
   element("review").addEventListener("click", () => runWithProgress(reviewSelected, "review-progress", "Reviewing selected requests…"));
-  element("publish-selected").addEventListener("click", () => run(() => publishSelected(), "Requesting publication…"));
+  element("publish-selected").addEventListener("click", () => run(publishSelected, "Planning publication…"));
+  element("publish-all").addEventListener("click", () => run(publishAllEligible, "Planning publication…"));
+  element("publication-batches").addEventListener("click", () => run(showPublicationBatches, "Loading publication batches…"));
   element("review-results").addEventListener("click", () => runWithProgress(reviewSelectedResults, "results-progress", "Loading selected results…"));
   element("approve-reviewed").addEventListener("click", () => runWithProgress(approveMarkedResults, "approval-progress", "Approving marked results…"));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });

@@ -63,10 +63,15 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
         if len(expected) < 32 or len(expected) > 512 or not hmac.compare_digest(supplied.encode("utf-8"), ("Bearer " + expected).encode("utf-8")):
             raise JobError("Invalid publisher credential.", 401)
 
-    def checked(db, job):
+    def checked(db, job, *, metadata_only=False, verify_images=True):
         if not db.execute("SELECT 1 FROM people_jobs WHERE id=?", (job,)).fetchone():
             raise JobError("The processing job no longer exists.", 404)
-        row, result = verified_result(db, job)
+        if metadata_only:
+            row, result = verified_result(db, job, verify_blobs=False)
+        elif not verify_images:
+            row, result = verified_result(db, job, verify_images=False)
+        else:
+            row, result = verified_result(db, job)
         approval = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (job,)).fetchone()
         if not approval or approval["revision"] != result["revision"] or approval["binding"] != encoded(result["approval_binding"]):
             raise JobError("The exact artwork revision is not approved.")
@@ -99,6 +104,17 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                 "receipt": json.loads(target["receipt"]) if target["receipt"] else None,
             }
         return {"id": row["id"], "job_id": row["job"], "tmdb_id": row["tmdb_id"], "revision": row["revision"], "status": row["status"], "error": row["error"], "targets": targets}
+
+    def save_publication(db, row, result, actor):
+        pub = uuid.uuid4().hex
+        db.execute(
+            "INSERT INTO people_publications(id,job,tmdb_id,revision,binding,actor,created,status) VALUES (?,?,?,?,?,?,?,?)",
+            (pub, row["id"], row["tmdb_id"], result["revision"], encoded(result["approval_binding"]), actor, time.time(), "queued"),
+        )
+        for kind in KINDS:
+            db.execute("INSERT INTO people_publication_targets VALUES (?,?,?,?,?,NULL)", (pub, kind, REPOS[kind], result["outputs"][kind]["sha256"], "pending"))
+        event(db, pub, "authorized", actor)
+        return projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone())
 
     @blueprint.post("/api/people/publications")
     def authorize_publications():
@@ -138,15 +154,7 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                     if existing:
                         outcomes.append(projection(db, existing))
                         continue
-                    pub = uuid.uuid4().hex
-                    db.execute(
-                        "INSERT INTO people_publications(id,job,tmdb_id,revision,binding,actor,created,status) VALUES (?,?,?,?,?,?,?,?)",
-                        (pub, row["id"], row["tmdb_id"], result["revision"], encoded(result["approval_binding"]), member["id"], time.time(), "queued"),
-                    )
-                    for kind in KINDS:
-                        db.execute("INSERT INTO people_publication_targets VALUES (?,?,?,?,?,NULL)", (pub, kind, REPOS[kind], result["outputs"][kind]["sha256"], "pending"))
-                    event(db, pub, "authorized", member["id"])
-                    outcomes.append(projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()))
+                    outcomes.append(save_publication(db, row, result, member["id"]))
             except JobError as error:
                 outcomes.append({"job_id": item["job_id"], "error": str(error)})
         return jsonify(publications=outcomes)
@@ -171,6 +179,7 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
             checked(db, row["job"])
             if row["status"] == "needs_attention":
                 db.execute("UPDATE people_publications SET status='queued',error=NULL,lease_hash=NULL,lease_until=NULL WHERE id=?", (pub,))
+                retry_batches(db, row)
                 event(db, pub, "retry_requested", member["id"])
             elif row["status"] not in ("queued", "publishing"):
                 raise JobError("This publication does not need retrying.")
@@ -182,7 +191,7 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
         with store.transaction() as db:
             now = time.time()
             row = db.execute(
-                "SELECT * FROM people_publications WHERE status IN ('queued','awaiting_merge','partially_merged') OR (status='publishing' AND lease_until<=?) ORDER BY CASE WHEN status='queued' THEN 0 ELSE 1 END, COALESCE(lease_until,0), created LIMIT 1",
+                "SELECT * FROM people_publications p WHERE (status IN ('queued','awaiting_merge','partially_merged') OR (status='publishing' AND lease_until<=?)) AND NOT EXISTS (SELECT 1 FROM people_publication_assignments w WHERE w.publication=p.id) AND NOT EXISTS (SELECT 1 FROM people_publication_targets t WHERE t.publication=p.id AND json_extract(t.receipt,'$.batch_id') IS NOT NULL) ORDER BY CASE WHEN status='queued' THEN 0 ELSE 1 END, COALESCE(lease_until,0), created LIMIT 1",
                 (now,),
             ).fetchone()
             if not row:
@@ -238,89 +247,114 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
             event(db, pub, "failed", "publisher", value)
         return jsonify(recorded=True)
 
+    def record_receipts(db, row, result, value, batch_id=None, *, block_completion=False):
+        pub = row["id"]
+        if not isinstance(value, dict) or set(value) != {"targets"} or not isinstance(value["targets"], dict) or not value["targets"] or not set(value["targets"]) <= set(KINDS):
+            raise JobError("Provide per-repository publication receipts.", 400)
+        manifest_name = unicodedata.normalize("NFC", json.loads(db.execute("SELECT manifest FROM people_jobs WHERE id=?", (row["job"],)).fetchone()[0])["name"])
+        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", manifest_name)
+        if not safe_name or safe_name in {".", ".."} or any(ord(c) < 32 for c in safe_name):
+            raise JobError("The approved person name cannot safely identify a canonical path.")
+        for kind, receipt in value["targets"].items():
+            if not isinstance(receipt, dict) or set(receipt) != {
+                "repository",
+                "path",
+                "pr",
+                "state",
+                "merge_commit",
+                "merged_at",
+                "default_branch",
+                "default_commit",
+                "sha256",
+            } | ({"batch_id"} if "batch_id" in receipt else set()):
+                raise JobError("Invalid publication receipt.", 400)
+            pr, path = receipt["pr"], receipt["path"]
+            if (
+                receipt["repository"] != REPOS[kind]
+                or type(pr) is not int
+                or pr < 1
+                or receipt["state"] not in ("pr_open", "pr_closed", "merged_verified")
+                or not isinstance(path, str)
+                or not 1 <= len(path) <= 512
+                or any(ord(c) < 32 for c in path)
+                or "\\" in path
+                or any(x in {"", ".", ".."} for x in path.split("/"))
+                or not path.endswith(".jpg" if kind == "original" else ".png")
+            ):
+                raise JobError("Receipt does not identify the authorized destination.", 400)
+            target = db.execute("SELECT * FROM people_publication_targets WHERE publication=? AND kind=?", (pub, kind)).fetchone()
+            previous = json.loads(target["receipt"]) if target["receipt"] else None
+            prior_batch = previous.get("batch_id") if previous else None
+            received_batch = receipt.get("batch_id")
+            if "batch_id" in receipt and (batch_id is None or not isinstance(received_batch, str)):
+                raise JobError("Invalid publication batch identity.", 400)
+            if batch_id is not None:
+                expected_batch = prior_batch if previous and previous["pr"] == pr else batch_id
+                if received_batch != expected_batch:
+                    raise JobError("Receipt belongs to a different publication batch.")
+                if received_batch:
+                    planned = db.execute(
+                        "SELECT m.path FROM people_publication_batch_members m JOIN people_publication_batches b ON b.id=m.batch "
+                        "WHERE m.batch=? AND m.publication=? AND b.kind=? AND b.sealed=1",
+                        (received_batch, pub, kind),
+                    ).fetchone()
+                    if not planned or planned["path"] != path:
+                        raise JobError("The receipt is outside the sealed publication scope.")
+            if previous and (previous["repository"], previous["path"]) != (receipt["repository"], path):
+                raise JobError("The publication already has a different repository or path.")
+            # A closed receipt can be leased again only after a Maintainer retries.
+            if previous and previous["pr"] != pr and previous["state"] != "pr_closed":
+                raise JobError("The publication already has an active or merged PR.")
+            if target["state"] == "merged_verified" and receipt != previous:
+                raise JobError("A verified merged receipt is immutable.")
+            expected_path = f"{safe_name[:1].upper()}/Images/{safe_name}{'.jpg' if kind == 'original' else '.png'}"
+            if path != expected_path:
+                raise JobError("Receipt path does not match the approved person name.")
+            # The publisher may have lost the first receipt after GitHub created the PR.
+            # Accept the current verified observation without inventing an earlier open state.
+            if receipt["state"] == "merged_verified":
+                if (
+                    not isinstance(receipt["default_commit"], str)
+                    or not GIT.fullmatch(receipt["default_commit"])
+                    or receipt["sha256"] != result["outputs"][kind]["sha256"]
+                    or not isinstance(receipt["merge_commit"], str)
+                    or not GIT.fullmatch(receipt["merge_commit"])
+                    or not isinstance(receipt["merged_at"], str)
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", receipt["merged_at"])
+                    or receipt["default_branch"] != "main"
+                ):
+                    raise JobError("A merged PR and the exact approved default-branch artifact must be verified.")
+            elif any(receipt[field] is not None for field in ("merge_commit", "merged_at", "default_branch", "default_commit", "sha256")):
+                raise JobError("An open PR cannot claim default-branch verification.")
+            if previous != receipt:
+                db.execute("UPDATE people_publication_targets SET state=?,receipt=? WHERE publication=? AND kind=?", (receipt["state"], encoded(receipt), pub, kind))
+                event(db, pub, "receipt_recorded", "publisher", {"kind": kind, "receipt": receipt})
+        states = [item[0] for item in db.execute("SELECT state FROM people_publication_targets WHERE publication=?", (pub,))]
+        status = (
+            "needs_attention"
+            if "pr_closed" in states or block_completion
+            else (
+                "published"
+                if states.count("merged_verified") == 2
+                else "partially_merged" if "merged_verified" in states else "awaiting_merge" if states.count("pr_open") == 2 else "queued"
+            )
+        )
+        db.execute(
+            "UPDATE people_publications SET status=?,lease_hash=NULL,lease_until=?,error=? WHERE id=?",
+            (status, time.time() if status in {"awaiting_merge", "partially_merged"} else None, "pull_request_closed" if status == "needs_attention" else None, pub),
+        )
+        event(db, pub, "reconciled", "publisher", {"status": status})
+        return projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone())
+
     @blueprint.post("/api/people-publisher/<pub>/receipts")
     def publication_receipts(pub):
         publisher()
-        value = request.get_json(silent=True)
-        if not isinstance(value, dict) or set(value) != {"targets"} or not isinstance(value["targets"], dict) or not value["targets"] or not set(value["targets"]) <= set(KINDS):
-            raise JobError("Provide per-repository publication receipts.", 400)
         with store.transaction() as db:
             row, _, result = fenced(db, pub)
-            manifest_name = unicodedata.normalize("NFC", json.loads(db.execute("SELECT manifest FROM people_jobs WHERE id=?", (row["job"],)).fetchone()[0])["name"])
-            safe_name = re.sub(r'[\\/:*?"<>|]+', "_", manifest_name)
-            if not safe_name or safe_name in {".", ".."} or any(ord(c) < 32 for c in safe_name):
-                raise JobError("The approved person name cannot safely identify a canonical path.")
-            for kind, receipt in value["targets"].items():
-                if not isinstance(receipt, dict) or set(receipt) != {
-                    "repository",
-                    "path",
-                    "pr",
-                    "state",
-                    "merge_commit",
-                    "merged_at",
-                    "default_branch",
-                    "default_commit",
-                    "sha256",
-                }:
-                    raise JobError("Invalid publication receipt.", 400)
-                pr, path = receipt["pr"], receipt["path"]
-                if (
-                    receipt["repository"] != REPOS[kind]
-                    or type(pr) is not int
-                    or pr < 1
-                    or receipt["state"] not in ("pr_open", "pr_closed", "merged_verified")
-                    or not isinstance(path, str)
-                    or not 1 <= len(path) <= 512
-                    or any(ord(c) < 32 for c in path)
-                    or "\\" in path
-                    or any(x in {"", ".", ".."} for x in path.split("/"))
-                    or not path.endswith(".jpg" if kind == "original" else ".png")
-                ):
-                    raise JobError("Receipt does not identify the authorized destination.", 400)
-                target = db.execute("SELECT * FROM people_publication_targets WHERE publication=? AND kind=?", (pub, kind)).fetchone()
-                previous = json.loads(target["receipt"]) if target["receipt"] else None
-                if previous and (previous["repository"], previous["path"]) != (receipt["repository"], path):
-                    raise JobError("The publication already has a different repository or path.")
-                # A closed receipt can be leased again only after a Maintainer retries.
-                if previous and previous["pr"] != pr and previous["state"] != "pr_closed":
-                    raise JobError("The publication already has an active or merged PR.")
-                if target["state"] == "merged_verified" and receipt != previous:
-                    raise JobError("A verified merged receipt is immutable.")
-                expected_path = f"{safe_name[:1].upper()}/Images/{safe_name}{'.jpg' if kind == 'original' else '.png'}"
-                if path != expected_path:
-                    raise JobError("Receipt path does not match the approved person name.")
-                # The publisher may have lost the first receipt after GitHub created the PR.
-                # Accept the current verified observation without inventing an earlier open state.
-                if receipt["state"] == "merged_verified":
-                    if (
-                        not isinstance(receipt["default_commit"], str)
-                        or not GIT.fullmatch(receipt["default_commit"])
-                        or receipt["sha256"] != result["outputs"][kind]["sha256"]
-                        or not isinstance(receipt["merge_commit"], str)
-                        or not GIT.fullmatch(receipt["merge_commit"])
-                        or not isinstance(receipt["merged_at"], str)
-                        or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", receipt["merged_at"])
-                        or receipt["default_branch"] != "main"
-                    ):
-                        raise JobError("A merged PR and the exact approved default-branch artifact must be verified.")
-                elif any(receipt[field] is not None for field in ("merge_commit", "merged_at", "default_branch", "default_commit", "sha256")):
-                    raise JobError("An open PR cannot claim default-branch verification.")
-                if previous != receipt:
-                    db.execute("UPDATE people_publication_targets SET state=?,receipt=? WHERE publication=? AND kind=?", (receipt["state"], encoded(receipt), pub, kind))
-                    event(db, pub, "receipt_recorded", "publisher", {"kind": kind, "receipt": receipt})
-            states = [item[0] for item in db.execute("SELECT state FROM people_publication_targets WHERE publication=?", (pub,))]
-            status = (
-                "needs_attention"
-                if "pr_closed" in states
-                else (
-                    "published"
-                    if states.count("merged_verified") == 2
-                    else "partially_merged" if "merged_verified" in states else "awaiting_merge" if states.count("pr_open") == 2 else "queued"
-                )
-            )
-            db.execute(
-                "UPDATE people_publications SET status=?,lease_hash=NULL,lease_until=?,error=? WHERE id=?",
-                (status, time.time() if status in {"awaiting_merge", "partially_merged"} else None, "pull_request_closed" if status == "needs_attention" else None, pub),
-            )
-            event(db, pub, "reconciled", "publisher", {"status": status})
-            return jsonify(publication=projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()))
+            if db.execute("SELECT 1 FROM people_publication_assignments WHERE publication=?", (pub,)).fetchone():
+                raise JobError("Record this publication through its batch.")
+            return jsonify(publication=record_receipts(db, row, result, request.get_json(silent=True)))
+
+    from .people_publication_batch import register_batch_routes
+
+    retry_batches = register_batch_routes(blueprint, store, human, maintainer, publisher, checked, projection, save_publication, record_receipts, event)

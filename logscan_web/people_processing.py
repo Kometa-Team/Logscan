@@ -494,9 +494,12 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 }
             )
         candidates.sort(key=lambda item: (item["name"].casefold(), item["tmdb_id"]))
+        from .people_publication_batch import MAX_SELECTION as PUBLICATION_SELECTION_LIMIT
+
+        selection_limit = PUBLICATION_SELECTION_LIMIT if request.args.get("status") == "Approved / Ready to publish" else MAX_SELECTION
         if request.args.get("select_all") == "1":
-            if len(candidates) > MAX_SELECTION:
-                raise JobError(f"Narrow the filter to at most {MAX_SELECTION} requests before selecting all.", 413)
+            if len(candidates) > selection_limit:
+                raise JobError(f"Narrow the filter to at most {selection_limit} requests before selecting all.", 413)
             return jsonify(ids=[item["tmdb_id"] for item in candidates], total=len(candidates))
         selected = candidates[(page - 1) * 25 : page * 25]
         # Saved inventory is not proof of current absence. Only review/admission
@@ -510,7 +513,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             page=page,
             total_pages=max(1, (len(candidates) + 24) // 25),
             batch_limit=MAX_BATCH,
-            selection_limit=MAX_SELECTION,
+            selection_limit=selection_limit,
             paused=paused,
         )
 
@@ -1009,7 +1012,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 store.event(db, job, "result_rejected", member["id"])
         return jsonify(rejected=True, revision=value["revision"], approved=False, published=False)
 
-    def verified_approval_result(db, job, *, verify_images=True):
+    def verified_approval_result(db, job, *, verify_images=True, verify_blobs=True):
         row = db.execute("SELECT * FROM people_jobs WHERE id=?", (job,)).fetchone()
         if not row:
             abort(404)
@@ -1038,12 +1041,13 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             or expected["selected_source_sha256"] not in {item["sha256"] for item in sources}
         ):
             raise JobError("The result or its source binding failed integrity verification.")
-        for sha in {row["input_sha"], expected["selected_source_sha256"]}:
-            store.blob(sha)
-        for kind in ("original", "transparent"):
-            data = store.blob(outputs[kind]["sha256"])
-            if verify_images and validate_image(data, kind) != outputs[kind]:
-                raise JobError("An output artifact failed integrity verification.")
+        if verify_blobs:
+            for sha in {row["input_sha"], expected["selected_source_sha256"]}:
+                store.blob(sha)
+            for kind in ("original", "transparent"):
+                data = store.blob(outputs[kind]["sha256"])
+                if verify_images and validate_image(data, kind) != outputs[kind]:
+                    raise JobError("An output artifact failed integrity verification.")
         return row, result
 
     from .people_publication import register_publication_routes

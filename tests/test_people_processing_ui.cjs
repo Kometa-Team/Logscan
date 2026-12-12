@@ -1018,8 +1018,9 @@ test("status summaries toggle off and All requests clears Unclaimed without clea
 test("publication controls expose confirmation and per-repository PR status", () => {
   const template = readFileSync("logscan_web/templates/_people_processing.html", "utf8");
   assert.match(template, /id="processing-publish-selected"/);
-  assert.match(source, /title: "Publish artwork"/);
-  assert.match(source, /title: "Publish selected artwork"/);
+  assert.match(template, /id="processing-publish-all"/);
+  assert.match(source, /\/api\/people\/publications\/plan/);
+  assert.match(source, /Publish selected artwork/);
   assert.match(source, /PRs awaiting merge/);
   assert.match(source, /Partially merged/);
   assert.match(source, /Retry publication/);
@@ -1028,7 +1029,8 @@ test("publication controls expose confirmation and per-repository PR status", ()
 
 test("publication requires confirmation and submits the approved revision", async () => {
   const job = { id: "job777", tmdb_id: 777, name: "Verified Person", status: "Completed", approved: true, result_revision: "a".repeat(64) };
-  const h = harness((path) => path === "/api/people/publications" ? { publications: [{ id: "pub1", job_id: job.id, status: "queued" }] }
+  const h = harness((path) => path === "/api/people/publications/plan" ? { eligible: 1, pr_count: 2, repositories: {}, exclusions: [], fingerprint: "preview" }
+    : path === "/api/people/publications/confirm" ? { authorized: 1, pr_count: 2 }
     : path.endsWith("/publication") ? { publication: { id: "pub1", status: "queued", targets: {} } }
     : { ...listed, people: [{ ...person, workflow: "Approved / Ready to publish", job }] });
   h.ui.authorization(verified); await h.click("open");
@@ -1036,10 +1038,42 @@ test("publication requires confirmation and submits the approved revision", asyn
   const publish = all(card).find((item) => item.textContent === "Publish");
   assert.ok(publish);
   h.context.window.ConfirmDialog.show = async () => false; await publish.events.click();
-  assert.equal(h.calls.some((call) => call.path === "/api/people/publications"), false);
+  assert.equal(h.calls.some((call) => call.path === "/api/people/publications/confirm"), false);
+  assert.equal(h.calls.some((call) => call.path === "/api/people/publications/plan"), true);
   h.context.window.ConfirmDialog.show = async () => true; await publish.events.click();
-  const sent = JSON.parse(h.calls.find((call) => call.path === "/api/people/publications").options.body);
-  assert.deepEqual(sent.jobs, [{ job_id: job.id, revision: job.result_revision }]);
-  assert.equal(sent.confirmation, "publish");
+  const sent = JSON.parse(h.calls.find((call) => call.path === "/api/people/publications/confirm").options.body);
+  assert.deepEqual(sent.selection.jobs, [{ job_id: job.id, revision: job.result_revision }]);
+  assert.equal(sent.fingerprint, "preview");
   assert.ok(all(card).some((item) => item.textContent === "Queued for publisher"));
+});
+
+test("Publish all previews automatic repository batches and confirms the same plan", async () => {
+  const preview = { eligible: 267, pr_count: 6, repositories: { original: { repository: "example/original", batches: [
+    { files: 100, bytes: 1000, paths: ["V/Images/Example.jpg"] },
+  ] } }, exclusions: [], fingerprint: "all-preview" };
+  const h = harness((path) => path === "/api/people/publications/plan" ? preview
+    : path === "/api/people/publications/confirm" ? { authorized: 267, pr_count: 6 }
+    : path === "/api/people/publications/batches" ? { batches: [] } : listed);
+  h.ui.authorization(verified); await h.click("open");
+  h.context.window.ConfirmDialog.show = async ({message}) => { assert.match(message, /267 .*6 planned artwork PRs/); return true; };
+  await h.click("publish-all");
+  const planned = JSON.parse(h.calls.find((call) => call.path.endsWith("/publications/plan")).options.body);
+  const confirmed = JSON.parse(h.calls.find((call) => call.path.endsWith("/publications/confirm")).options.body);
+  assert.deepEqual(planned, { all: true });
+  assert.deepEqual(confirmed, { selection: { all: true }, fingerprint: "all-preview" });
+});
+
+test("267 filtered approved People can be selected and previewed together", async () => {
+  const ids = Array.from({ length: 267 }, (_, index) => index + 1);
+  const h = harness((path) => path.includes("select_all=1") ? { ids, total: ids.length }
+    : path === "/api/people/publications/plan" ? { eligible: ids.length, pr_count: 6, repositories: {}, exclusions: [], fingerprint: "selected-preview" }
+    : path === "/api/people/publications/confirm" ? { authorized: ids.length, pr_count: 6 }
+    : path === "/api/people/publications/batches" ? { batches: [] } : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("approved"); await h.click("select-all");
+  assert.match(h.get("count").textContent, /267 selected/);
+  assert.equal(h.get("claim-selected").disabled, true);
+  h.context.window.ConfirmDialog.show = async () => true;
+  await h.click("publish-selected");
+  const sent = JSON.parse(h.calls.find((call) => call.path.endsWith("/publications/confirm")).options.body);
+  assert.deepEqual(sent, { selection: { person_ids: ids }, fingerprint: "selected-preview" });
 });
