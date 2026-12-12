@@ -550,7 +550,7 @@
     }
   }
   function workflowStepper(person) {
-    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"], ["GitHub Publishing", "GitHub"], ["Published", "GitHub"]];
+    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"], ["GitHub Publishing", "GitHub"], ["Published", "GitHub"]];
     const state = person.workflow || "Unclaimed";
     const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Publishing": 8, "PRs awaiting merge": 8, "Partially merged": 8, [publicationAttention]: 8, "Published": 9, "Failed / Needs attention": 4 }[state] ?? 0;
     const blocked = ["Requires QA intervention", publicationAttention].includes(state);
