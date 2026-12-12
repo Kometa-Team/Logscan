@@ -381,7 +381,7 @@
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
     }));
     if (job.status === "Completed") {
-      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? "Approved and ready for a Maintainer to authorize publication." : "Completed, not approved; awaiting Maintainer review."));
+      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? (job.publication_status ? "Approved artwork: publication progress is shown below." : "Approved and ready for a Maintainer to authorize publication.") : "Completed, not approved; awaiting Maintainer review."));
       if (job.approved && !job.approval_integrity_failed) {
         const publication = node("div"); publication.setAttribute("aria-live", "polite");
         const publicationLabels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
@@ -508,9 +508,9 @@
     }
   }
   function workflowStepper(person) {
-    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"]];
+    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"], ["Published", "GitHub"]];
     const state = person.workflow || "Unclaimed";
-    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Publishing": 7, "PRs awaiting merge": 7, "Partially merged": 7, "Published": 7, "Failed / Needs attention": 4 }[state] ?? 0;
+    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Publishing": 7, "PRs awaiting merge": 7, "Partially merged": 7, "Published": 8, "Failed / Needs attention": 4 }[state] ?? 0;
     const blocked = ["Requires QA intervention", "Failed / Needs attention"].includes(state);
     const steps = node("ol", undefined, "processing-workflow");
     phases.forEach(([label, role], position) => {
