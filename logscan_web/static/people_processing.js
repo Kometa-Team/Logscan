@@ -52,7 +52,21 @@
   let countsTimer = null;
   let activeCountQuery = "";
   let manualRefreshPending = false;
-  const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["needs-attention", "Failed / Needs attention"], ["all", "all"]];
+  const publicationAttention = "Publication needs attention";
+  const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["needs-attention", "Failed / Needs attention"], ["publication-attention", publicationAttention], ["all", "all"]];
+  const publicationLabels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
+  const batchLabels = { queued: "Queued", publishing: "Publishing", watching: "Awaiting merge", closed: "PR closed", done: "Verified", split: "Replanned", attention: "Needs attention" };
+  const targetLabels = { pending: "Pending", pr_open: "PR awaiting merge", pr_closed: "PR closed", merged_verified: "Merge verified" };
+  const publicationHelp = {
+    publication_member_unavailable: "Check the paired repository target and the saved approval before retrying.",
+    approval_integrity_failed: "Ask a Maintainer to verify the saved approval and restore any missing or invalid approved artifacts.",
+    artifact_integrity_failed: "Ask a Maintainer to verify the saved approved artifacts before retrying.",
+    github_unavailable: "Check GitHub availability before retrying.",
+    pull_request_closed: "Confirm why the PR closed before retrying the affected target.",
+    sealed_batch_preflight_failed: "Ask a Maintainer to check the sealed batch and its repository targets before retrying.",
+    published_file_conflict: "Check the current GitHub artwork against the approved output before retrying.",
+    published_file_missing: "Check the merged PR and current GitHub artwork before retrying.",
+  };
 
   function node(tag, text, className) {
     const item = document.createElement(tag);
@@ -387,28 +401,52 @@
       await post(`/api/people/jobs/${job.id}/retry`, { input_sha256: job.input_sha256 }); invalidate(); await load();
     }));
     if (job.status === "Completed") {
-      area.append(node("p", job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit." : job.approval_integrity_failed ? "Saved approval needs attention: source or output integrity could not be verified." : job.approved ? (job.publication_status ? "Approved artwork: publication progress is shown below." : "Approved and ready for a Maintainer to authorize publication.") : "Completed, not approved; awaiting Maintainer review."));
-      if (job.approved && !job.approval_integrity_failed) {
+      const approvalStatus = job.rejected ? "Rejected for replacement. Choose a different TMDb photograph, then review and submit."
+        : job.approval_integrity_failed ? "The saved approval needs attention. Check the integrity of the source and output files."
+          : job.publication_status ? "Processing and Maintainer review are complete. The artwork is approved."
+            : job.approved ? "Approved and ready for a Maintainer to authorize publication."
+              : "Processing is complete. Approval is pending Maintainer review.";
+      area.append(node("p", approvalStatus));
+      if (job.publication_status || job.approved) {
         const publication = node("div"); publication.setAttribute("aria-live", "polite");
-        const publicationLabels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
-        if (job.publication_status) publication.append(node("p", publicationLabels[job.publication_status] || "Publication status unavailable"));
         const showPublication = async () => {
           const data = await api(`/api/people/jobs/${job.id}/publication`);
           publication.replaceChildren();
           if (!data.publication) { publication.append(node("p", "Ready to publish. A Maintainer must authorize publication.")); return; }
           const value = data.publication;
-
-          publication.append(node("p", publicationLabels[value.status] || "Publication status unavailable"));
-          if (value.error) publication.append(node("p", `Publisher needs attention: ${value.error}. A Maintainer can retry.`));
+          publication.append(node("h4", "GitHub Publishing"), node("p", publicationLabels[value.status] || "Publication status unavailable"));
+          const codes = new Set();
+          if (value.error) codes.add(value.error);
           for (const [kind, target] of Object.entries(value.targets)) {
-            if (!target.receipt?.pr) continue;
-            const link = node("a", `${outputLabel(kind)} pull request #${target.receipt.pr}`);
-            link.href = `https://github.com/${target.repository}/pull/${target.receipt.pr}`;
-            link.target = "_blank"; link.rel = "noopener noreferrer"; publication.append(link);
+            const batch = target.batch;
+            const details = node("p", `${outputLabel(kind)} · ${targetLabels[target.state] || "Status unavailable"}`);
+            if (batch) {
+              details.append(node("span", ` · Batch ${batch.id} · ${batchLabels[batch.status] || "Status unavailable"}`));
+              if (batch.error) {
+                details.append(node("span", ` · ${batch.error}`));
+                codes.add(batch.error);
+              }
+            }
+            const prs = new Set([batch?.pr, target.receipt?.pr].filter(Boolean));
+            for (const pr of prs) {
+              const link = node("a", ` PR #${pr}`);
+              link.href = `https://github.com/${target.repository}/pull/${pr}`;
+              link.target = "_blank"; link.rel = "noopener noreferrer"; details.append(link);
+            }
+            publication.append(details);
           }
-          if (maintainer && value.status === "needs_attention") publication.append(button("Retry publication", async () => {
-            if (!await window.ConfirmDialog.show({ title: "Retry publication", message: "Retry this approved publication? Existing PRs and receipts will be retained.", confirmText: "Retry" })) return;
-            await post(`/api/people/publications/${value.id}/retry`, { confirmation: "retry" }); await showPublication();
+          if (value.status === "needs_attention") {
+            for (const code of codes) {
+              const help = Object.hasOwn(publicationHelp, code) ? publicationHelp[code] : "Review the affected GitHub target and batch before retrying.";
+              publication.append(node("p", `${code} · ${help}`));
+            }
+            if (!maintainer) publication.append(node("p", "A Maintainer can retry publication after reviewing the issue."));
+          }
+          if (maintainer && value.status === "needs_attention" && !job.approval_integrity_failed) publication.append(button("Retry publication", async () => {
+            if (!await window.ConfirmDialog.show({ title: "Retry publication", message: "Retry the existing publication with the approved images? This can resume a shared repository batch. Existing PRs and receipts are kept.", confirmText: "Retry publication" })) return;
+            await post(`/api/people/publications/${value.id}/retry`, { confirmation: "retry" });
+            await load();
+            element("message").textContent = "Publication retry requested.";
           }));
         };
         if (maintainer && !job.publication_status) area.append(button("Publish", async () => {
@@ -416,7 +454,7 @@
         }));
         area.append(button("Show publication status", showPublication), publication);
       }
-      if (!job.rejected) area.append(button("Reject result and choose another photo", async () => {
+      if (!job.rejected && !job.publication_status) area.append(button("Reject result and choose another photo", async () => {
         if (!await window.ConfirmDialog.show({ title: "Reject result", message: "Reject this exact result so you can select another TMDb photograph? The result and its evidence will be kept; no new job is submitted yet.", confirmText: "Reject result" })) return;
         await post(`/api/people/jobs/${job.id}/reject`, { revision: job.result_revision }); invalidate(); await load();
       }));
@@ -512,18 +550,18 @@
     }
   }
   function workflowStepper(person) {
-    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"], ["Published", "GitHub"]];
+    const phases = [["Requested", "Human"], ["Claimed", "Human"], ["Choose photo and verify artwork", "Human"], ["Queued", "Logscan"], ["Processing", "Unraid AI worker"], ["Awaiting review", "Maintainer"], ["Approved", "Maintainer"], ["Ready to publish", "Logscan"], ["GitHub Publishing", "GitHub"], ["Published", "GitHub"]];
     const state = person.workflow || "Unclaimed";
-    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Publishing": 7, "PRs awaiting merge": 7, "Partially merged": 7, "Published": 8, "Failed / Needs attention": 4 }[state] ?? 0;
-    const blocked = ["Requires QA intervention", "Failed / Needs attention"].includes(state);
+    const index = { Unclaimed: 1, Claimed: 1, "Review existing artwork": 1, "Ready to process": 2, Queued: 3, Processing: 4, "Requires QA intervention": 5, "Awaiting review": 5, "Approved / Ready to publish": 7, "Publishing": 8, "PRs awaiting merge": 8, "Partially merged": 8, [publicationAttention]: 8, "Published": 9, "Failed / Needs attention": 4 }[state] ?? 0;
+    const blocked = ["Requires QA intervention", publicationAttention].includes(state);
     const steps = node("ol", undefined, "processing-workflow");
     phases.forEach(([label, role], position) => {
       const item = node("li", undefined, position < index ? "done" : position === index ? (state === "Failed / Needs attention" ? "failed" : blocked ? "blocked" : "active") : "pending");
-      item.append(node("span", label), node("small", role));
+      item.append(node("span", label), node("small", position === index && state === publicationAttention ? "Needs attention" : role));
       if (position === index) item.setAttribute("aria-current", "step");
       steps.append(item);
     });
-    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "A Maintainer can authorize publication.", "Publishing": "Wait for the publisher.", "PRs awaiting merge": "Review both GitHub pull requests.", "Partially merged": "Review the remaining GitHub pull request.", "Published": "Both repository images are published.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
+    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "A Maintainer can authorize publication.", "Publishing": "Wait for the publisher.", "PRs awaiting merge": "Review both GitHub pull requests.", "Partially merged": "Review the remaining GitHub pull request.", [publicationAttention]: "Review the GitHub targets and batches. A Maintainer can retry publication after resolving the issue.", "Published": "Both repository images are published.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
     const section = node("section", undefined, "processing-workflow-section");
     section.setAttribute("aria-label", "People workflow"); section.append(steps, node("p", `Next: ${next[state] || "Review this request."}`));
     return section;
@@ -543,10 +581,11 @@
       }
       title.append(node("strong", `${person.name} · TMDb ${person.tmdb_id}`));
       const current = person.job;
-      const status = current?.status === "Requires review" ? (maintainer ? "Needs photo review" : "Awaiting Maintainer decision") : current?.status === "Processing" || current?.status === "Queued" ? "Processing" : current?.status === "Failed" ? "Choose another photo or retry processing" : current?.status || "Not queued";
+      const status = current?.publication_status ? `GitHub Publishing · ${publicationLabels[current.publication_status] || "Status unavailable"}`
+        : { "Requires review": maintainer ? "Needs photo review" : "Awaiting Maintainer decision", Queued: "Processing", Failed: "Processing failed" }[current?.status] || current?.status || "Not queued";
       card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${status}` : ""}`));
       if (maintainer && !individual) card.append(workflowStepper(person));
-      card.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "You can select a photo now. Both repositories must be checked before processing; a claim does not authorize replacement."));
+      if (!current?.publication_status) card.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "You can select a photo now. Both repositories must be checked before processing; a claim does not authorize replacement."));
       if (!person.claimant) card.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
         const result = await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {});
@@ -574,7 +613,7 @@
             existing.append(node("p", `${label}: ${source.status}`));
             if (source.image_url) { const link = node("a", `View existing ${label}`); link.href = source.image_url; link.target = "_blank"; link.rel = "noopener noreferrer"; existing.append(link); }
           }
-          if (data.can_replace) existing.append(button("Prepare replacement", async () => {
+          if (data.can_replace && !current?.publication_status) existing.append(button("Prepare replacement", async () => {
             if (!await window.ConfirmDialog.show({ title: "Prepare replacement", message: `Prepare replacement JPEG and PNG for ${data.name}? Existing repository images will stay unchanged. Processing does not approve or publish.`, confirmText: "Prepare replacement" })) return;
             replacements.add(person.tmdb_id); selected.add([person.tmdb_id]); invalidate(); count(); sync();
             existing.append(node("p", "Replacement selected. Review sources before submitting; publication is separate."));
@@ -587,7 +626,7 @@
         });
         card.append(artworkButton, progress, existing);
       }
-      if (maintainer || individual) {
+      if ((maintainer || individual) && !current?.publication_status) {
         card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
         const advanced = node("details"); const picker = photoPicker(person);
         advanced.append(node("summary", "Choose a TMDb photograph"), picker.section);
@@ -599,7 +638,9 @@
         card.append(advanced);
       }
       if (person.job) {
-        const details = node("details"); details.open = person.job.status === "Requires review"; details.append(node("summary", "Review processing and next actions"));
+        const details = node("details");
+        details.open = person.job.status === "Requires review" || person.job.publication_status === "needs_attention";
+        details.append(node("summary", person.job.publication_status ? "Review publication and approved artwork" : "Review processing and next actions"));
         details.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
         jobActions(details, person.job); card.append(details);
       }
@@ -725,11 +766,10 @@
   async function showPublicationBatches() {
     const { batches } = await api("/api/people/publications/batches");
     const section = element("batch-progress");
-    const labels = { queued: "Queued", publishing: "Publishing", watching: "Awaiting merge", closed: "PR closed", done: "Verified", split: "Replanned", attention: "Needs attention" };
     section.replaceChildren(node("h3", "Publication batches"));
     if (!batches.length) section.append(node("p", "No publication batches yet."));
     for (const batch of batches) {
-      const row = node("p", batch.repository + " · " + (labels[batch.status] || batch.status) + " · " + batch.verified + "/" + batch.people + " verified");
+      const row = node("p", batch.repository + " · Batch " + batch.id + " · " + (batchLabels[batch.status] || "Status unavailable") + " · " + batch.verified + "/" + batch.people + " verified");
       if (batch.pr) {
         const link = node("a", " PR #" + batch.pr);
         link.href = "https://github.com/" + batch.repository + "/pull/" + batch.pr;

@@ -21,6 +21,26 @@ MAX_SELECTION = 2000
 FAILURE = re.compile(r"[a-z0-9_]{1,64}\Z")
 
 
+def public_error_code(code):
+    if code is None:
+        return None
+    return code if isinstance(code, str) and FAILURE.fullmatch(code) else "publication_failed"
+
+
+def batch_state(row):
+    if row["status"] == "queued" and (row["lease_until"] or 0) > time.time():
+        return "publishing"
+    return row["status"]
+
+
+def assigned_batch_states(db, pub):
+    rows = db.execute(
+        "SELECT b.id,b.kind,b.status,b.lease_until,b.pr,a.error FROM people_publication_assignments a " "JOIN people_publication_batches b ON b.id=a.batch WHERE a.publication=?",
+        (pub,),
+    )
+    return {row["kind"]: {"id": row["id"], "status": batch_state(row), "pr": row["pr"], "error": public_error_code(row["error"])} for row in rows}
+
+
 def batch_limits(kind):
     try:
         prefix = "PEOPLE_PUBLICATION_" + kind.upper() + "_BATCH_"
@@ -277,19 +297,20 @@ def register_batch_routes(blueprint, store, human, maintainer, publisher, checke
 
     def batch_projection(db, row):
         targets = db.execute(
-            "SELECT t.state,p.error,m.path FROM people_publication_batch_members m JOIN people_publication_targets t "
-            "ON t.publication=m.publication AND t.kind=m.kind JOIN people_publications p ON p.id=m.publication WHERE m.batch=?",
+            "SELECT CASE WHEN json_extract(t.receipt,'$.batch_id')=m.batch THEN t.state END AS state,a.error,m.path "
+            "FROM people_publication_batch_members m JOIN people_publication_targets t ON t.publication=m.publication AND t.kind=m.kind "
+            "LEFT JOIN people_publication_assignments a ON a.publication=m.publication AND a.kind=m.kind AND a.batch=m.batch WHERE m.batch=?",
             (row["id"],),
         ).fetchall()
         return {
             "id": row["id"],
             "kind": row["kind"],
             "repository": REPOS[row["kind"]],
-            "status": "publishing" if (row["lease_until"] or 0) > time.time() and row["status"] == "queued" else row["status"],
+            "status": batch_state(row),
             "pr": row["pr"],
             "people": len(targets),
             "verified": sum(t["state"] == "merged_verified" for t in targets),
-            "issues": [{"path": t["path"], "code": t["error"]} for t in targets if t["error"]],
+            "issues": [{"path": t["path"], "code": public_error_code(t["error"]) or "pull_request_closed"} for t in targets if t["error"] or t["state"] == "pr_closed"],
         }
 
     @blueprint.get("/api/people/publications/batches")
@@ -302,9 +323,12 @@ def register_batch_routes(blueprint, store, human, maintainer, publisher, checke
     def publication(db, pub):
         return db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()
 
-    def attention(db, pub, code):
+    def attention(db, pub, code, batch, kind, *, propagated=False):
         db.execute("UPDATE people_publications SET status='needs_attention',error=? WHERE id=? AND status<>'published'", (code, pub))
-        event(db, pub, "failed", "publisher", {"code": code})
+        detail = {"code": code, "batch_id": batch, "kind": kind}
+        if propagated:
+            detail["paired_target"] = True
+        event(db, pub, "failed", "publisher", detail)
 
     def retry_batches(db, row):
         pub = row["id"]
@@ -314,8 +338,11 @@ def register_batch_routes(blueprint, store, human, maintainer, publisher, checke
             ).fetchone()
             if not assigned:
                 continue
-            target = db.execute("SELECT state FROM people_publication_targets WHERE publication=? AND kind=?", (pub, kind)).fetchone()[0]
-            if target == "pr_closed" or (target == "pending" and assigned["status"] == "split"):
+            target = db.execute("SELECT state,receipt FROM people_publication_targets WHERE publication=? AND kind=?", (pub, kind)).fetchone()
+            receipt = json.loads(target["receipt"]) if target["receipt"] else {}
+            # A closed receipt stays in place while its replacement batch is pending.
+            closed_assignment = target["state"] == "pr_closed" and receipt.get("batch_id") == assigned["id"]
+            if closed_assignment or (target["state"] in {"pending", "pr_closed"} and assigned["status"] == "split"):
                 job, result = checked_row(db, row)
                 create_batch(db, kind, [{**member_for(job, result, kind), "publication": pub}])
             elif assigned["status"] == "attention" or (
@@ -463,7 +490,7 @@ def register_batch_routes(blueprint, store, human, maintainer, publisher, checke
             db.execute("UPDATE people_publication_batches SET status='split',lease_hash=NULL,lease_until=NULL WHERE id=?", (batch,))
             for pub, code in excluded.items():
                 db.execute("UPDATE people_publication_assignments SET error=? WHERE publication=? AND kind=?", (code, pub, row["kind"]))
-                attention(db, pub, code)
+                attention(db, pub, code, batch, row["kind"])
             return jsonify(batches=[create_batch(db, row["kind"], group) for group in groups])
 
     @blueprint.post(base + "/<batch>/seal")
@@ -509,7 +536,7 @@ def register_batch_routes(blueprint, store, human, maintainer, publisher, checke
                 for item in items:
                     pub = item["publication"]
                     db.execute("UPDATE people_publication_assignments SET error=? WHERE publication=? AND kind=?", (value["code"], pub, kind))
-                    attention(db, pub, value["code"])
+                    attention(db, pub, value["code"], batch, kind)
                 db.execute("UPDATE people_publication_batches SET status='attention',lease_hash=NULL,lease_until=NULL WHERE id=?", (batch,))
                 return jsonify(recorded=True)
             if (
@@ -528,7 +555,7 @@ def register_batch_routes(blueprint, store, human, maintainer, publisher, checke
                 if pub not in value["receipts"]:
                     code = value["issues"][pub]
                     db.execute("UPDATE people_publication_assignments SET error=? WHERE publication=? AND kind=?", (code, pub, kind))
-                    attention(db, pub, code)
+                    attention(db, pub, code, batch, kind)
                     continue
                 receipt = value["receipts"][pub]
                 if not isinstance(receipt, dict) or receipt.get("batch_id") != batch:
@@ -539,19 +566,19 @@ def register_batch_routes(blueprint, store, human, maintainer, publisher, checke
                 shared = observation
                 person = publication(db, pub)
                 _, result = checked_row(db, person)
-                db.execute("UPDATE people_publication_assignments SET error=NULL WHERE publication=? AND kind=?", (pub, kind))
                 other = "transparent" if kind == "original" else "original"
                 paired = db.execute("SELECT state,receipt FROM people_publication_targets WHERE publication=? AND kind=?", (pub, other)).fetchone()
                 issue = value["issues"].get(pub)
+                db.execute("UPDATE people_publication_assignments SET error=? WHERE publication=? AND kind=?", (issue, pub, kind))
                 if receipt.get("state") == "merged_verified" and paired["state"] == "merged_verified" and not issue and person["status"] != "published":
                     if value["partners"].get(pub) != json.loads(paired["receipt"])["pr"]:
                         raise JobError("Verify the paired merge before completing publication.")
                     db.execute("UPDATE people_publication_assignments SET error=NULL WHERE publication=? AND kind=?", (pub, other))
                 blocked = db.execute("SELECT error FROM people_publication_assignments WHERE publication=? AND error IS NOT NULL ORDER BY kind LIMIT 1", (pub,)).fetchone()
                 reason = issue or (blocked["error"] if blocked else None)
-                record_receipts(db, person, result, {"targets": {kind: receipt}}, batch_id=batch, block_completion=bool(reason))
+                record_receipts(db, person, result, {"targets": {kind: receipt}}, batch_id=batch, block_completion=bool(reason) and person["status"] != "published")
                 if reason:
-                    attention(db, pub, reason)
+                    attention(db, pub, reason, batch, kind, propagated=not issue)
             pr, state, *_ = shared
             missing = len(value["receipts"]) != len(items)
             if missing and state != "merged_verified":

@@ -28,7 +28,16 @@ REVIEW_SECONDS = 600
 STAGE_SECONDS = 86400
 MAX_ACTIVE_STAGES_PER_ACTOR = 1000
 STATES = {"queued": "Queued", "leased": "Processing", "processed": "Completed", "requires_review": "Requires review", "dead": "Failed", "cancelled": "Cancelled"}
-WORKFLOW_FILTERS = {"Requires QA intervention", "Awaiting review", "Approved / Ready to publish", "Failed / Needs attention", "Action required"}
+PUBLICATION_ATTENTION = "Publication needs attention"
+PUBLICATION_WORKFLOWS = {
+    "queued": "Publishing",
+    "publishing": "Publishing",
+    "awaiting_merge": "PRs awaiting merge",
+    "partially_merged": "Partially merged",
+    "published": "Published",
+    "needs_attention": PUBLICATION_ATTENTION,
+}
+WORKFLOW_FILTERS = {"Requires QA intervention", "Awaiting review", "Approved / Ready to publish", "Failed / Needs attention", "Action required", *PUBLICATION_WORKFLOWS.values()}
 urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
 
 
@@ -395,19 +404,9 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         latest = {}
         for row in rows:
             latest.setdefault(row["tmdb_id"], job_summary(row))
-        # A persisted approval alone is insufficient if its source or output
-        # bytes have disappeared or changed since the human decision.
         with store.transaction(read=True) as db:
             for job in latest.values():
-                if job["approved"]:
-                    try:
-                        _row, result = verified_approval_result(db, job["id"], verify_images=False)
-                        approval = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (job["id"],)).fetchone()
-                        if not approval or approval["revision"] != result["revision"] or approval["binding"] != encoded(result["approval_binding"]):
-                            raise JobError("The saved approval does not bind this result.")
-                    except (JobError, KeyError, ValueError, TypeError):
-                        job["approved"] = False
-                        job["approval_integrity_failed"] = True
+                check_summary_approval(db, job)
         candidates = []
         counts = {key: 0 for key in ("all", "Unclaimed", "Ready to process", *STATES.values(), "Not queued", *WORKFLOW_FILTERS)}
         seen = set()
@@ -431,25 +430,17 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
             cached_existing = person.get("people_image_status") == "complete" or cached_statuses == ["present", "present"]
             cached_partial = cached_statuses in (["present", "missing"], ["missing", "present"])
             ready = bool(owner and (job is None or job.get("rejected")) and not cached_existing and not cached_partial)
-            if job and job.get("approval_integrity_failed"):
+            publication_workflow = PUBLICATION_WORKFLOWS.get(job["publication_status"]) if job else None
+            if publication_workflow:
+                workflow = publication_workflow
+            elif job and job.get("approval_integrity_failed"):
                 workflow = "Failed / Needs attention"
             elif job and not job.get("rejected"):
                 workflow = {
                     "Queued": "Queued",
                     "Processing": "Processing",
                     "Requires review": "Requires QA intervention",
-                    "Completed": (
-                        {
-                            "queued": "Publishing",
-                            "publishing": "Publishing",
-                            "awaiting_merge": "PRs awaiting merge",
-                            "partially_merged": "Partially merged",
-                            "published": "Published",
-                            "needs_attention": "Failed / Needs attention",
-                        }.get(job.get("publication_status"), "Approved / Ready to publish")
-                        if job.get("approved")
-                        else "Awaiting review"
-                    ),
+                    "Completed": "Approved / Ready to publish" if job.get("approved") else "Awaiting review",
                     "Failed": "Failed / Needs attention",
                     "Cancelled": "Failed / Needs attention",
                 }[status]
@@ -459,7 +450,7 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     if cached_existing
                     else "Failed / Needs attention" if cached_partial else "Unclaimed" if not owner else "Ready to process" if ready else "Claimed"
                 )
-            action_required = workflow in {"Requires QA intervention", "Awaiting review", "Failed / Needs attention"}
+            action_required = workflow in {"Requires QA intervention", "Awaiting review", "Failed / Needs attention", PUBLICATION_ATTENTION}
             counts["all"] += 1
             counts[status] += 1
             if not owner:
@@ -1050,6 +1041,20 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                     raise JobError("An output artifact failed integrity verification.")
         return row, result
 
+    def has_verified_approval(db, job):
+        # A saved approval records the milestone. Publication still requires intact artifacts.
+        try:
+            _, result = verified_approval_result(db, job, verify_images=False)
+            approval = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (job,)).fetchone()
+            return bool(approval and approval["revision"] == result["revision"] and approval["binding"] == encoded(result["approval_binding"]))
+        except (JobError, KeyError, ValueError, TypeError):
+            return False
+
+    def check_summary_approval(db, job):
+        if job["approved"] and not has_verified_approval(db, job["id"]):
+            job["approved"] = False
+            job["approval_integrity_failed"] = True
+
     from .people_publication import register_publication_routes
 
     register_publication_routes(blueprint, store, human, maintainer, verified_approval_result)
@@ -1207,7 +1212,10 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 "SELECT j.*,s.name AS submitter_name,s.owner_name, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected, EXISTS(SELECT 1 FROM people_result_approvals a WHERE a.job=j.id) AS approved, (SELECT status FROM people_publications p WHERE p.job=j.id) AS publication_status FROM people_jobs j LEFT JOIN people_job_submitters s ON s.job=j.id WHERE j.tmdb_id=? ORDER BY j.created DESC,j.rowid DESC LIMIT 50",
                 (person_id,),
             ).fetchall()
-        return jsonify(tmdb_id=person_id, claimant=owner["name"], jobs=[job_summary(row, owner["name"]) for row in rows])
+            jobs = [job_summary(row, owner["name"]) for row in rows]
+            if jobs:
+                check_summary_approval(db, jobs[0])
+        return jsonify(tmdb_id=person_id, claimant=owner["name"], jobs=jobs)
 
     def card_statuses(ids):
         """Project only lifecycle state; use the same approval integrity checks as the console."""
@@ -1217,7 +1225,8 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
         with store.transaction(read=True) as db:
             rows = db.execute(
                 f"SELECT j.*, EXISTS(SELECT 1 FROM people_result_rejections r WHERE r.job=j.id) AS rejected, "
-                f"EXISTS(SELECT 1 FROM people_result_approvals a WHERE a.job=j.id) AS approved "
+                f"EXISTS(SELECT 1 FROM people_result_approvals a WHERE a.job=j.id) AS approved, "
+                f"(SELECT status FROM people_publications p WHERE p.job=j.id) AS publication_status "
                 f"FROM people_jobs j WHERE j.tmdb_id IN ({placeholders}) AND j.rowid=(SELECT latest.rowid FROM people_jobs latest "
                 "WHERE latest.tmdb_id=j.tmdb_id ORDER BY latest.created DESC,latest.rowid DESC LIMIT 1)",
                 ids,
@@ -1227,15 +1236,10 @@ def register_processing_routes(blueprint, store, verify_person, inventory, human
                 status = row["status"]
                 if row["rejected"]:
                     status = "rejected"
+                elif row["publication_status"] in PUBLICATION_WORKFLOWS:
+                    status = f"publication_{row['publication_status']}"
                 elif status == "processed" and row["approved"]:
-                    try:
-                        _, result = verified_approval_result(db, row["id"], verify_images=False)
-                        approval = db.execute("SELECT revision,binding FROM people_result_approvals WHERE job=?", (row["id"],)).fetchone()
-                        if approval["revision"] != result["revision"] or approval["binding"] != encoded(result["approval_binding"]):
-                            raise JobError("Saved approval binding failed verification.")
-                        status = "approved"
-                    except (JobError, KeyError, ValueError, TypeError):
-                        status = "approval_integrity_failed"
+                    status = "approved" if has_verified_approval(db, row["id"]) else "approval_integrity_failed"
                 statuses[row["tmdb_id"]] = status
             return statuses
 

@@ -21,6 +21,16 @@ Use `/api/people-publisher/batches/<id>` as the base path.
 
 The standalone publisher is in [DIC PR #90](https://github.com/Kometa-Team/Defaults-Image-Creation/pull/90). Its GitHub credential is scoped to the two artwork repositories. GitHub maintainers review and merge the drafts.
 
+## Publication needs attention
+
+The Processing Console keeps completed processing, Maintainer review, approval, and readiness visible when GitHub publication needs attention. **Show publication status** lists each repository target's receipt state, current batch, and reported failure code. One target can have a verified merge while the other needs attention. A batch marked **Replanned** retains its original scope while eligible members move to child batches.
+
+`publication_member_unavailable` comes from the [publisher's preflight check](https://github.com/Kometa-Team/Defaults-Image-Creation/blob/3b4f97fcc55897ac6672b27781d4edca865920a5/create_people_posters/publisher_batches.py#L194-L243). Logscan marks a member blocked when the same person's paired repository target has a recorded assignment error, or when the approved result binding fails validation. In an unsealed batch the publisher can exclude that member and replan the rest. A sealed batch with an unavailable member reports `sealed_batch_preflight_failed` for the batch.
+
+For Adam Young (TMDb 2223768), the reported code is consistent with a failure on his paired JPEG or PNG target. The code alone cannot confirm that cause, and the production batch records were unavailable for this investigation. Check both assigned targets and the earlier failure events for a paired-target error or evidence of an approval integrity problem. A different person's assignment error does not directly set Adam's blocked flag.
+
+After resolving the cause, a verified Maintainer can explicitly confirm **Retry publication**. This reuses the saved publication authorization and approved revision, and can resume a shared repository batch. Retries retain existing receipts. A closed PR or a target excluded from an unsealed batch can require a replacement batch for that target.
+
 ## Operational safety
 
 Back up the SQLite database and artifacts consistently before deploying any schema change. New tables and triggers are additive. Preserve publication events, scope, and receipt data during rollback. Use synthetic approvals to qualify the reviewed pair before enabling publication.

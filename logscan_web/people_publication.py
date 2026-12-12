@@ -105,6 +105,13 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
             }
         return {"id": row["id"], "job_id": row["job"], "tmdb_id": row["tmdb_id"], "revision": row["revision"], "status": row["status"], "error": row["error"], "targets": targets}
 
+    def status_projection(db, row):
+        status = projection(db, row)
+        status["error"] = public_error_code(status["error"])
+        for kind, batch in assigned_batch_states(db, row["id"]).items():
+            status["targets"][kind]["batch"] = batch
+        return status
+
     def save_publication(db, row, result, actor):
         pub = uuid.uuid4().hex
         db.execute(
@@ -164,7 +171,7 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
         human()
         with store.transaction(read=True) as db:
             row = db.execute("SELECT * FROM people_publications WHERE job=?", (job,)).fetchone()
-            return jsonify(publication=projection(db, row) if row else None)
+            return jsonify(publication=status_projection(db, row) if row else None)
 
     @blueprint.post("/api/people/publications/<pub>/retry")
     def retry_publication(pub):
@@ -183,7 +190,7 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                 event(db, pub, "retry_requested", member["id"])
             elif row["status"] not in ("queued", "publishing"):
                 raise JobError("This publication does not need retrying.")
-            return jsonify(publication=projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()))
+            return jsonify(publication=status_projection(db, db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()))
 
     @blueprint.post("/api/people-publisher/lease")
     def lease_publication():
@@ -355,6 +362,6 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
                 raise JobError("Record this publication through its batch.")
             return jsonify(publication=record_receipts(db, row, result, request.get_json(silent=True)))
 
-    from .people_publication_batch import register_batch_routes
+    from .people_publication_batch import assigned_batch_states, public_error_code, register_batch_routes
 
     retry_batches = register_batch_routes(blueprint, store, human, maintainer, publisher, checked, projection, save_publication, record_receipts, event)

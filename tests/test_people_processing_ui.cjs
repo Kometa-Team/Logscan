@@ -10,10 +10,10 @@ test("dashboard keeps overlapping filters available without crowding primary wor
   const [primary, rest] = template.split('<details class="processing-more-statuses">');
   assert.ok(rest, "additional filters are in a collapsed disclosure");
   const additional = rest.split("</details>")[0];
-  for (const id of ["unclaimed", "ready", "queued", "processing", "awaiting-review", "qa-intervention", "approved", "needs-attention", "all"]) {
+  for (const id of ["unclaimed", "ready", "queued", "processing", "awaiting-review", "qa-intervention", "approved", "publication-attention", "all"]) {
     assert.match(primary, new RegExp(`id="processing-${id}"`));
   }
-  for (const id of ["completed", "requires-review", "failed", "cancelled", "action-required"]) {
+  for (const id of ["completed", "requires-review", "failed", "cancelled", "action-required", "needs-attention"]) {
     assert.match(additional, new RegExp(`id="processing-${id}"`));
   }
   assert.match(rest, /Counts can overlap/);
@@ -786,7 +786,7 @@ test("each queue state renders safe actions while completed output stays explici
     const h = harness(() => ({ ...listed, people: [{ ...person, job }] }));
     h.ui.authorization(verified); await h.click("open");
     assert.ok(all(h.get("rows").children[0]).some((item) => item.textContent === expected), status);
-    if (status === "Completed") assert.ok(all(h.get("rows").children[0]).some((item) => item.textContent.includes("not approved")));
+    if (status === "Completed") assert.ok(all(h.get("rows").children[0]).some((item) => item.textContent.includes("Approval is pending")));
   }
 });
 
@@ -1025,6 +1025,55 @@ test("publication controls expose confirmation and per-repository PR status", ()
   assert.match(source, /Partially merged/);
   assert.match(source, /Retry publication/);
   assert.match(source, /github\.com\/\$\{target\.repository\}\/pull/);
+});
+
+test("publication attention keeps processing milestones and retries only the existing publication", async () => {
+  let retried = false;
+  const workflow = "Publication needs attention";
+  const job = { id: "job", status: "Completed", approved: true, publication_status: "needs_attention" };
+  const h = harness((path) => {
+    if (path.endsWith("/pub1/retry")) { retried = true; return {}; }
+    if (path.endsWith("/job/publication")) return { publication: {
+      id: "pub1", status: "needs_attention", error: "publication_member_unavailable",
+      targets: {
+        original: { state: "merged_verified", repository: "Kometa-Team/People-Images-1500", receipt: { pr: 23 }, batch: { id: "jpeg-batch", status: "done", pr: 23 } },
+        transparent: { state: "pending", repository: "Kometa-Team/People-Images-transparent-1500", batch: { id: "png-batch", status: "split", error: "publication_member_unavailable" } },
+      },
+    } };
+    return { ...listed, counts: { Failed: 0, [workflow]: retried ? 0 : 1 }, people: retried ? [] : [{ ...person, workflow, job }] };
+  });
+  h.ui.authorization(verified);
+  await h.click("open");
+  await h.click("publication-attention");
+  assert.equal(h.get("count-failed").textContent, "0");
+  assert.equal(h.get("count-publication-attention").textContent, "1");
+  assert.match(h.calls.at(-1).path, /status=Publication\+needs\+attention/);
+  const find = (label) => all(h.get("rows")).find((item) => item.textContent === label);
+  const steps = all(h.get("rows")).find((item) => item.className === "processing-workflow").children;
+  for (const label of ["Processing", "Awaiting review", "Approved", "Ready to publish"]) {
+    assert.equal(steps.find((step) => step.children[0].textContent === label).className, "done");
+  }
+  const active = steps.find((step) => step["aria-current"] === "step");
+  assert.equal(active.className, "blocked");
+  assert.deepEqual(active.children.map((item) => item.textContent), ["GitHub Publishing", "Needs attention"]);
+  assert.ok(all(h.get("rows")).some((item) => item.textContent.includes("GitHub Publishing · Needs attention")));
+  for (const label of ["Retry processing", "Choose a TMDb photograph", "Reject result and choose another photo", "Publish"]) assert.equal(find(label), undefined);
+  await find("Show publication status").events.click();
+  const details = all(h.get("rows"));
+  assert.ok(details.some((item) => item.textContent.includes("Batch png-batch · Replanned")));
+  assert.ok(details.some((item) => item.textContent.includes("Check the paired repository target")));
+  assert.ok(details.some((item) => item.textContent.includes("Original JPEG · Merge verified")));
+  assert.equal(details.find((item) => item.textContent === " PR #23").href, "https://github.com/Kometa-Team/People-Images-1500/pull/23");
+  const retry = find("Retry publication");
+  h.context.window.ConfirmDialog.show = async () => false;
+  await retry.events.click();
+  assert.equal(retried, false);
+  h.context.window.ConfirmDialog.show = async () => true;
+  await retry.events.click();
+  const posts = h.calls.filter((call) => call.options.method === "POST");
+  assert.deepEqual(posts.map((call) => call.path), ["/api/people/publications/pub1/retry"]);
+  assert.deepEqual(JSON.parse(posts[0].options.body), { confirmation: "retry" });
+  assert.equal(h.get("count-publication-attention").textContent, "0");
 });
 
 test("publication requires confirmation and submits the approved revision", async () => {

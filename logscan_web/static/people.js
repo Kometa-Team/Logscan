@@ -165,6 +165,12 @@ function workflowDisplay(person) {
     requires_review: ["Requires QA intervention", "Review the quality findings.", 2],
     processed: ["Awaiting human review", "Review processed artwork.", 2],
     approved: ["Approved — awaiting publication", "Waiting for GitHub publication.", 3],
+    publication_queued: ["Queued for GitHub publication", "Waiting for the publisher.", 3],
+    publication_publishing: ["GitHub Publishing", "Waiting for the publisher.", 3],
+    publication_awaiting_merge: ["GitHub PRs awaiting merge", "Review the publication pull requests.", 3],
+    publication_partially_merged: ["Partially merged on GitHub", "Review the remaining GitHub target.", 3],
+    publication_needs_attention: ["GitHub Publishing · Needs attention", "Review the publication issue with a Maintainer.", 3],
+    publication_published: ["Published on GitHub", "Both repository images are published.", 3],
     approval_integrity_failed: ["Approval needs attention", "Review the result and its integrity evidence.", 2],
     dead: ["Processing failed", "Review the processing failure.", 1],
     cancelled: ["Processing cancelled", "Review the cancelled job.", 1],
@@ -244,7 +250,7 @@ function ownershipControls(person) {
       dead: "Processing failed",
       cancelled: "Processing cancelled",
     };
-    prepare.textContent = statuses[person.processing_status] || "Prepare artwork";
+    prepare.textContent = person.processing_status?.startsWith("publication_") ? "Review GitHub publication" : statuses[person.processing_status] || "Prepare artwork";
     prepare.addEventListener("click", () => window.PeopleProcessing?.individual(person));
     area.append(prepare);
   }
