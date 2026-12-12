@@ -121,6 +121,9 @@ test("People cards show truthful workflow steps without legacy actions", () => {
     ["requires_review", "Requires QA intervention", "Review"], ["processed", "Awaiting human review", "Review"],
     ["approved", "Approved — awaiting publication", "Publish"], ["dead", "Processing failed", "Process"],
     ["approval_integrity_failed", "Approval needs attention", "Review"],
+    ["publication_needs_attention", "GitHub Publishing · Needs attention", "Publish"],
+    ["publication_partially_merged", "Partially merged on GitHub", "Publish"],
+    ["publication_published", "Published on GitHub", "Publish"],
   ];
   for (const [status, label, step] of cases) {
     const view = h.sandbox.workflowDisplay({ ...base, processing_status: status });
@@ -795,7 +798,7 @@ test("claimed cards show the actual processing step and open individual review",
   const h = searchHarness([]);
   const opened = [];
   h.sandbox.window.PeopleProcessing = { individual: (person) => opened.push(person) };
-  for (const [status, label] of [[undefined, "Prepare artwork"], ["queued", "Queued for processing"], ["leased", "Processing artwork"], ["processed", "Review processed artwork"], ["requires_review", "Review required"], ["dead", "Processing failed"], ["cancelled", "Processing cancelled"]]) {
+  for (const [status, label] of [[undefined, "Prepare artwork"], ["queued", "Queued for processing"], ["leased", "Processing artwork"], ["processed", "Review processed artwork"], ["requires_review", "Review required"], ["dead", "Processing failed"], ["cancelled", "Processing cancelled"], ["publication_needs_attention", "Review GitHub publication"]]) {
     const person = { tmdb_id: 777, ownership_visible: true, is_owner: true, processing_status: status };
     const area = h.sandbox.ownershipControls(person);
     const prepare = area.children.find((child) => child.textContent === label);

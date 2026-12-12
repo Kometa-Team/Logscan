@@ -12,7 +12,7 @@
       <button id="processing-awaiting-review" data-tone="review" type="button" aria-pressed="false">Awaiting review <span id="processing-count-awaiting-review">&#8212;</span></button>
       <button id="processing-qa-intervention" data-tone="warning" type="button" aria-pressed="false">Requires QA intervention <span id="processing-count-qa-intervention">&#8212;</span></button>
       <button id="processing-approved" data-tone="approved" type="button" aria-pressed="false">Approved / Ready to publish <span id="processing-count-approved">&#8212;</span></button>
-      <button id="processing-needs-attention" data-tone="error" type="button" aria-pressed="false">Failed / Needs attention <span id="processing-count-needs-attention">&#8212;</span></button>
+      <button id="processing-publication-attention" data-tone="error" type="button" aria-pressed="false">Publication needs attention <span id="processing-count-publication-attention">&#8212;</span></button>
       <button id="processing-all" data-tone="neutral" type="button" aria-pressed="false">All requests <span id="processing-count-all">—</span></button>
     </div>
     <details class="processing-more-statuses">
@@ -20,7 +20,8 @@
       <div class="processing-status-dashboard" role="group" aria-label="Additional status filters">
       <button id="processing-completed" data-tone="active" type="button" aria-pressed="false">Processed <span id="processing-count-completed">—</span></button>
       <button id="processing-requires-review" data-tone="warning" type="button" aria-pressed="false">Requires review <span id="processing-count-requires-review">—</span></button>
-      <button id="processing-failed" data-tone="error" type="button" aria-pressed="false">Failed <span id="processing-count-failed">—</span></button>
+      <button id="processing-failed" data-tone="error" type="button" aria-pressed="false">Processing failed <span id="processing-count-failed">—</span></button>
+      <button id="processing-needs-attention" data-tone="error" type="button" aria-pressed="false">Workflow needs attention <span id="processing-count-needs-attention">&#8212;</span></button>
       <button id="processing-cancelled" data-tone="neutral" type="button" aria-pressed="false">Cancelled <span id="processing-count-cancelled">—</span></button>
       <button id="processing-action-required" data-tone="review" type="button" aria-pressed="false">Action required <span id="processing-count-action-required">&#8212;</span></button>
       </div>
@@ -31,7 +32,7 @@
     <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>
     <details><summary>Advanced filters</summary>
       <label>Claim<select id="processing-claim"><option value="all">All</option><option value="claimed">Claimed</option><option value="unclaimed">Unclaimed</option></select></label>
-      <label id="processing-status-label">View<select id="processing-status"><option value="Ready to process" selected>Awaiting verification</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option>Failed</option><option>Cancelled</option><option>Action required</option><option>Requires QA intervention</option><option>Awaiting review</option><option>Approved / Ready to publish</option><option>Failed / Needs attention</option></select></label>
+      <label id="processing-status-label">View<select id="processing-status"><option value="Ready to process" selected>Awaiting verification</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option value="Failed">Processing failed</option><option>Cancelled</option><option>Action required</option><option>Requires QA intervention</option><option>Awaiting review</option><option>Approved / Ready to publish</option><option>Publishing</option><option>PRs awaiting merge</option><option>Partially merged</option><option>Published</option><option>Publication needs attention</option><option value="Failed / Needs attention">Workflow needs attention</option></select></label>
       <label id="processing-source-label">Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
     </details>
     <button type="submit" class="secondary-button">Filter</button>

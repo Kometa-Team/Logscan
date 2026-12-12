@@ -1,6 +1,7 @@
 """Focused human-console tests; fake workers, no models or publication."""
 
 import io
+import hashlib
 import importlib.util
 import json
 import os
@@ -1772,6 +1773,7 @@ def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp
     contributor, contributor_headers = login(app, "111")
     assert contributor.post("/api/people/publications", json=request_body, headers=contributor_headers).status_code == 403
     assert client.post("/api/people/publications", json=request_body).status_code == 403
+    assert client.get("/api/people/processing").json["people"][0]["workflow"] == "Approved / Ready to publish"
     first = client.post("/api/people/publications", json=request_body, headers=headers)
     assert first.status_code == 200 and first.json["publications"][0]["status"] == "queued"
     pub = first.json["publications"][0]["id"]
@@ -1789,8 +1791,6 @@ def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp
     for kind in ("original", "transparent"):
         artifact = client.get(f"/api/people-publisher/{pub}/artifacts/{kind}", headers=leased)
         assert artifact.status_code == 200
-        import hashlib
-
         assert hashlib.sha256(artifact.data).hexdigest() == result["outputs"][kind]["sha256"]
     receipts = {}
     for kind, repo, extension in (("original", "People-Images-1500", "jpg"), ("transparent", "People-Images-transparent-1500", "png")):
@@ -1826,10 +1826,36 @@ def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp
     assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": bad_first}}, headers=leased).status_code == 409
     partial = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": merged}}, headers=leased)
     assert partial.status_code == 200 and partial.json["publication"]["status"] == "partially_merged"
+    assert client.get("/api/people/processing", query_string={"status": "Partially merged"}).json["total"] == 1
     lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
     leased = {**auth, "X-Publication-Lease": lease["lease"]}
     mismatched = {**merged, "pr": 99}
     assert client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"original": mismatched}}, headers=leased).status_code == 409
+    assert client.post(f"/api/people-publisher/{pub}/failure", json={"code": "github_unavailable"}, headers=leased).status_code == 200
+    failure = client.get("/api/people/processing", query_string={"status": "Publication needs attention"}).json
+    assert failure["total"] == 1
+    assert failure["people"][0]["workflow"] == "Publication needs attention"
+    job_summary = failure["people"][0]["job"]
+    assert job_summary["status"] == "Completed" and job_summary["approved"] and not job_summary["can_recover_infrastructure"]
+    assert job_summary["result_revision"] == result["revision"]
+    assert {key: failure["counts"][key] for key in ("Completed", "Failed", "Failed / Needs attention", "Action required", "Publication needs attention")} == {
+        "Completed": 1,
+        "Failed": 0,
+        "Failed / Needs attention": 0,
+        "Action required": 1,
+        "Publication needs attention": 1,
+    }
+    assert client.get("/api/people/processing", query_string={"status": "Failed"}).json["total"] == 0
+    assert app.blueprints["people_jobs"].card_statuses([777])[777] == "publication_needs_attention"
+    assert contributor.get("/api/people/tmdb-777/processing").json["jobs"][0]["publication_status"] == "needs_attention"
+    failed = contributor.get(f"/api/people/jobs/{job}/publication").json["publication"]
+    assert failed["error"] == "github_unavailable" and failed["targets"]["original"]["receipt"] == merged
+    assert client.post("/api/people-publisher/lease", headers=auth).json["publication"] is None
+    retry = client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers)
+    assert retry.json["publication"]["id"] == pub and retry.json["publication"]["targets"]["original"]["receipt"] == merged
+    lease = client.post("/api/people-publisher/lease", headers=auth).json["publication"]
+    assert lease["id"] == pub and lease["lease"] != leased["X-Publication-Lease"]
+    leased = {**auth, "X-Publication-Lease": lease["lease"]}
     merged_png = {
         **receipts["transparent"],
         "state": "merged_verified",
@@ -1844,10 +1870,13 @@ def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp
     finished = client.post(f"/api/people-publisher/{pub}/receipts", json={"targets": {"transparent": merged_png}}, headers=leased)
     assert finished.status_code == 200 and finished.json["publication"]["status"] == "published"
     assert client.get("/api/people/processing").json["people"][0]["workflow"] == "Published"
+    assert client.get("/api/people/processing").json["counts"]["Publication needs attention"] == 0
+    assert app.blueprints["people_jobs"].card_statuses([777])[777] == "publication_published"
     assert client.get("/api/people/tmdb-777/processing").json["jobs"][0]["published"] is True
     with store.transaction(read=True) as db:
         assert db.execute("SELECT COUNT(*) FROM people_result_approvals WHERE job=?", (job,)).fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM people_publications WHERE job=?", (job,)).fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM people_jobs WHERE tmdb_id=777").fetchone()[0] == 1
 
 
 def test_publication_reclaims_expired_lease_and_preserves_failure_history(console, monkeypatch, tmp_path):
@@ -1956,6 +1985,11 @@ def test_publication_missing_artifact_does_not_block_queue(console, monkeypatch,
     auth = {"Authorization": "Bearer " + tokenfile.read_text()}
     assert client.post("/api/people-publisher/lease", headers=auth).json == {"publication": None, "attention": "approval_integrity_failed"}
     assert client.get(f"/api/people/jobs/{job}/publication").json["publication"]["status"] == "needs_attention"
+    item = client.get("/api/people/processing").json["people"][0]
+    assert item["workflow"] == "Publication needs attention"
+    assert item["job"]["status"] == "Completed" and item["job"]["approval_integrity_failed"]
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT revision FROM people_result_approvals WHERE job=?", (job,)).fetchone()[0] == result["revision"]
     assert client.post("/api/people-publisher/lease", headers=auth).json == {"publication": None}
     assert client.post(f"/api/people/publications/{pub}/retry", json={"confirmation": "retry"}, headers=headers).status_code == 409
 
@@ -2054,6 +2088,128 @@ def test_automatic_publication_plan_splits_each_repository_independently(console
     with store.transaction(read=True) as db:
         assert db.execute("SELECT count(*) FROM people_publications").fetchone()[0] == 3
         assert db.execute("SELECT count(*) FROM people_publication_batch_members").fetchone()[0] == 6
+
+
+def test_paired_batch_failure_replans_and_recovers_the_same_publication(console, monkeypatch, tmp_path):
+    app, store, _, _ = console
+    client, headers, job, result = completed_for_approval(console)
+    app.config["TEST_TMDB_NAMES"] = {778: "Second Person"}
+    add_person(store, 778)
+    assert submit(client, headers, review(client, headers, ids=(778,))).status_code == 200
+    worker = FakeWorker(app, store)
+    worker.lease()
+    assert worker.result().status_code == 200
+    other_job = worker.job
+    for jid in (job, other_job):
+        review_data = client.get(f"/api/people/jobs/{jid}/review").json
+        approval = {key: review_data[key] for key in ("revision", "approval_binding")}
+        assert client.post(f"/api/people/jobs/{jid}/approve", json=approval, headers=headers).status_code == 200
+
+    plan = client.post("/api/people/publications/plan", json={"all": True}, headers=headers).json
+    recorded = client.post("/api/people/publications/confirm", json={"selection": {"all": True}, "fingerprint": plan["fingerprint"]}, headers=headers)
+    assert recorded.status_code == 200 and recorded.json["authorized"] == 2 and recorded.json["pr_count"] == 2
+    status_path = f"/api/people/jobs/{job}/publication"
+    pub = client.get(status_path).json["publication"]["id"]
+    other_pub = client.get(f"/api/people/jobs/{other_job}/publication").json["publication"]["id"]
+    tokenfile = tmp_path / "publisher-token"
+    tokenfile.write_text("a" * 48)
+    monkeypatch.setenv("PEOPLE_PUBLISHER_TOKEN_FILE", str(tokenfile))
+    auth = {"Authorization": "Bearer " + tokenfile.read_text()}
+    base = "/api/people-publisher/batches"
+
+    def lease():
+        response = client.post(f"{base}/lease", headers=auth)
+        assert response.status_code == 200
+        return response.json["batch"]
+
+    def publish_step(batch, action, body, expected=200):
+        response = client.post(f"{base}/{batch['id']}/{action}", json=body, headers={**auth, "X-Publication-Lease": batch["lease"]})
+        assert response.status_code == expected, response.json
+        return response.json
+
+    def split(batch, code):
+        return publish_step(batch, "split", {"files": 100, "bytes": 1_500_000_000, "exclude": {pub: code}})["batches"]
+
+    def observe(batch, pr, *, state="merged_verified", paired_pr=None):
+        (item,) = batch["members"]
+        data = store.blob(item["sha256"])
+        blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        publish_step(batch, "seal", {"blobs": {item["publication"]: blob}})
+        merged = state == "merged_verified"
+        receipt = {
+            "repository": batch["repository"],
+            "path": item["path"],
+            "pr": pr,
+            "state": state,
+            "merge_commit": "c" * 40 if merged else None,
+            "merged_at": "2026-12-12T12:00:00Z" if merged else None,
+            "default_branch": "main" if merged else None,
+            "default_commit": "a" * 40 if merged else None,
+            "sha256": item["sha256"] if merged else None,
+            "batch_id": batch["id"],
+        }
+        publish_step(batch, "results", {"receipts": {item["publication"]: receipt}, "partners": {item["publication"]: paired_pr} if paired_pr else {}, "issues": {}})
+        return receipt
+
+    original = lease()
+    assert original["kind"] == "original"
+    (orig_child,) = split(original, "published_file_conflict")
+    transparent = lease()
+    assert transparent["kind"] == "transparent"
+    assert {member["publication"]: member["blocked"] for member in transparent["members"]} == {pub: True, other_pub: False}
+    (png_child,) = split(transparent, "publication_member_unavailable")
+    publish_step(original, "heartbeat", {}, expected=409)
+    failed = client.get(status_path).json["publication"]
+    assert failed["status"] == "needs_attention" and failed["revision"] == result["revision"]
+    assert failed["targets"]["original"]["batch"] == {"id": original["id"], "status": "split", "pr": None, "error": "published_file_conflict"}
+    assert failed["targets"]["transparent"]["batch"] == {"id": transparent["id"], "status": "split", "pr": None, "error": "publication_member_unavailable"}
+    overview = {batch["id"]: batch for batch in client.get("/api/people/publications/batches").json["batches"]}
+    assert [issue["code"] for issue in overview[original["id"]]["issues"]] == ["published_file_conflict"]
+    assert [issue["code"] for issue in overview[transparent["id"]]["issues"]] == ["publication_member_unavailable"]
+    assert not overview[orig_child]["issues"] and not overview[png_child]["issues"]
+    assert "lease" not in failed["targets"]["original"]["batch"]
+
+    for batch_id, pr, partner in ((orig_child, 10, None), (png_child, 11, 10)):
+        child = lease()
+        assert child["id"] == batch_id and child["members"][0]["publication"] == other_pub
+        observe(child, pr, paired_pr=partner)
+    assert lease() is None
+
+    retry_path = f"/api/people/publications/{pub}/retry"
+    assert contributor_cannot_retry(app, pub)
+    assert client.post(retry_path, json={"confirmation": "retry"}).status_code == 403
+    queued = client.post(retry_path, json={"confirmation": "retry"}, headers=headers).json["publication"]
+    assert queued["id"] == pub and queued["status"] == "queued"
+    assert client.post(retry_path, json={"confirmation": "retry"}, headers=headers).json["publication"] == queued
+    next_original, next_transparent = lease(), lease()
+    assert next_original["id"] == queued["targets"]["original"]["batch"]["id"] != original["id"]
+    assert next_transparent["id"] == queued["targets"]["transparent"]["batch"]["id"] != transparent["id"]
+    assert all(not batch["members"][0]["blocked"] for batch in (next_original, next_transparent))
+    closed_receipt = observe(next_original, 12, state="pr_closed")
+    merged_png = observe(next_transparent, 13)
+    assert client.get(status_path).json["publication"]["error"] == "pull_request_closed"
+
+    queued = client.post(retry_path, json={"confirmation": "retry"}, headers=headers).json["publication"]
+    retry_batch = lease()
+    assert retry_batch["id"] == queued["targets"]["original"]["batch"]["id"] != next_original["id"]
+    publish_step(retry_batch, "results", {"code": "github_unavailable"})
+    queued_again = client.post(retry_path, json={"confirmation": "retry"}, headers=headers).json["publication"]
+    assert queued_again == queued
+    new_lease = lease()
+    assert new_lease["id"] == retry_batch["id"] and new_lease["lease"] != retry_batch["lease"]
+    publish_step(retry_batch, "heartbeat", {}, expected=409)
+    observe(new_lease, 14, paired_pr=13)
+    finished = client.get(status_path).json["publication"]
+    assert finished["id"] == pub and finished["status"] == "published"
+    assert finished["targets"]["transparent"]["receipt"] == merged_png
+    assert finished["targets"]["original"]["receipt"]["sha256"] == result["outputs"]["original"]["sha256"]
+    with store.transaction(read=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM people_publications").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM people_jobs").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM people_publication_batches").fetchone()[0] == 7
+        history = [json.loads(row[0]) for row in db.execute("SELECT detail FROM people_publication_events WHERE publication=? ORDER BY id", (pub,))]
+        assert {"kind": "original", "receipt": closed_receipt} in history
+        assert {"kind": "transparent", "code": "publication_member_unavailable", "batch_id": transparent["id"]} in history
 
 
 def test_automatic_batch_file_cap_handles_a_267_person_selection():
