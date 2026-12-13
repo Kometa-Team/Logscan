@@ -10,9 +10,17 @@ LOCK=/run/lock/logscan-update.lock
 CLI=/usr/local/bin/logscan
 ARCHIVE_ROOT=/
 COMPOSE=(docker compose --env-file "$APP/.env" -f "$APP/compose.yml")
+PUBLISHER=/opt/people-publisher
+PUBLISHER_COMPOSE=create_people_posters/publisher/compose.yml
+PUBLISHER_DOCKER=(docker compose -p publisher --env-file "$PUBLISHER/.env" -f "$PUBLISHER/$PUBLISHER_COMPOSE")
 
 stopped=0
+publisher_managed=0
+publisher_starting=0
 recover_service() {
+  if (( publisher_starting )); then
+    "${PUBLISHER_DOCKER[@]}" stop people-publisher || echo "WARNING: Could not stop the People publisher." >&2
+  fi
   if (( stopped )); then
     echo "Attempting to restart Logscan..." >&2
     "${COMPOSE[@]}" start logscan || echo "WARNING: Automatic restart failed." >&2
@@ -30,11 +38,80 @@ check_dependencies() {
   }
 }
 
+check_publisher() {
+  local pin="$PUBLISHER/logscan-publisher-revision" file cid checkout
+  [[ -e "$pin" || -L "$pin" ]] || return 0
+  [[ -d "$PUBLISHER" && ! -L "$PUBLISHER" ]] || { echo "Unsafe People publisher directory." >&2; return 1; }
+  for file in "$pin" "$PUBLISHER/.env" "$PUBLISHER/$PUBLISHER_COMPOSE"; do
+    [[ -f "$file" && $(realpath -e "$file") == "$file" ]] || {
+      echo "Missing or unsafe People publisher configuration." >&2; return 1;
+    }
+  done
+  publisher_target=$(cat "$pin")
+  checkout=$(git -C "$PUBLISHER" rev-parse --show-toplevel)
+  publisher_source=$(git -C "$PUBLISHER" rev-parse --verify HEAD)
+  if [[ "$checkout" != "$PUBLISHER" || ! "$publisher_target" =~ ^[0-9a-f]{40}$ || ! "$publisher_source" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "People publisher requires a DIC checkout and a full commit pin." >&2; return 1
+  fi
+  "${PUBLISHER_DOCKER[@]}" config --quiet
+  cid=$("${PUBLISHER_DOCKER[@]}" ps --all --quiet people-publisher)
+  publisher_state=absent
+  publisher_image=none
+  if [[ -n "$cid" ]]; then
+    [[ "$cid" =~ ^[0-9a-f]{12,64}$ ]] || { echo "Expected one People publisher container." >&2; return 1; }
+    publisher_state=$(docker inspect -f '{{.State.Status}}' "$cid")
+    case "$publisher_state" in
+      running|created|exited) ;;
+      *) echo "Unexpected People publisher container state." >&2; return 1 ;;
+    esac
+    publisher_image=$(docker inspect -f '{{.Image}}' "$cid")
+    [[ "$publisher_image" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid People publisher image ID." >&2; return 1; }
+  fi
+  publisher_managed=1
+}
+
+stage_publisher_update() {
+  local image
+  git -C "$PUBLISHER" diff --quiet HEAD -- || {
+    echo "Resolve local People publisher source changes before updating." >&2; return 1;
+  }
+  git -C "$PUBLISHER" fetch --no-tags origin refs/heads/main
+  git -C "$PUBLISHER" merge-base --is-ancestor "$publisher_target" FETCH_HEAD || {
+    echo "The pinned People publisher revision must be reachable from DIC main." >&2; return 1;
+  }
+  git -C "$PUBLISHER" switch --detach "$publisher_target"
+  "${PUBLISHER_DOCKER[@]}" config --quiet
+  "${PUBLISHER_DOCKER[@]}" build people-publisher
+  image=$(docker image inspect -f '{{.Id}}' kometa-people-publisher:local)
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid built People publisher image ID." >&2; return 1; }
+  docker run --rm --network none --read-only --cap-drop ALL "$image" --help >/dev/null
+}
+
+apply_publisher_update() {
+  local cid state
+  case "$publisher_state" in
+    absent) return 0 ;;
+    created|exited)
+      "${PUBLISHER_DOCKER[@]}" up --no-start --no-build --no-deps people-publisher
+      ;;
+    running)
+      publisher_starting=1
+      "${PUBLISHER_DOCKER[@]}" up -d --no-build --no-deps people-publisher
+      cid=$("${PUBLISHER_DOCKER[@]}" ps --quiet people-publisher)
+      [[ "$cid" =~ ^[0-9a-f]{12,64}$ ]] || { echo "People publisher is not running." >&2; return 1; }
+      state=$(docker inspect -f '{{.State.Status}}' "$cid")
+      [[ "$state" == running ]] || { echo "People publisher is not running." >&2; return 1; }
+      publisher_starting=0
+      ;;
+  esac
+}
+
 check_database_backup() {
   # Extract only verified ordinary data members into a private directory on the
   # backup filesystem. SQLite sidecars are retained for WAL-mode databases.
   python3 - "$1" "${3-$APP/data}" "$2" <<'PY'
 import os
+import re
 import sqlite3
 import sys
 import tarfile
@@ -45,6 +122,12 @@ archive, live_data, scratch = sys.argv[1:]
 prefix = PurePosixPath("opt/logscan/data")
 required_files = {"opt/logscan/.env", "opt/logscan/compose.yml", "usr/local/bin/logscan"}
 optional_files = {"opt/logscan/compose.yml.pre-oauth"}
+publisher_files = {
+    "opt/people-publisher/.env",
+    "opt/people-publisher/create_people_posters/publisher/compose.yml",
+    "opt/people-publisher/logscan-publisher-revision",
+    "publisher-state.txt",
+}
 expected = None
 if live_data:
     expected = set()
@@ -73,6 +156,14 @@ with tempfile.TemporaryDirectory(prefix=".verify-", dir=scratch) as temporary:
                     str(path) in seen or not (member.isfile() or member.isdir())):
                 raise SystemExit("Backup contains an unsafe or duplicate archive member.")
             seen.add(str(path))
+            if str(path) in publisher_files and member.isfile():
+                if path.name in ("publisher-state.txt", "logscan-publisher-revision"):
+                    pattern = (rb"[0-9a-f]{40}\n?" if path.name != "publisher-state.txt" else
+                               rb"Source commit: [0-9a-f]{40}\nContainer state: (?:absent|running|created|exited)\n"
+                               rb"Container image: (?:none|sha256:[0-9a-f]{64})\n")
+                    if member.size > 256 or not re.fullmatch(pattern, tar.extractfile(member).read()):
+                        raise SystemExit("Backup contains invalid People publisher metadata.")
+                continue
             if path != prefix and prefix not in path.parents:
                 if str(path) not in required_files | optional_files or not member.isfile():
                     raise SystemExit("Backup contains an unexpected archive member.")
@@ -96,6 +187,8 @@ with tempfile.TemporaryDirectory(prefix=".verify-", dir=scratch) as temporary:
                     output.write(block)
             if target.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
                 archived_databases.add(relative.as_posix())
+    if publisher_files & seen and not publisher_files.issubset(seen):
+        raise SystemExit("Backup is missing required People publisher files.")
     if str(prefix) not in seen or not required_files.issubset(seen):
         raise SystemExit("Backup is missing a required member.")
     if not archived_databases or (expected is not None and archived_databases != expected):
@@ -182,6 +275,7 @@ prune_backups() {
 make_backup() {
   local stamp destination archive data_kb free_kb entry_count required_kb commit
   check_dependencies
+  check_publisher
   [[ ! -L "$BACKUPS" ]] || { echo "Unsafe backup directory." >&2; return 1; }
   mkdir -p "$BACKUPS"
   chmod 700 "$BACKUPS"
@@ -192,7 +286,14 @@ make_backup() {
   [[ ! -L "$APP/compose.yml.pre-oauth" ]] || { echo "Unsafe optional Compose file." >&2; return 1; }
   [[ ! -f "$APP/compose.yml.pre-oauth" ]] || paths+=(opt/logscan/compose.yml.pre-oauth)
   [[ -f "$CLI" && ! -L "$CLI" ]] || { echo "Installed CLI is missing or unsafe." >&2; return 1; }
-  data_kb=$(du -sk --apparent-size "$APP/data" "$APP/.env" "$APP/compose.yml" "$CLI" ${paths[4]+"$APP/compose.yml.pre-oauth"} | awk '{total += $1} END {print total+0}')
+  if (( publisher_managed )); then
+    paths+=(opt/people-publisher/.env "opt/people-publisher/$PUBLISHER_COMPOSE" opt/people-publisher/logscan-publisher-revision)
+  fi
+  local path absolute_paths=()
+  for path in "${paths[@]}"; do
+    absolute_paths+=("${ARCHIVE_ROOT%/}/$path")
+  done
+  data_kb=$(du -sk --apparent-size "${absolute_paths[@]}" | awk '{total += $1} END {print total+0}')
   entry_count=$(find "$APP/data" -print | wc -l)
   free_kb=$(df -Pk "$BACKUPS" | awk 'NR==2 {print $4}')
   [[ "$data_kb" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ && "$entry_count" =~ ^[0-9]+$ ]] || { echo "Unable to determine free space." >&2; return 1; }
@@ -206,7 +307,16 @@ make_backup() {
   stopped=1
   "${COMPOSE[@]}" stop logscan
   echo "Creating backup: $destination"
-  tar -C "$ARCHIVE_ROOT" -cf "$archive" "${paths[@]}"
+  local metadata=()
+  if (( publisher_managed )); then
+    printf 'Source commit: %s\nContainer state: %s\nContainer image: %s\n' \
+      "$publisher_source" "$publisher_state" "$publisher_image" > "$destination/publisher-state.txt"
+    metadata=(-C "$destination" publisher-state.txt)
+  fi
+  tar -C "$ARCHIVE_ROOT" -cf "$archive" "${paths[@]}" "${metadata[@]}"
+  if (( publisher_managed )); then
+    rm -- "$destination/publisher-state.txt"
+  fi
   chmod 600 "$archive"
   tar -tf "$archive" >/dev/null
   echo "Verifying archived databases..."
@@ -273,6 +383,14 @@ case "${1:-}" in
   update)
     [[ $# == 1 ]] || { echo "Usage: logscan {backup|update|install}" >&2; exit 2; }
     make_backup
+    if (( publisher_managed )); then
+      echo "Staging the pinned People publisher image..."
+      stage_publisher_update
+      if [[ "$publisher_state" == running ]]; then
+        echo "Pausing the People publisher until Logscan is healthy..."
+        "${PUBLISHER_DOCKER[@]}" stop people-publisher
+      fi
+    fi
     echo "Updating Logscan from Git..."
     git -C "$APP" pull --ff-only
     echo "Building and starting Logscan..."
@@ -280,6 +398,10 @@ case "${1:-}" in
     "${COMPOSE[@]}" up -d --build logscan
     stopped=0
     check_health
+    if (( publisher_managed )); then
+      apply_publisher_update
+      echo "People publisher update completed (previous container state: $publisher_state)."
+    fi
     install_cli || { echo "Update completed but CLI upgrade failed; check the service and previous CLI." >&2; exit 1; }
     echo "Logscan update completed."
     ;;

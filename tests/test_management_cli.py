@@ -7,6 +7,7 @@ import os
 import pathlib
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -34,6 +35,7 @@ class ManagementCLI(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
         self.app = self.root / "opt/logscan"
+        self.publisher = self.root / "opt/people-publisher"
         self.backups = self.root / "opt/logscan-backups"
         self.cli = self.root / "usr/local/bin/logscan"
         self.lock = self.root / "run/logscan-update.lock"
@@ -54,6 +56,7 @@ class ManagementCLI(unittest.TestCase):
             "LOCK=/run/lock/logscan-update.lock": f"LOCK={self.lock}",
             "CLI=/usr/local/bin/logscan": f"CLI={self.cli}",
             "ARCHIVE_ROOT=/": f"ARCHIVE_ROOT={self.root}",
+            "PUBLISHER=/opt/people-publisher": f"PUBLISHER={self.publisher}",
         }
         for old, new in replacements.items():
             self.assertEqual(text.count(old), 1)
@@ -75,6 +78,16 @@ class ManagementCLI(unittest.TestCase):
 import json, os, subprocess, sys
 args = sys.argv[1:]
 with open(os.environ['CALL_LOG'], 'a') as out: out.write(json.dumps(args) + '\n')
+if args[:2] == ['image', 'inspect']:
+    print('sha256:' + 'b' * 64); sys.exit(0)
+if args[0] == 'run':
+    sys.exit(1 if os.getenv('FAIL_PUBLISHER_SMOKE') else 0)
+if args[0] == 'inspect' and args[3] == 'b' * 64:
+    print('sha256:' + 'b' * 64 if args[2] == '{{.Image}}' else os.environ['PUBLISHER_STATE'])
+    sys.exit(0)
+if args[:3] == ['compose', '-p', 'publisher']:
+    if 'ps' in args and os.environ['PUBLISHER_STATE'] != 'absent': print('b' * 64)
+    sys.exit(0)
 if args[0] == 'inspect':
     print('true' if '.State.Running' in args[2] else 'none')
     sys.exit(0)
@@ -90,6 +103,10 @@ sys.exit(1)
             "git",
             r"""#!/usr/bin/python3
 import os, sys
+if '--show-toplevel' in sys.argv:
+    print(sys.argv[2]); sys.exit(0)
+if any(command in sys.argv for command in ('diff', 'fetch', 'switch', 'merge-base')):
+    sys.exit(0)
 if 'rev-parse' in sys.argv:
     if os.getenv('FAIL_GIT_REV'): sys.exit(1)
     print('a' * 40); sys.exit(0)
@@ -111,6 +128,66 @@ sys.exit(1)
         if not self.log.exists():
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def configure_publisher(self):
+        compose = self.publisher / "create_people_posters/publisher/compose.yml"
+        compose.parent.mkdir(parents=True)
+        compose.write_text("services: {}\n")
+        (self.publisher / ".env").write_text("GITHUB_PUBLISHER_TOKEN_FILE=/elsewhere/token\n")
+        (self.publisher / "logscan-publisher-revision").write_text("c" * 40 + "\n")
+        (self.publisher / "token").write_text("secret outside backup scope\n")
+
+    def test_publisher_backup_records_configuration_and_state(self):
+        self.configure_publisher()
+        result = self.run_cli("backup", PUBLISHER_STATE="running")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup = next(self.backups.glob("auto-*"))
+        with tarfile.open(backup / "logscan.tar") as archive:
+            publisher_files = [name for name in archive.getnames() if name.startswith("opt/people-publisher/")]
+            self.assertCountEqual(
+                publisher_files,
+                [
+                    "opt/people-publisher/.env",
+                    "opt/people-publisher/create_people_posters/publisher/compose.yml",
+                    "opt/people-publisher/logscan-publisher-revision",
+                ],
+            )
+            self.assertIn(b"Container state: running", archive.extractfile("publisher-state.txt").read())
+        self.assertFalse(any("stop" in call and "people-publisher" in call for call in self.calls()))
+        self.assertEqual(self.run_cli("verify", backup).returncode, 0)
+
+    def check_publisher_update(self, state):
+        self.configure_publisher()
+        result = self.run_cli("update", PUBLISHER_STATE=state)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertTrue(any("build" in call and "people-publisher" in call for call in calls))
+        self.assertEqual(any("stop" in call and call[-1] == "people-publisher" for call in calls), state == "running")
+        return calls
+
+    def test_running_publisher_resumes_after_logscan_health_check(self):
+        calls = self.check_publisher_update("running")
+        server_probe = max(i for i, call in enumerate(calls) if "exec" in call)
+        publisher = next(i for i, call in enumerate(calls) if "up" in call and call[-1] == "people-publisher")
+        self.assertLess(server_probe, publisher)
+        self.assertIn("-d", calls[publisher])
+        self.assertNotIn("--no-start", calls[publisher])
+
+    def test_stopped_publisher_is_updated_without_starting(self):
+        calls = self.check_publisher_update("exited")
+        publisher = next(call for call in calls if "up" in call and call[-1] == "people-publisher")
+        self.assertIn("--no-start", publisher)
+
+    def test_absent_publisher_stays_absent(self):
+        calls = self.check_publisher_update("absent")
+        self.assertFalse(any("up" in call and "people-publisher" in call for call in calls))
+
+    def test_failed_publisher_smoke_does_not_update_logscan_or_start_publisher(self):
+        self.configure_publisher()
+        result = self.run_cli("update", PUBLISHER_STATE="running", FAIL_PUBLISHER_SMOKE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any("up" in call for call in self.calls()))
+        self.assertFalse(any("stop" in call and call[-1] == "people-publisher" for call in self.calls()))
 
     def test_backup_verifies_both_databases_and_http(self):
         result = self.run_cli("backup")

@@ -1053,6 +1053,8 @@ test("publication attention keeps processing milestones and retries only the exi
   for (const label of ["Processing", "Awaiting review", "Approved", "Ready to publish"]) {
     assert.equal(steps.find((step) => step.children[0].textContent === label).className, "done");
   }
+  const processing = steps.find((step) => step.children[0].textContent === "Processing");
+  assert.equal(processing.children[1].textContent, "AI worker");
   const active = steps.find((step) => step["aria-current"] === "step");
   assert.equal(active.className, "blocked");
   assert.deepEqual(active.children.map((item) => item.textContent), ["GitHub Publishing", "Needs attention"]);

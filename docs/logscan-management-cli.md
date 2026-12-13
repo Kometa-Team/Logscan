@@ -1,7 +1,8 @@
 # Logscan host management CLI
 
-The host CLI manages the existing `/opt/logscan` Compose deployment. It is not
-used by the container or the People worker. The commands below require the
+The host CLI manages the existing `/opt/logscan` Compose deployment and can also
+manage the People publisher on the same host. The AI worker has its own
+`people-worker` CLI. The commands below require the
 appropriate host administrator privileges. They are not deployment steps run by
 the repository or CI.
 
@@ -47,7 +48,7 @@ data to a private temporary directory on the backup filesystem; an interrupted
 process may leave a private `.verify-*` directory there for operator review.
 
 After a verified backup and healthy restart, update runs `git pull --ff-only`,
-rebuilds and starts only the `logscan` service, verifies HTTP health again, then
+rebuilds and starts the `logscan` service, verifies HTTP health again, then
 installs the newly checked-out CLI. It does not remove orphan containers. If Git,
 build, health, or CLI installation fails, the command reports failure; it does
 not automatically reset Git, restore data, or roll back the application image.
@@ -59,6 +60,39 @@ successful response from `/api/capabilities` inside the service container. A
 running container or absent Docker health check alone is not sufficient. This
 checks the local application endpoint, not public DNS, the reverse proxy, OAuth,
 or every application feature.
+
+## Manage the People publisher
+
+For the existing `/opt/people-publisher` Defaults-Image-Creation checkout,
+the CLI uses `.env`, `create_people_posters/publisher/compose.yml`, and the
+`publisher` Compose project. Opt in by creating the pin file below as the
+host administrator. Use the full DIC commit SHA reviewed for compatibility with
+the Logscan version being deployed. This example pins the current DIC checkout.
+
+```bash
+publisher_revision=$(sudo git -C /opt/people-publisher rev-parse --verify HEAD) &&
+  printf '%s\n' "$publisher_revision" | sudo tee /opt/people-publisher/logscan-publisher-revision >/dev/null
+```
+
+Backup adds the publisher Compose file, environment file and revision pin to
+the private archive. It records the checked-out source commit and the actual
+container image ID and state in `publisher-state.txt`. Logscan stores
+publication state and receipts in its own data directory. Protect the separately mounted publisher token files or arrange to issue replacement tokens. The backup
+excludes token mounts and Docker image layers.
+
+Update fetches DIC `main` and builds the pinned commit after confirming it is
+reachable from that branch. It runs an offline image smoke test before pausing
+a running publisher. After Logscan passes its HTTP health check, the CLI
+applies the new image and checks Docker state if the publisher was running.
+An existing stopped publisher stays stopped, and an absent publisher
+container stays absent. These checks leave GitHub token validation to the
+operator and do not perform a test publication.
+
+If staging fails, the previous container keeps its existing state. If update
+fails after pausing a running publisher, check Logscan health and revision
+compatibility before starting the publisher manually. Check the saved backup
+and image ID when recovering the previous deployment. The CLI does not revert
+either checkout or restore a database as part of recovery.
 
 ## Verify and retain backups
 
