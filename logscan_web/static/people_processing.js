@@ -42,6 +42,7 @@
   const replacements = new Set();
   const galleries = new Map();
   const openGalleries = new Set();
+  const openWorkflows = new Set();
   const checkboxes = new Map();
   const networkQueue = [];
   let activePhotoRequests = 0;
@@ -53,7 +54,7 @@
   let activeCountQuery = "";
   let manualRefreshPending = false;
   const publicationAttention = "Publication needs attention";
-  const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["needs-attention", "Failed / Needs attention"], ["publication-attention", publicationAttention], ["all", "all"]];
+  const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["awaiting-merge", "PRs awaiting merge"], ["needs-attention", "Failed / Needs attention"], ["publication-attention", publicationAttention], ["all", "all"]];
   const publicationLabels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
   const batchLabels = { queued: "Queued", publishing: "Publishing", watching: "Awaiting merge", closed: "PR closed", done: "Verified", split: "Replanned", attention: "Needs attention" };
   const targetLabels = { pending: "Pending", pr_open: "PR awaiting merge", pr_closed: "PR closed", merged_verified: "Merge verified" };
@@ -561,10 +562,33 @@
       if (position === index) item.setAttribute("aria-current", "step");
       steps.append(item);
     });
-    const next = { Unclaimed: "Claim the request.", Claimed: "Prepare the request.", "Review existing artwork": "Review the existing images before requesting replacement.", "Ready to process": "Review and submit for processing; current inventory is checked before admission.", Queued: "Wait for the worker to lease the job.", Processing: "Wait for processing.", "Requires QA intervention": "Review the quality failure and choose a next action.", "Awaiting review": "A Maintainer must inspect and approve or reject the artwork.", "Approved / Ready to publish": "A Maintainer can authorize publication.", "Publishing": "Wait for the publisher.", "PRs awaiting merge": "Review both GitHub pull requests.", "Partially merged": "Review the remaining GitHub pull request.", [publicationAttention]: "Review the GitHub targets and batches. A Maintainer can retry publication after resolving the issue.", "Published": "Both repository images are published.", "Failed / Needs attention": "Inspect the failure and retry or choose another source." };
-    const section = node("section", undefined, "processing-workflow-section");
-    section.setAttribute("aria-label", "People workflow"); section.append(steps, node("p", `Next: ${next[state] || "Review this request."}`));
-    return section;
+    const details = node("details");
+    details.append(node("summary", "View workflow"), steps);
+    details.open = openWorkflows.has(person.tmdb_id);
+    details.addEventListener("toggle", () => {
+      if (details.open) openWorkflows.add(person.tmdb_id);
+      else openWorkflows.delete(person.tmdb_id);
+    });
+    return details;
+  }
+  function maintainerStatus(person) {
+    const publication = person.job?.publication_status;
+    const publicationGuidance = {
+      queued: "Publication authorized. Waiting for the publisher to open draft PRs.",
+      publishing: "The publisher is preparing the GitHub PRs.",
+      awaiting_merge: "Review the GitHub PRs.",
+      partially_merged: "Review the remaining GitHub PR.",
+      needs_attention: "Open publication status to see which target needs attention.",
+    };
+    if (publication) return [publicationLabels[publication] || "Publication status unavailable", publicationGuidance[publication]];
+
+    const status = {
+      "Awaiting review": ["Awaiting your review", "Review the generated artwork and approve or reject it."],
+      "Approved / Ready to publish": ["Ready to publish", "Preview and confirm publication."],
+      "Requires QA intervention": ["Needs attention", "Review the quality failure and choose the next action."],
+      "Failed / Needs attention": ["Needs attention", "Inspect the processing failure and decide whether to retry."],
+    };
+    return status[person.workflow] || [person.workflow || person.job?.status || "Not queued"];
   }
   function render() {
     for (const state of galleries.values()) { state.update = null; state.draw = null; }
@@ -583,8 +607,12 @@
       const current = person.job;
       const status = current?.publication_status ? `GitHub Publishing · ${publicationLabels[current.publication_status] || "Status unavailable"}`
         : { "Requires review": maintainer ? "Needs photo review" : "Awaiting Maintainer decision", Queued: "Processing", Failed: "Processing failed" }[current?.status] || current?.status || "Not queued";
-      card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${status}` : ""}`));
-      if (maintainer && !individual) card.append(workflowStepper(person));
+      if (maintainer && !individual) {
+        const [headline, guidance] = maintainerStatus(person);
+        card.append(title, node("h4", headline), node("p", `Claimant: ${person.claimant || "Unclaimed"}`));
+        if (guidance) card.append(node("p", guidance));
+        card.append(workflowStepper(person));
+      } else card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${status}` : ""}`));
       if (!current?.publication_status) card.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "You can select a photo now. Both repositories must be checked before processing; a claim does not authorize replacement."));
       if (!person.claimant) card.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
@@ -928,7 +956,7 @@
       if (!nextMember) { ++generation; ++authorizationEpoch; }
       if (revoked) {
         opened = false; individual = null; rows = []; pendingOwnership = null; selected.clear(); replacements.clear();
-        stages.clear(); sourceModes.clear(); selectedPaths.clear(); galleries.clear(); openGalleries.clear(); invalidate();
+        stages.clear(); sourceModes.clear(); selectedPaths.clear(); galleries.clear(); openGalleries.clear(); openWorkflows.clear(); invalidate();
         reviewedResults.clear(); markedResults.clear(); element("results-panel").hidden = true; element("results-rows").replaceChildren();
         element("rows").replaceChildren(); element("review-rows").replaceChildren(); count();
         if (element("image-viewer").open) element("image-viewer").close();

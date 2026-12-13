@@ -735,6 +735,20 @@ test("workflow filters use authoritative counts and stepper marks human interven
   await h.click("action-required"); assert.match(h.calls.at(-1).path, /status=Action\+required/);
 });
 
+test("Maintainer cards distinguish review, waiting for the publisher, and PR review", async () => {
+  const h = harness(() => ({ ...listed, counts: { "PRs awaiting merge": 1 }, people: [
+    { ...person, workflow: "Awaiting review", job: { id: "review", status: "Completed" } },
+    { ...person, tmdb_id: 778, workflow: "Publishing", job: { id: "queued", status: "Completed", publication_status: "queued" } },
+    { ...person, tmdb_id: 779, workflow: "PRs awaiting merge", job: { id: "merge", status: "Completed", publication_status: "awaiting_merge" } },
+  ] }));
+  h.ui.authorization(verified); await h.click("open");
+  const statuses = h.get("rows").children.map((card) => card.children[1].textContent);
+  assert.deepEqual(statuses, ["Awaiting your review", "Queued for publisher", "PRs awaiting merge"]);
+  assert.equal(h.get("count-awaiting-merge").textContent, "1");
+  await h.click("awaiting-merge");
+  assert.match(h.calls.at(-1).path, /status=PRs\+awaiting\+merge/);
+});
+
 test("ambiguous submission retries the same durable idempotency key", async () => {
   let attempts = 0;
   const h = harness((path) => {
@@ -1049,7 +1063,9 @@ test("publication attention keeps processing milestones and retries only the exi
   assert.equal(h.get("count-publication-attention").textContent, "1");
   assert.match(h.calls.at(-1).path, /status=Publication\+needs\+attention/);
   const find = (label) => all(h.get("rows")).find((item) => item.textContent === label);
-  const steps = all(h.get("rows")).find((item) => item.className === "processing-workflow").children;
+  const timeline = all(h.get("rows")).find((item) => item.children[0]?.textContent === "View workflow");
+  assert.equal(timeline.open, false);
+  const steps = timeline.children[1].children;
   for (const label of ["Processing", "Awaiting review", "Approved", "Ready to publish"]) {
     assert.equal(steps.find((step) => step.children[0].textContent === label).className, "done");
   }
@@ -1058,7 +1074,8 @@ test("publication attention keeps processing milestones and retries only the exi
   const active = steps.find((step) => step["aria-current"] === "step");
   assert.equal(active.className, "blocked");
   assert.deepEqual(active.children.map((item) => item.textContent), ["GitHub Publishing", "Needs attention"]);
-  assert.ok(all(h.get("rows")).some((item) => item.textContent.includes("GitHub Publishing · Needs attention")));
+  assert.ok(find("Needs attention"));
+  assert.ok(find("Open publication status to see which target needs attention."));
   for (const label of ["Retry processing", "Choose a TMDb photograph", "Reject result and choose another photo", "Publish"]) assert.equal(find(label), undefined);
   await find("Show publication status").events.click();
   const details = all(h.get("rows"));
