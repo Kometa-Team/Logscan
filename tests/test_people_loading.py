@@ -114,6 +114,46 @@ def service(tmp_path, monkeypatch):
     loader.executor.shutdown()
 
 
+def test_people_snapshot_prefers_verified_publication_over_stale_artwork(service, monkeypatch):
+    app, loader, fetch = service
+    person = {
+        "tmdb_id": 1,
+        "name": "Cached Trending Person",
+        "sources": ["missing", "trending"],
+        "metadata_tags": ["TMDb Ready"],
+        "provenance_tags": ["Automated Top 250"],
+        "people_image_status": "incomplete",
+        "style_availability": {key: {"status": "missing", "checked_at": "2026-12-14T11:00:00+00:00"} for key in ("primary", "transparent")},
+    }
+    receipts = {
+        kind: {
+            "repository": f"Kometa-Team/{repo}",
+            "path": f"C/Images/Cached Trending Person.{ext}",
+            "merged_at": "2026-12-14T12:00:00Z",
+            "default_commit": "a" * 40,
+        }
+        for kind, repo, ext in (("original", "People-Images-1500", "jpg"), ("transparent", "People-Images-transparent-1500", "png"))
+    }
+    monkeypatch.setattr(loader, "read", lambda **_: ([person], {"refreshing": False}))
+    lookup = Mock(return_value={1: receipts})
+    monkeypatch.setitem(app.extensions, "people_published_image_receipts", lookup)
+
+    result = app.test_client().get("/api/people?background=1").json["people"][0]
+    assert result["people_image_status"] == "complete"
+    assert result["sources"] == ["trending"]
+    assert result["metadata_tags"] == []
+    assert result["provenance_tags"] == ["Automated Top 250"]
+    assert result["style_availability"]["primary"]["image_url"].endswith("/main/C/Images/Cached%20Trending%20Person.jpg")
+    assert result["style_availability"]["transparent"]["image_url"].endswith("/main/C/Images/Cached%20Trending%20Person.png")
+    assert person["sources"] == ["missing", "trending"]
+
+    person["style_availability"]["primary"]["checked_at"] = "2026-12-14T13:00:00+00:00"
+    newer = app.test_client().get("/api/people?background=1").json["people"][0]
+    assert newer["style_availability"]["primary"]["status"] == "missing"
+    assert newer["people_image_status"] == "incomplete"
+    fetch.assert_not_called()
+
+
 def test_people_api_returns_cached_cards_and_progress_while_verification_is_blocked(service):
     app, loader, fetch = service
     started = threading.Event()

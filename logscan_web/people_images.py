@@ -300,6 +300,47 @@ def assess_people_images(candidate: dict, inventories: dict[str, dict[str, str]]
     return {**candidate, "style_availability": availability, "people_image_status": overall}
 
 
+def apply_published_artwork(person: dict, receipts: dict) -> dict:
+    """Use verified merges to fill gaps in artwork snapshots older than publication."""
+    if set(receipts) != {"original", "transparent"}:
+        return person
+    availability = dict(person.get("style_availability", {}))
+    for style in (style for style in PEOPLE_IMAGE_STYLES if style.required):
+        receipt = receipts["original" if style.key == "primary" else style.key]
+        previous = availability.get(style.key, {})
+        if previous.get("status") == "present":
+            continue
+        try:
+            merged_at = datetime.fromisoformat(receipt["merged_at"])
+            checked_at = datetime.fromisoformat(previous.get("checked_at", ""))
+            if previous.get("status") == "missing" and previous.get("verification_source") != "readme_index" and checked_at >= merged_at:
+                continue
+        except (ValueError, TypeError):
+            pass
+        url = f"https://raw.githubusercontent.com/Kometa-Team/{style.repository}/{style.branch}/{quote(receipt['path'])}"
+        if receipt["repository"] != f"Kometa-Team/{style.repository}" or person_from_image_url(url) is None:
+            continue
+        availability[style.key] = {
+            "label": style.label,
+            "repository": style.repository,
+            "required": True,
+            "status": "present",
+            "image_url": url,
+            "checked_at": receipt["merged_at"],
+            "revision": receipt["default_commit"],
+            "verification_source": "publication_receipt",
+        }
+    if not all(availability.get(key, {}).get("status") == "present" for key in ("primary", "transparent")):
+        return {**person, "style_availability": availability}
+    return {
+        **person,
+        "style_availability": availability,
+        "people_image_status": "complete",
+        "sources": [source for source in person.get("sources", []) if source != "missing"],
+        "metadata_tags": [tag for tag in person.get("metadata_tags", []) if tag != "TMDb Ready"],
+    }
+
+
 def merge_people_candidate(people: dict[str, dict], candidate: dict) -> None:
     """Deduplicate repeated log events without retaining their original lines."""
     key = person_name_key(candidate["name"])

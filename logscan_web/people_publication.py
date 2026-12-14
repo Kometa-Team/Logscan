@@ -51,6 +51,26 @@ def register_publication_routes(blueprint, store, human, maintainer, verified_re
     def event(db, pub, name, actor, detail=None):
         db.execute("INSERT INTO people_publication_events VALUES (NULL,?,?,?,?,?)", (pub, time.time(), name, actor, encoded(detail or {})))
 
+    def published_image_receipts(ids):
+        """Read the artwork identities from the latest completed publication per person."""
+        if not ids:
+            return {}
+        with store.transaction(read=True) as db:
+            rows = db.execute(
+                "SELECT p.tmdb_id,t.kind,t.receipt FROM people_publications p "
+                "JOIN people_publication_targets t ON t.publication=p.id "
+                "WHERE p.tmdb_id IN (SELECT value FROM json_each(?)) AND t.state='merged_verified' "
+                "AND p.id=(SELECT id FROM people_publications WHERE tmdb_id=p.tmdb_id AND status='published' "
+                "ORDER BY created DESC,rowid DESC LIMIT 1)",
+                (json.dumps(sorted(ids)),),
+            ).fetchall()
+        receipts = {}
+        for row in rows:
+            receipts.setdefault(row["tmdb_id"], {})[row["kind"]] = json.loads(row["receipt"])
+        return receipts
+
+    blueprint.published_image_receipts = published_image_receipts
+
     def publisher():
         # Separate from AI worker tokens. An absent file disables the API.
         path = os.environ.get("PEOPLE_PUBLISHER_TOKEN_FILE", "")

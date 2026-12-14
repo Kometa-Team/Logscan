@@ -244,6 +244,29 @@ def test_concurrent_selections_resolve_source_once(service, same_identity):
     assert len(store.list()) == 1 and len(store.list()[0]["manual_requests"]) == 1
 
 
+def test_search_shows_published_images_during_inventory_outage(service, monkeypatch):
+    state, create, _, _ = service
+    state["unavailable"] = {"primary", "transparent"}
+    app = create()
+    receipts = {
+        kind: {
+            "repository": f"Kometa-Team/{repo}",
+            "path": f"L/Images/Lupita Nyong'o.{extension}",
+            "merged_at": "2026-12-14T12:00:00Z",
+            "default_commit": "a" * 40,
+        }
+        for kind, repo, extension in (("original", "People-Images-1500", "jpg"), ("transparent", "People-Images-transparent-1500", "png"))
+    }
+    monkeypatch.setitem(app.extensions, "people_published_image_receipts", lambda ids: {777: receipts} if 777 in ids else {})
+    client, headers = visitor(app)
+    person = client.get("/api/people/search?q=777").get_json()["people"][0]
+    assert person["people_image_status"] == "complete" and not person["can_add"]
+    assert person["sources"] == [] and person["metadata_tags"] == []
+    assert person["style_availability"]["primary"]["image_url"].endswith("/L/Images/Lupita%20Nyong%27o.jpg")
+    assert person["style_availability"]["transparent"]["image_url"].endswith("/L/Images/Lupita%20Nyong%27o.png")
+    assert submit(client, headers).status_code == 409
+
+
 def test_search_request_ready_export_and_publication_end_to_end(service):
     state, create, root, _ = service
     app = create()

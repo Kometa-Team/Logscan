@@ -27,6 +27,7 @@ from .models import Finding
 from .people_images import (
     PEOPLE_IMAGE_STYLES,
     PeopleImageInventories,
+    apply_published_artwork,
     assess_people_images,
     parse_people_inventory,
     person_name_key as _person_name_key,
@@ -1102,6 +1103,10 @@ def create_app() -> Flask:
 
         return [person for person in people if matches(person)]
 
+    def with_published_artwork(people):
+        receipts = app.extensions["people_published_image_receipts"]({person["tmdb_id"] for person in people if valid_person_id(person.get("tmdb_id"))})
+        return [apply_published_artwork(person, receipts.get(person.get("tmdb_id"), {})) for person in people]
+
     def people_union(sources: set[str], *, cached_only=False, progress=None) -> list[dict]:
         """Return missing-log and trending people, keyed by TMDb ID."""
         records = people_store.list()
@@ -1219,7 +1224,7 @@ def create_app() -> Flask:
                 detection_reasons=record.get("detection_reasons", []),
                 **{key: record[key] for key in ("style_availability", "people_image_status") if key in record},
             )
-        return payload
+        return [person for person in with_published_artwork(payload) if person["sources"]]
 
     def load_people_snapshot(progress):
         # Relative download URLs need a request context; no visitor identity is
@@ -2187,7 +2192,7 @@ def create_app() -> Flask:
         return isinstance(value, str) and bool(value.strip()) and len(value) <= 200 and not any(unicodedata.category(char) in {"Cc", "Cs"} or char == "|" for char in value)
 
     def poster_search_payload(details: dict) -> dict:
-        person = popular_people_payload([details])[0]
+        person = with_published_artwork(popular_people_payload([details]))[0]
         record = next((item for item in people_store.list() if item.get("tmdb_id") == details["id"]), {})
         person["already_added"] = bool(record.get("manual_requests"))
         missing_styles = person["people_image_status"] == "incomplete"
@@ -2444,6 +2449,8 @@ def create_app() -> Flask:
             base_candidates, loading = people_loader.read(retry=request.args.get("retry") == "1")
             if base_candidates is None:
                 base_candidates = people_union(sources, cached_only=True)
+            else:
+                base_candidates = [person for person in with_published_artwork(base_candidates) if person["sources"]]
             loading["retry_at"] = github_inventory_cache.limit.get("retry_at")
             loading["github_authentication"] = github_inventory_cache.authentication_status(bool(app.config["GITHUB_TOKEN"]))
         else:
@@ -2715,6 +2722,7 @@ def create_app() -> Flask:
 
     people_jobs_blueprint = create_people_jobs_blueprint(app.config["SCAN_STORE"], verified_person, poster_search_payload)
     app.extensions["people_card_statuses"] = people_jobs_blueprint.card_statuses
+    app.extensions["people_published_image_receipts"] = people_jobs_blueprint.published_image_receipts
     app.register_blueprint(people_jobs_blueprint)
     return app
 
