@@ -1872,6 +1872,9 @@ def test_publication_authorization_and_fenced_receipts(console, monkeypatch, tmp
     assert client.get("/api/people/processing").json["people"][0]["workflow"] == "Published"
     assert client.get("/api/people/processing").json["counts"]["Publication needs attention"] == 0
     assert app.blueprints["people_jobs"].card_statuses([777])[777] == "publication_published"
+    assert app.blueprints["people_jobs"].published_image_receipts({777, 999}) == {
+        777: {"original": merged, "transparent": merged_png},
+    }
     assert client.get("/api/people/tmdb-777/processing").json["jobs"][0]["published"] is True
     with store.transaction(read=True) as db:
         assert db.execute("SELECT COUNT(*) FROM people_result_approvals WHERE job=?", (job,)).fetchone()[0] == 1
