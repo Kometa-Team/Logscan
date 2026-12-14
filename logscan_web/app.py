@@ -1103,9 +1103,15 @@ def create_app() -> Flask:
 
         return [person for person in people if matches(person)]
 
-    def with_published_artwork(people):
+    def with_published_artwork(people, *, hide_resolved_missing=False):
         receipts = app.extensions["people_published_image_receipts"]({person["tmdb_id"] for person in people if valid_person_id(person.get("tmdb_id"))})
-        return [apply_published_artwork(person, receipts.get(person.get("tmdb_id"), {})) for person in people]
+        updated = []
+        for person in people:
+            item = apply_published_artwork(person, receipts.get(person.get("tmdb_id"), {}))
+            if hide_resolved_missing and person.get("sources") and not item.get("sources"):
+                continue
+            updated.append(item)
+        return updated
 
     def people_union(sources: set[str], *, cached_only=False, progress=None) -> list[dict]:
         """Return missing-log and trending people, keyed by TMDb ID."""
@@ -1224,7 +1230,7 @@ def create_app() -> Flask:
                 detection_reasons=record.get("detection_reasons", []),
                 **{key: record[key] for key in ("style_availability", "people_image_status") if key in record},
             )
-        return [person for person in with_published_artwork(payload) if person["sources"]]
+        return with_published_artwork(payload, hide_resolved_missing=True)
 
     def load_people_snapshot(progress):
         # Relative download URLs need a request context; no visitor identity is
@@ -2450,7 +2456,7 @@ def create_app() -> Flask:
             if base_candidates is None:
                 base_candidates = people_union(sources, cached_only=True)
             else:
-                base_candidates = [person for person in with_published_artwork(base_candidates) if person["sources"]]
+                base_candidates = with_published_artwork(base_candidates, hide_resolved_missing=True)
             loading["retry_at"] = github_inventory_cache.limit.get("retry_at")
             loading["github_authentication"] = github_inventory_cache.authentication_status(bool(app.config["GITHUB_TOKEN"]))
         else:

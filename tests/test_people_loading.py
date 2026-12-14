@@ -147,10 +147,14 @@ def test_people_snapshot_prefers_verified_publication_over_stale_artwork(service
     assert result["style_availability"]["transparent"]["image_url"].endswith("/main/C/Images/Cached%20Trending%20Person.png")
     assert person["sources"] == ["missing", "trending"]
 
+    person["sources"] = ["missing"]
+    assert app.test_client().get("/api/people?background=1").json["people"] == []
+
     person["style_availability"]["primary"]["checked_at"] = "2026-12-14T13:00:00+00:00"
     newer = app.test_client().get("/api/people?background=1").json["people"][0]
     assert newer["style_availability"]["primary"]["status"] == "missing"
     assert newer["people_image_status"] == "incomplete"
+    assert newer["sources"] == ["missing"]
     fetch.assert_not_called()
 
 
