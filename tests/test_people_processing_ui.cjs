@@ -1119,9 +1119,12 @@ test("Publish all previews automatic repository batches and confirms the same pl
   const preview = { eligible: 267, pr_count: 6, repositories: { original: { repository: "example/original", batches: [
     { files: 100, bytes: 1000, paths: ["V/Images/Example.jpg"] },
   ] } }, exclusions: [], fingerprint: "all-preview" };
+  let batchStatus = "queued";
   const h = harness((path) => path === "/api/people/publications/plan" ? preview
     : path === "/api/people/publications/confirm" ? { authorized: 267, pr_count: 6 }
-    : path === "/api/people/publications/batches" ? { batches: [] } : listed);
+    : path === "/api/people/publications/batches" ? { batches: [
+      { id: "batch-one", repository: "example/original", status: batchStatus, verified: 0, people: 100 },
+    ] } : { ...listed, counts: { Publishing: 267, Published: 2 } });
   h.ui.authorization(verified); await h.click("open");
   h.context.window.ConfirmDialog.show = async ({message}) => { assert.match(message, /267 .*6 planned artwork PRs/); return true; };
   await h.click("publish-all");
@@ -1129,6 +1132,15 @@ test("Publish all previews automatic repository batches and confirms the same pl
   const confirmed = JSON.parse(h.calls.find((call) => call.path.endsWith("/publications/confirm")).options.body);
   assert.deepEqual(planned, { all: true });
   assert.deepEqual(confirmed, { selection: { all: true }, fingerprint: "all-preview" });
+  assert.match(h.get("message").textContent, /267 queued for publication/);
+  assert.equal(h.get("count-publishing").textContent, "267");
+  assert.equal(h.get("count-published").textContent, "2");
+  assert.match(h.get("batch-progress").children[1].textContent, /Queued/);
+  batchStatus = "publishing";
+  await h.refreshCounts();
+  assert.match(h.get("batch-progress").children[1].textContent, /Publishing/);
+  await h.click("publishing");
+  assert.match(h.calls.at(-1).path, /status=Publishing/);
 });
 
 test("267 filtered approved People can be selected and previewed together", async () => {
