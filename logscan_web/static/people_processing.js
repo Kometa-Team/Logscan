@@ -54,7 +54,7 @@
   let activeCountQuery = "";
   let manualRefreshPending = false;
   const publicationAttention = "Publication needs attention";
-  const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["awaiting-merge", "PRs awaiting merge"], ["needs-attention", "Failed / Needs attention"], ["publication-attention", publicationAttention], ["all", "all"]];
+  const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["publishing", "Publishing"], ["awaiting-merge", "PRs awaiting merge"], ["published", "Published"], ["needs-attention", "Failed / Needs attention"], ["publication-attention", publicationAttention], ["all", "all"]];
   const publicationLabels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
   const batchLabels = { queued: "Queued", publishing: "Publishing", watching: "Awaiting merge", closed: "PR closed", done: "Verified", split: "Replanned", attention: "Needs attention" };
   const targetLabels = { pending: "Pending", pr_open: "PR awaiting merge", pr_closed: "PR closed", merged_verified: "Merge verified" };
@@ -150,7 +150,10 @@
     if (!opened || !member || !maintainer || individual) return;
     countsTimer = setTimeout(async () => {
       try {
-        if (!busy && !document.hidden) await refreshCounts();
+        if (!busy && !document.hidden) {
+          await refreshCounts();
+          if (!busy && !element("batch-progress").hidden) await showPublicationBatches();
+        }
       } catch { /* Keep the last counts; explicit refresh reports errors. */ }
       finally { scheduleCounts(); }
     }, 30000);
@@ -788,12 +791,18 @@
     });
     if (!confirmed) return false;
     const result = await post("/api/people/publications/confirm", { selection: requestSelection, fingerprint: preview.fingerprint });
-    element("message").textContent = result.authorized + " requests authorized across " + result.pr_count + " planned PRs.";
+    element("message").textContent = `${result.authorized} queued for publication · ${result.pr_count} planned draft PRs. Watch Publishing for progress and PRs awaiting merge for review.`;
     return true;
   }
   async function showPublicationBatches() {
+    const epoch = authorizationEpoch;
+    const current = generation;
     const { batches } = await api("/api/people/publications/batches");
+    if (!maintainer || !opened || individual || epoch !== authorizationEpoch || current !== generation) return;
     const section = element("batch-progress");
+    const snapshot = JSON.stringify(batches);
+    if (!section.hidden && section.dataset.snapshot === snapshot) return;
+    section.dataset.snapshot = snapshot;
     section.replaceChildren(node("h3", "Publication batches"));
     if (!batches.length) section.append(node("p", "No publication batches yet."));
     for (const batch of batches) {
@@ -819,10 +828,18 @@
   async function publishSelected() {
     const ids = selected.ids();
     if (!ids.length) throw new Error("Select approved requests first.");
-    if (await confirmPublication({ person_ids: ids.map(Number) }, "Publish selected artwork")) await showPublicationBatches();
+    if (await confirmPublication({ person_ids: ids.map(Number) }, "Publish selected artwork")) {
+      selected.clear();
+      updateSelection();
+      await showPublicationBatches();
+    }
   }
   async function publishAllEligible() {
-    if (await confirmPublication({ all: true }, "Publish all eligible artwork")) await showPublicationBatches();
+    if (await confirmPublication({ all: true }, "Publish all eligible artwork")) {
+      selected.clear();
+      updateSelection();
+      await showPublicationBatches();
+    }
   }
   async function reviewSelectedResults() {
     if (!maintainer) throw new Error("Maintainer access is required.");
