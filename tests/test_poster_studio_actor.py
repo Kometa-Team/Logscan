@@ -32,3 +32,15 @@ def test_actor_requires_opt_in_and_current_guild_membership(service, monkeypatch
 
     monkeypatch.setattr(support, "_discord_request", removed)
     assert actor.get(route).status_code == 403
+
+
+def test_logscan_menu_shows_poster_studio_only_when_enabled(service):
+    _, create, _, _ = service
+    app = create()
+    client = app.test_client()
+    menu_link = b'href="/posters/">Poster Studio</a>'
+
+    assert menu_link not in client.get("/").data
+    app.config["POSTER_STUDIO_ENABLED"] = True
+    assert menu_link in client.get("/").data
+    assert menu_link in client.get("/people").data
