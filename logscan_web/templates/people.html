@@ -7,11 +7,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css', v='20261215-page-navigation') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css', v='20261215-people-workflow') }}">
   <script src="{{ url_for('static', filename='people_images.js', v='20261205-canonical-pair') }}" defer></script><script src="{{ url_for('static', filename='confirm_dialog.js') }}" defer></script><script src="{{ url_for('static', filename='people.js', v='20261208-photo-claim') }}" defer></script>
   <script src="{{ url_for('static', filename='people_ownership.js', v='20261208-verification-cache') }}" defer></script>
   <script src="{{ url_for('static', filename='people_search.js', v='20261205-membership-status') }}" defer></script>
-  <script src="{{ url_for('static', filename='people_processing.js', v='20261214-publication-progress') }}" defer></script>
+  <script src="{{ url_for('static', filename='people_processing.js', v='20261215-people-workflow') }}" defer></script>
 </head>
 <body>
   {% set active_page = 'people' %}{% include '_site_header.html' %}
@@ -24,8 +24,18 @@
         <div><dt>People addressed</dt><dd>{{ "{:,}".format(usage_stats.people_addressed) }}</dd></div>
       </dl>
       <p class="usage-since">Tracking since {{ usage_stats.tracking_since }}</p></section>
-    <p class="ownership-help">Requests may be anonymous. Sign in with Discord to claim unclaimed work; submitting while signed in claims it only if nobody owns it yet. Ownership does not approve artwork.</p>
-    <p id="people-authorization" class="ownership-help" role="status" aria-live="polite"><span id="people-authorization-message">Verifying Discord membership for People ownership…</span> <a id="people-reauthorize" href="{{ url_for('support.authorize', next='/people') }}" hidden>Verify Discord membership</a> <button id="people-verify-retry" class="secondary-button" type="button" hidden>Retry verification</button></p>
+    <section class="people-workflow" aria-labelledby="people-workflow-title">
+      <div class="people-workflow-intro">
+        <div>
+          <h2 id="people-workflow-title">Request and process People posters</h2>
+          <p id="processing-help-public">Search below and choose <strong>Request poster</strong> to ask for artwork without signing in. Claiming work requires a verified Discord Contributor or Maintainer role.</p>
+          <p id="processing-help-contributor" hidden>As a Contributor, use <strong>Manage claims</strong> to claim or release work. Submitting an unclaimed request while signed in also claims it for you. On a request you own, choose <strong>Prepare artwork</strong> to select a photo and start processing. A Maintainer approves the result and authorizes publication.</p>
+          <p id="processing-help-maintainer" hidden>As a Maintainer, use the <strong>Processing Console</strong> to manage the queue and review generated artwork. Approve the artwork, then authorize publication. GitHub repository maintainers review and merge the draft PRs.</p>
+        </div>
+        <button id="processing-open" type="button" class="secondary-button" aria-controls="processing-console" aria-expanded="false" hidden>Processing Console</button>
+      </div>
+      <p id="people-authorization" class="people-workflow-status" role="status" aria-live="polite"{% if not discord_user %} hidden{% endif %}><span id="people-authorization-message">Verifying Discord membership…</span> <a id="people-reauthorize" href="{{ url_for('support.authorize', next='/people') }}" hidden>Verify Discord membership</a> <button id="people-verify-retry" class="secondary-button" type="button" hidden>Retry verification</button></p>
+    </section>
     {% include '_people_processing.html' %}
     <section class="people-poster-search" aria-label="Search People Posters">
       <form id="poster-search" data-csrf="{{ people_csrf }}" role="search">

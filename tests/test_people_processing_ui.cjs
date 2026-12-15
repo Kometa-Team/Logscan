@@ -123,10 +123,20 @@ test("anonymous and failed verification never expose ownership controls", async 
     assert.equal(h.get("console").hidden, true);
   }
   assert.equal(h.calls.length, 0);
+  assert.equal(h.get("help-public").hidden, false);
+  assert.equal(h.get("help-contributor").hidden, true);
+  assert.equal(h.get("help-maintainer").hidden, true);
   h.ui.authorization(verified); await h.click("open");
   assert.equal(h.get("console").hidden, false);
+  assert.equal(h.get("open")["aria-expanded"], "true");
+  assert.equal(h.get("help-public").hidden, true);
+  assert.equal(h.get("help-maintainer").hidden, false);
+  assert.match(h.get("instructions").textContent, /Approved \/ Ready to publish/);
   h.ui.authorization({ ...verified, maintainer: false });
   assert.equal(h.get("console").hidden, true);
+  assert.equal(h.get("open")["aria-expanded"], "false");
+  assert.equal(h.get("help-maintainer").hidden, true);
+  assert.equal(h.get("help-contributor").hidden, false);
 });
 
 test("contributors can manage bulk claims without the Maintainer processing console", async () => {
@@ -134,6 +144,7 @@ test("contributors can manage bulk claims without the Maintainer processing cons
   h.ui.authorization({ ...verified, maintainer: false });
   assert.equal(h.get("open").textContent, "Manage claims");
   await h.click("open");
+  assert.match(h.get("instructions").textContent, /Claim selected or Unclaim selected/);
   assert.equal(h.get("review").hidden, true); assert.equal(h.get("views").hidden, true); assert.equal(h.get("options").hidden, true);
   assert.match(h.calls.at(-1).path, /^\/api\/people\/ownership\/inventory\?/);
   await h.click("select-all"); assert.equal(h.get("count").textContent, "2 selected");

@@ -112,6 +112,14 @@ button { cursor: pointer; }
 .people-loading[data-busy="false"] .people-loading-spinner { display: none; }
 @keyframes people-loading-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .people-loading-spinner { animation: none; } }
+.people-shell .hero { padding-bottom: 24px; }
+.people-workflow { margin-bottom: 24px; padding: 16px 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.people-workflow-intro { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+.people-workflow-intro > div { flex: 1 1 30rem; min-width: 0; }
+.people-workflow h2 { margin: 0; font-size: 1rem; }
+.people-workflow p { margin: 6px 0 0; color: var(--muted); font-size: .9rem; line-height: 1.55; }
+.people-workflow strong { color: var(--text); }
+.people-workflow .people-workflow-status { margin-top: 12px; }
 .people-poster-search { margin-bottom: 24px; }
 .people-poster-search + .people-toolbar { margin-top: 0; }
 #poster-search-status { scroll-margin-top: 20px; }
