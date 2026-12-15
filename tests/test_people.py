@@ -2580,12 +2580,15 @@ class PeopleUnionTests(unittest.TestCase):
             self.assertIn("Signed in as", body)
             self.assertIn("Support Person", body)
             self.assertIn("Sign out", body)
-            self.assertIn('class="header-my-uploads"', body)
             self.assertNotIn('src="https://cdn.example/avatar.png"', body)
-            self.assertIn("view=mine", body)
+            self.assertRegex(body, r'class="site-nav-account">\s*<img src="/support/avatar"')
             if path == "/":
+                self.assertIn('class="header-my-uploads" href="/support/logs?view=mine"', body)
                 self.assertIn("Uploading as Support Person", body)
                 self.assertIn("New scans will appear in My uploads for 48 hours.", body)
+            else:
+                self.assertNotIn('href="/support/logs?view=mine"', body)
+                self.assertIn('class="header-avatar" src="/support/avatar"', body)
 
     def test_stale_support_role_keeps_menu_with_oauth_refresh_link(self):
         previous_bot_token = app.config.get("DISCORD_BOT_TOKEN", "")
@@ -2663,7 +2666,8 @@ class PeopleUnionTests(unittest.TestCase):
 
     def test_log_scanner_header_links_to_people(self):
         html = self.client.get("/").get_data(as_text=True)
-        self.assertIn('href="/people">People</a>', html)
+        self.assertIn('href="/people">People Posters</a>', html)
+        self.assertIn('<p class="eyebrow">Log Scanner</p>', html)
         self.assertIn('aria-label="All utilities"', html)
         self.assertIn(">Kometa Logscan</span>", html)
         self.assertIn('aria-label="Kometa Logscan home"', html)
@@ -2685,6 +2689,17 @@ class PeopleUnionTests(unittest.TestCase):
         self.assertIn('class="brand-mark" src="/static/logscan.png"', response.get_data(as_text=True))
         self.assertNotIn('<span class="brand-mark">K</span>', response.get_data(as_text=True))
 
+    def test_people_ownership_controls_follow_the_page_intro(self):
+        html = self.client.get("/people").get_data(as_text=True)
+        self.assertIn('href="/people" aria-current="page">People Posters</a>', html)
+        intro = html.index("Tracking since")
+        ownership = html.index('class="ownership-help"')
+        processing = html.index('id="processing-open"')
+        search = html.index('id="poster-search"')
+        self.assertLess(intro, ownership)
+        self.assertLess(ownership, processing)
+        self.assertLess(processing, search)
+
     def test_favicon_is_available_at_browser_default_path(self):
         response = self.client.get("/favicon.ico")
         self.assertEqual(response.status_code, 200)
@@ -2696,7 +2711,10 @@ class PeopleUnionTests(unittest.TestCase):
         response = self.client.get("/analytics")
         self.assertEqual(response.status_code, 200)
         self.assertIn('href="/analytics">Analytics</a>', scanner)
-        self.assertIn('id="analytics-summary"', response.get_data(as_text=True))
+        html = response.get_data(as_text=True)
+        self.assertIn('<p class="eyebrow">Analytics</p>', html)
+        self.assertIn('>Service Activity</a></h1>', html)
+        self.assertIn('id="analytics-summary"', html)
 
     def test_anonymous_analytics_endpoint_contains_only_aggregates(self):
         payload = self.client.get("/api/analytics").get_json()

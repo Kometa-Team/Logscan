@@ -71,6 +71,7 @@ button { cursor: pointer; }
 }
 .header-my-uploads { display: inline-flex; margin-left: auto; padding: 7px 10px; align-items: center; gap: 7px; border-radius: 5px; color: #cbd2f2; font-size: .85rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
 .header-my-uploads img { width: 24px; height: 24px; border-radius: 50%; object-fit: cover; }
+.header-avatar { flex: none; width: 24px; height: 24px; margin-left: auto; border-radius: 50%; object-fit: cover; }
 .header-my-uploads:hover, .header-my-uploads[aria-current="page"] { background: rgba(114,119,248,.11); color: white; }
 .site-nav-menu a { color: #cbd2f2; text-decoration: none; font-size: .85rem; }
 .site-nav-menu a:hover { color: white; }
