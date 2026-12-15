@@ -168,8 +168,18 @@
     element("open").hidden = !member && !opened;
     element("open").disabled = !member;
     element("open").textContent = maintainer ? "Processing Console" : "Manage claims";
-    element("title").textContent = maintainer || individual ? "Processing Console" : "Manage claims";
-    element("instructions").hidden = !maintainer && !individual;
+    element("open").setAttribute("aria-expanded", String(opened));
+    element("help-public").hidden = member;
+    element("help-contributor").hidden = !member || maintainer;
+    element("help-maintainer").hidden = !member || !maintainer;
+    element("title").textContent = individual ? "Poster processing" : element("open").textContent;
+    if (individual) {
+      element("instructions").textContent = "Check the existing artwork, choose a photo, and submit this request for processing. Return here to check its progress.";
+    } else if (maintainer) {
+      element("instructions").textContent = "Review and submit eligible requests for processing. Use Awaiting your review to check results, then Approved / Ready to publish to plan publication.";
+    } else {
+      element("instructions").textContent = "Filter and select requests, then use Claim selected or Unclaim selected to update your claims.";
+    }
     panel.hidden = !opened;
     element("filters").hidden = Boolean(individual);
     element("views").hidden = Boolean(individual) || !maintainer;
