@@ -403,6 +403,7 @@ def create_app() -> Flask:
     app.config["DISCORD_SUPPORT_ROLE_IDS"] = {role.strip() for role in os.environ.get("DISCORD_SUPPORT_ROLE_IDS", "").split(",") if role.strip()}
     app.config["DISCORD_REDIRECT_URI"] = os.environ.get("DISCORD_REDIRECT_URI", "http://127.0.0.1:5000/support/callback")
     app.config["LOGSCAN_SECRET_KEY"] = os.environ.get("LOGSCAN_SECRET_KEY", "")
+    app.config["POSTER_STUDIO_ENABLED"] = os.environ.get("LOGSCAN_POSTER_STUDIO_ENABLED") == "1"
     app.secret_key = app.config["LOGSCAN_SECRET_KEY"] or secrets.token_bytes(32)
     app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(seconds=ACCOUNT_SESSION_SECONDS)
     app.config["SESSION_COOKIE_HTTPONLY"] = True
@@ -2228,9 +2229,19 @@ def create_app() -> Flask:
             response.headers["Retry-After"] = str(error.retry_after)
         return response, error.status
 
+    @app.get("/api/poster-studio/actor")
+    def poster_studio_actor():
+        if not app.config["POSTER_STUDIO_ENABLED"]:
+            abort(404)
+        try:
+            member = people_session_member()
+        except PeopleAuthorizationError as error:
+            return jsonify(error=error.code), error.status
+        return jsonify(id=member["id"], name=member["name"], maintainer=member["maintainer"])
+
     @app.after_request
     def private_people_responses(response):
-        if request.path == "/api/people" or request.path.startswith("/api/people/"):
+        if request.endpoint == "poster_studio_actor" or request.path == "/api/people" or request.path.startswith("/api/people/"):
             response.headers["Cache-Control"] = "private, no-store"
             response.vary.add("Cookie")
         return response

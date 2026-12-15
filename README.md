@@ -100,6 +100,7 @@ development. Real process environment variables take precedence.
 - `DISCORD_SUPPORT_ROLE_IDS` is a comma-separated allowlist of support or administrator role IDs. Holding any listed role grants access.
 - `LOGSCAN_SECRET_KEY` signs browser sessions. Generate a separate long random value and keep it stable across restarts.
 - `LOGSCAN_SECURE_COOKIES=true` restricts support sessions to HTTPS in production.
+- `LOGSCAN_POSTER_STUDIO_ENABLED=1` enables the identity endpoint for a same-origin Poster Studio deployment. It uses Logscan's current Discord session and the People Maintainer role check. Keep secure cookies enabled when using it.
 - `TMDB_API_KEY` enables TMDb identity resolution, profile images, and trending people.
 - `DISCORD_PEOPLE_WEBHOOK_URL` optionally announces newly discovered missing people.
 - `SCAN_STORE` selects persistent storage. For local testing, `./data/scans` keeps data inside the checkout; the repository container example sets `/data/scans`. Verify the actual deployment value.
