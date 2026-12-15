@@ -1,4 +1,4 @@
-"""Poster Studio sees only the current account and freshly verified People roles."""
+"""Poster Studio account verification and its read-only cache."""
 
 from urllib.error import HTTPError
 
@@ -21,17 +21,44 @@ def test_actor_requires_opt_in_and_current_guild_membership(service, monkeypatch
     assert "Cookie" in anonymous.vary
 
     roles = ["54321"]
-    monkeypatch.setattr(support, "_discord_request", lambda *args, **kwargs: {"roles": list(roles)})
-    first = actor.get(route)
+    calls = []
+
+    def membership(*args, **kwargs):
+        calls.append(1)
+        return {"roles": list(roles)}
+
+    monkeypatch.setattr(support, "_discord_request", membership)
+    first = actor.get(route + "?access=read")
     assert first.json == {"id": "111", "name": "Contributor", "maintainer": True}
+    assert actor.get(route + "?access=read").json == first.json
+    assert len(calls) == 1
     roles.clear()
     assert actor.get(route, headers={"X-Maintainer": "true"}).json["maintainer"] is False
+    assert len(calls) == 2
 
     def removed(*args, **kwargs):
         raise HTTPError("https://discord.com", 404, "member gone", {}, None)
 
     monkeypatch.setattr(support, "_discord_request", removed)
     assert actor.get(route).status_code == 403
+    assert actor.get(route + "?access=read").status_code == 403
+
+
+def test_actor_reports_discord_cooldown(service, monkeypatch):
+    _, create, _, _ = service
+    app = create()
+    app.config["POSTER_STUDIO_ENABLED"] = True
+    actor, _ = visitor(app, {"id": "111", "username": "Contributor"})
+
+    def limited(*args, **kwargs):
+        raise HTTPError("https://discord.com", 429, "rate limited", {"Retry-After": "137"}, None)
+
+    monkeypatch.setattr(support, "_discord_request", limited)
+    response = actor.get("/api/poster-studio/actor?access=read")
+    assert response.status_code == 429
+    assert response.json == {"error": "rate_limited"}
+    assert response.headers["Retry-After"] == "137"
+    assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def test_logscan_menu_shows_poster_studio_only_when_enabled(service):
