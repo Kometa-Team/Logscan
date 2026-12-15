@@ -2713,7 +2713,7 @@ class PeopleUnionTests(unittest.TestCase):
         self.assertIn('href="/analytics">Analytics</a>', scanner)
         html = response.get_data(as_text=True)
         self.assertIn('<p class="eyebrow">Analytics</p>', html)
-        self.assertIn('>Service Activity</a></h1>', html)
+        self.assertIn(">Service Activity</a></h1>", html)
         self.assertIn('id="analytics-summary"', html)
 
     def test_anonymous_analytics_endpoint_contains_only_aggregates(self):
