@@ -2234,8 +2234,11 @@ def create_app() -> Flask:
         if not app.config["POSTER_STUDIO_ENABLED"]:
             abort(404)
         try:
-            member = people_session_member()
+            # Studio requests fresh verification before any change.
+            member = people_session_member(claim_cache=request.args.get("access") == "read")
         except PeopleAuthorizationError as error:
+            if error.code == "rate_limited":
+                return jsonify(error=error.code), 429, {"Retry-After": str(error.retry_after)}
             return jsonify(error=error.code), error.status
         return jsonify(id=member["id"], name=member["name"], maintainer=member["maintainer"])
 
