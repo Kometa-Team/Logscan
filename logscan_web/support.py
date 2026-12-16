@@ -107,7 +107,7 @@ def _discord_retry_delay(error):
     return max(1, min(86400, math.ceil(max(values, default=30))))
 
 
-def people_session_member(*, claim_cache=False) -> dict:
+def people_session_member(*, claim_cache=False, keep_cache_on_rate_limit=False) -> dict:
     """Fresh membership by default; opted-in People actions may reuse it for five minutes."""
     if hasattr(g, "people_member"):
         return g.people_member
@@ -130,7 +130,8 @@ def people_session_member(*, claim_cache=False) -> dict:
         g.people_member = _people_oauth_member(allow_claim_cache=claim_cache)
         return g.people_member
     except PeopleAuthorizationError as error:
-        if session.get("discord_oauth"):
+        preserve_cache = keep_cache_on_rate_limit and error.code == "rate_limited"
+        if session.get("discord_oauth") and not preserve_cache:
             try:
                 _oauth_store().clear_claim_verification(session["discord_oauth"])
             except (sqlite3.Error, OSError):
