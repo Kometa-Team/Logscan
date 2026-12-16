@@ -2236,9 +2236,7 @@ def create_app() -> Flask:
         try:
             # The Studio server selects cached verification for browsing and contributor work.
             # Cooldowns still block fresh checks, while the existing cache keeps its original expiry.
-            member = people_session_member(
-                claim_cache=request.args.get("access") == "read", keep_cache_on_rate_limit=True
-            )
+            member = people_session_member(claim_cache=request.args.get("access") == "read", keep_cache_on_rate_limit=True)
         except PeopleAuthorizationError as error:
             if error.code == "rate_limited":
                 return jsonify(error=error.code), 429, {"Retry-After": str(error.retry_after)}

@@ -71,15 +71,24 @@ def test_studio_cooldown_keeps_recent_verification_without_permitting_fresh_chec
     monkeypatch.setattr(support, "_discord_request", lambda *args, **kwargs: {"roles": ["54321"]})
     verified = actor.get(route + "?access=read")
     assert verified.status_code == 200
+    store = app.extensions["discord_oauth"].store
+    with store._transaction() as db:
+        expiry = db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0]
 
     def limited(*args, **kwargs):
         raise HTTPError("https://discord.com", 429, "rate limited", {"Retry-After": "137"}, None)
 
     monkeypatch.setattr(support, "_discord_request", limited)
-    assert actor.get(route).status_code == 429
+    fresh = actor.get(route)
+    assert fresh.status_code == 429
+    assert fresh.headers["Retry-After"] == "137"
     assert actor.get(route + "?access=read").json == verified.json
     assert actor.get(route).status_code == 429
     assert other.get(route + "?access=read").status_code == 429
+    with store._transaction() as db:
+        assert db.execute("SELECT expires FROM discord_claim_verification").fetchone()[0] == expiry
+        db.execute("UPDATE discord_claim_verification SET expires=0")
+    assert actor.get(route + "?access=read").status_code == 429
 
 
 def test_logscan_menu_shows_poster_studio_only_when_enabled(service):
