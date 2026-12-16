@@ -2222,3 +2222,38 @@ def test_automatic_batch_file_cap_handles_a_267_person_selection():
     result = partition(items, MAX_FILES, MAX_BYTES)
     assert [len(group) for group in result] == [100, 100, 67]
     assert result == partition(reversed(items), MAX_FILES, MAX_BYTES)
+
+
+def test_publication_batch_history_is_paginated_and_maintainer_only(console):
+    app, store, _, _ = console
+    client, _ = login(app)
+    path = "/api/people/publications/batches"
+    with store.transaction() as db:
+        db.executemany(
+            "INSERT INTO people_publication_batches (id,kind,created,status,pr) VALUES (?,?,?,?,?)",
+            [(f"history-{i}", "original", i, "done", i + 1) for i in range(105)]
+            + [
+                ("superseded", "original", 105, "split", None),
+                ("open", "transparent", 106, "watching", 106),
+                ("closed", "original", 107, "closed", 107),
+                ("conflict", "transparent", 108, "attention", None),
+                ("queued", "original", 109, "queued", None),
+            ],
+        )
+
+    history = client.get(path, query_string={"view": "history"}).json
+    assert (history["page"], history["total_pages"], history["total"]) == (1, 11, 106)
+    assert len(history["batches"]) == 10
+    assert [batch["id"] for batch in history["batches"][:2]] == ["superseded", "history-104"]
+    oldest = client.get(path, query_string={"view": "history", "page": 100}).json
+    assert oldest["page"] == 11
+    assert [batch["pr"] for batch in oldest["batches"]] == [6, 5, 4, 3, 2, 1]
+
+    active = client.get(path, query_string={"view": "active", "page": 0}).json
+    assert (active["page"], active["total_pages"], active["total"]) == (1, 1, 4)
+    assert [batch["id"] for batch in active["batches"]] == ["queued", "conflict", "closed", "open"]
+    assert active["batches"][-1]["created"] == 106
+    assert len(client.get(path).json["batches"]) == 100
+    assert client.get(path, query_string={"view": "unknown"}).status_code == 400
+    contributor, _ = login(app, "111")
+    assert contributor.get(path, query_string={"view": "history"}).status_code == 403
