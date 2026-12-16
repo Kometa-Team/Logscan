@@ -54,15 +54,22 @@
     <button id="processing-review-results" type="button" class="primary-button compact" aria-controls="processing-results-panel" aria-expanded="false">Review selected artwork</button>
     <output id="processing-count" aria-live="polite">0 selected</output>
   </div>
+  <div class="processing-toolbar">
+    <button id="processing-review" type="button" class="primary-button compact" aria-controls="processing-review-panel">Review selected requests</button>
+    <span id="processing-review-progress" class="processing-action-progress" role="status"></span>
+  </div>
   <section id="processing-batch-progress" aria-label="Publication batch progress" aria-live="polite" hidden></section>
-  <div id="processing-rows" class="processing-rows"></div>
-  <nav class="processing-toolbar" aria-label="Processing pages"><button id="processing-prev" type="button" class="secondary-button">Previous</button><output id="processing-page"></output><button id="processing-next" type="button" class="secondary-button">Next</button></nav>
+  <details id="processing-request-list" class="processing-disclosure" open>
+    <summary id="processing-request-list-title">Requests</summary>
+    <div id="processing-rows" class="processing-rows"></div>
+    <nav class="processing-toolbar" aria-label="Processing pages"><button id="processing-prev" type="button" class="secondary-button">Previous</button><output id="processing-page"></output><button id="processing-next" type="button" class="secondary-button">Next</button></nav>
+  </details>
   <section id="processing-results-panel" aria-labelledby="processing-results-title" hidden>
     <div class="processing-toolbar">
       <h3 id="processing-results-title" tabindex="-1">Review selected artwork</h3>
       <button id="processing-results-back" type="button" class="secondary-button">Back to selection</button>
     </div>
-    <p>Inspect both images for each person. Mark the results you want to approve, then choose <strong>Approve marked results</strong> at the bottom of this review.</p>
+    <p>Open each result and inspect both images. Mark the results you want to approve, then choose <strong>Approve marked results</strong> at the bottom.</p>
     <p id="processing-results-progress" class="processing-action-progress" role="status"></p>
     <div id="processing-results-rows" class="processing-rows"></div>
     <div class="processing-toolbar">
@@ -76,10 +83,8 @@
     <p>Automatic recovery may use another verified TMDb photograph if quality checks fail. Strict source never substitutes.</p>
     <p>Selection is limited to 100, submitted in batches of 20. Eligibility is rechecked at review and submission. Results require separate approval and publication.</p>
   </details>
-  <button id="processing-review" type="button" class="secondary-button">Review selected requests</button>
-  <span id="processing-review-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
   <section id="processing-review-panel" aria-labelledby="processing-review-title" hidden>
-    <h3 id="processing-review-title">Review before submitting</h3>
+    <h3 id="processing-review-title" tabindex="-1">Review before submitting</h3>
     <p>Check the sources and any eligibility failures. Claims remain with their current owners.</p>
     <div id="processing-review-rows" class="processing-rows"></div>
     <button id="processing-submit" type="button" class="secondary-button">Submit for processing</button>

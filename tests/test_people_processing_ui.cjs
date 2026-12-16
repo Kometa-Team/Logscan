@@ -40,6 +40,8 @@ function harness(reply = () => ({})) {
   const elements = new Map();
   const get = (id) => { if (!elements.has(id)) elements.set(id, new Element("div")); return elements.get(id); };
   get("results-panel").hidden = true;
+  get("review-panel").hidden = true;
+  get("request-list").open = true;
   ["claim", "status", "source"].forEach((id) => { get(id).value = "all"; });
   const calls = [];
   let countsCallback;
@@ -160,6 +162,8 @@ test("select-all uses the full server-filtered result, not just the visible page
   const h = harness((path) => path.includes("select_all=1") ? { ids: [777, 778, 779], total: 3 } : listed);
   h.ui.authorization(verified); await h.click("open");
   h.get("query").value = "Contributor"; h.get("claim").value = "claimed";
+  h.get("filters").events.submit({ preventDefault() {} });
+  await new Promise(setImmediate);
   await h.click("select-all");
   assert.equal(h.get("count").textContent, "3 selected");
   assert.match(h.calls.at(-1).path, /q=Contributor&claim=claimed/);
@@ -679,8 +683,12 @@ test("Maintainer review uses compact multi-selection and moves focus to the load
     return { ...listed, people: [person, { ...person, tmdb_id: 778, name: "Second Person" }] };
   });
   h.ui.authorization(verified); await h.click("open"); await h.click("awaiting-review");
-  const hiddenActions = ["claim-selected", "unclaim-selected", "publish-selected", "publish-all", "publication-batches", "review", "options"];
-  for (const id of hiddenActions) assert.equal(h.get(id).hidden, true, id);
+  const unavailableActions = ["claim-selected", "unclaim-selected", "publish-selected", "publish-all", "publication-batches", "review"];
+  for (const id of unavailableActions) {
+    assert.equal(h.get(id).hidden, false, id);
+    assert.equal(h.get(id).disabled, true, id);
+  }
+  assert.equal(h.get("options").hidden, true);
   for (const id of ["select-page", "select-all", "clear", "review-results"]) assert.equal(h.get(id).hidden, false, id);
   assert.equal(h.get("review-results").disabled, true);
   for (const row of h.get("rows").children) {
@@ -696,17 +704,94 @@ test("Maintainer review uses compact multi-selection and moves focus to the load
   assert.equal(h.get("review-results")["aria-expanded"], "true");
   assert.equal(h.get("results-title").focused, true);
   assert.equal(h.get("results-title").scrolled, true);
+  assert.equal(h.get("request-list").open, false);
   resolveResult({ jobs: [] }); await pending;
+  assert.deepEqual(h.get("results-rows").children.map((card) => [card.tag, card.open]), [["details", true], ["details", false]]);
   await h.click("results-back");
   assert.equal(h.get("review-results").focused, true);
   assert.equal(h.get("review-results").scrolled, true);
   assert.equal(h.get("count").textContent, "2 selected");
+  assert.equal(h.get("request-list").open, true);
 
   await h.click("approved");
   assert.equal(h.get("results-panel").hidden, true);
   assert.equal(h.get("review-results")["aria-expanded"], "false");
   assert.equal(h.get("publish-selected").hidden, false);
   assert.equal(h.get("publication-batches").hidden, false);
+});
+
+test("each workflow filter enables only its relevant bulk actions and selection", async () => {
+  const h = harness(() => ({ ...listed, people: [{ ...person, job: { id: "result", status: "Completed" } }] }));
+  const ownership = ["claim-selected", "unclaim-selected"];
+  const publication = ["publish-selected", "publish-all", "publication-batches"];
+  const allActions = [...ownership, "review", "review-results", ...publication];
+  const filters = {
+    unclaimed: ["claim-selected"],
+    ready: ["review"],
+    queued: [],
+    processing: [],
+    completed: ["review-results"],
+    "requires-review": ["review"],
+    failed: ["review"],
+    cancelled: ["review"],
+    "action-required": [],
+    "qa-intervention": ["review"],
+    "awaiting-review": ["review-results"],
+    approved: publication,
+    publishing: ["publication-batches"],
+    "awaiting-merge": ["publication-batches"],
+    published: ["publication-batches"],
+    "publication-attention": ["publication-batches"],
+    "needs-attention": ["review"],
+    all: allActions,
+  };
+  h.ui.authorization(verified); await h.click("open");
+  async function check(enabled) {
+    const selectable = enabled.some((id) => !["publication-batches", "publish-all"].includes(id));
+    assert.equal(h.get("select-page").disabled, !selectable);
+    assert.equal(h.get("select-all").disabled, !selectable);
+    if (selectable) await h.click("select-page");
+    assert.deepEqual(allActions.filter((id) => !h.get(id).disabled), allActions.filter((id) => enabled.includes(id)));
+  }
+  for (const [filter, enabled] of Object.entries(filters)) {
+    await h.click(filter);
+    await check(enabled);
+  }
+  for (const [status, enabled] of [["Not queued", [...ownership, "review"]], ["Partially merged", ["publication-batches"]]]) {
+    h.get("status").value = status;
+    h.get("filters").events.submit({ preventDefault() {} });
+    await new Promise(setImmediate);
+    await check(enabled);
+  }
+});
+
+test("Processed only selects artwork that still needs review and keeps request details collapsed", async () => {
+  const h = harness((path) => path.includes("select_all=1") ? { ids: [777] } : { ...listed, people: [
+    { ...person, job: { id: "waiting", status: "Completed" } },
+    { ...person, tmdb_id: 778, job: { id: "approved", status: "Completed", approved: true } },
+  ] });
+  h.ui.authorization(verified); await h.click("open"); await h.click("completed");
+  const [waiting, approved] = h.get("rows").children;
+  const details = all(waiting).find((item) => item.tag === "details");
+  assert.equal(details.open, false);
+  assert.equal(all(approved).find((item) => item.type === "checkbox").disabled, true);
+  await h.click("select-page");
+  assert.equal(h.get("count").textContent, "1 selected");
+  await h.click("select-all");
+  assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("status"), "Awaiting review");
+  assert.equal(h.get("count").textContent, "1 selected");
+});
+
+test("dashboard steps follow the applied status when the advanced filter has an unsaved change", async () => {
+  const h = harness(() => listed);
+  h.ui.authorization(verified); await h.click("open");
+  h.get("status").value = "Queued";
+  await h.click("queued");
+  assert.match(h.calls.at(-1).path, /status=Queued/);
+  assert.equal(h.get("queued")["aria-pressed"], "true");
+  assert.equal(h.get("review").disabled, true);
+  await h.click("queued");
+  assert.match(h.calls.at(-1).path, /status=all/);
 });
 
 test("batch approval reports partial failure and retries only the failed reviewed result", async () => {
