@@ -34,6 +34,10 @@
   let busy = false;
   let generation = 0;
   let authorizationEpoch = 0;
+  let batchView = "active";
+  let batchPage = 1;
+  let batchPages = 1;
+  let batchRequest = 0;
   let appliedStatus = "all";
   let appliedClaim = "all";
   const selected = selection(() => maintainer && appliedStatus === "Approved / Ready to publish" ? 2000 : limit);
@@ -201,7 +205,7 @@
       try {
         if (!busy && !document.hidden) {
           await refreshCounts();
-          if (!busy && !element("batch-progress").hidden) await showPublicationBatches();
+          if (!busy && batchView === "active" && !element("batch-progress").hidden) await showPublicationBatches();
         }
       } catch { /* Keep the last counts; explicit refresh reports errors. */ }
       finally { scheduleCounts(); }
@@ -289,7 +293,13 @@
       const checkbox = checkboxes.get(person.tmdb_id);
       if (checkbox) checkbox.disabled = unavailable || !selectionOptions || !isSelectable(person);
     }
-    if (!actions.includes("publication-batches")) element("batch-progress").hidden = true;
+    if (!member || !opened || !actions.includes("publication-batches")) element("batch-progress").hidden = true;
+    element("publication-batches").setAttribute("aria-expanded", String(!element("batch-progress").hidden));
+    element("publication-batches").textContent = element("batch-progress").hidden ? "Show publication batches" : "Hide publication batches";
+    element("batch-prev").disabled = unavailable || batchPage <= 1;
+    element("batch-next").disabled = unavailable || batchPage >= batchPages;
+    element("batch-active").disabled = unavailable;
+    element("batch-history").disabled = unavailable;
     element("approve-reviewed").hidden = !maintainer;
     element("approve-reviewed").disabled = busy || !member || !markedResults.size;
     element("controls").disabled = busy || !member;
@@ -930,36 +940,60 @@
     element("message").textContent = `${result.authorized} queued for publication · ${result.pr_count} planned draft PRs. Watch Publishing for progress and PRs awaiting merge for review.`;
     return true;
   }
-  async function showPublicationBatches() {
+  async function showPublicationBatches(view = batchView, requestedPage = batchPage) {
     const epoch = authorizationEpoch;
     const current = generation;
-    const { batches } = await api("/api/people/publications/batches");
-    if (!maintainer || !opened || individual || epoch !== authorizationEpoch || current !== generation) return;
+    const requestId = ++batchRequest;
+    const data = await api("/api/people/publications/batches?" + new URLSearchParams({ view, page: requestedPage }));
+    if (!maintainer || !opened || epoch !== authorizationEpoch || current !== generation ||
+        requestId !== batchRequest || !availableActions().includes("publication-batches")) return;
     const section = element("batch-progress");
-    const snapshot = JSON.stringify(batches);
+    const snapshot = JSON.stringify([view, data]);
     if (!section.hidden && section.dataset.snapshot === snapshot) return;
     section.dataset.snapshot = snapshot;
-    section.replaceChildren(node("h3", "Publication batches"));
-    if (!batches.length) section.append(node("p", "No publication batches yet."));
-    for (const batch of batches) {
-      const row = node("p", batch.repository + " · Batch " + batch.id + " · " + (batchLabels[batch.status] || "Status unavailable") + " · " + batch.verified + "/" + batch.people + " verified");
+    batchView = view;
+    batchPage = data.page;
+    batchPages = data.total_pages;
+    element("batch-active").setAttribute("aria-pressed", String(view === "active"));
+    element("batch-history").setAttribute("aria-pressed", String(view === "history"));
+    element("batch-page").textContent = data.total
+      ? "Page " + batchPage + " of " + batchPages + " · " + data.total + (data.total === 1 ? " batch" : " batches")
+      : "0 batches";
+    const rows = element("batch-rows");
+    const expanded = new Set(Array.from(rows.children).flatMap((row) =>
+      Array.from(row.children).filter((item) => item.open && item.dataset.batchId).map((item) => item.dataset.batchId)
+    ));
+    rows.replaceChildren();
+    if (!data.batches.length) rows.append(node("p", view === "active" ? "No active publication batches." : "No publication history yet."));
+    for (const batch of data.batches) {
+      const row = node("article");
+      row.className = "processing-row";
+      const format = batch.kind === "transparent" ? "PNG" : "JPEG";
+      row.append(node("strong", format + " · " + (batchLabels[batch.status] || "Status unavailable")));
+      const progress = node("p", batch.verified + "/" + batch.people + " verified");
       if (batch.pr) {
         const link = node("a", " PR #" + batch.pr);
         link.href = "https://github.com/" + batch.repository + "/pull/" + batch.pr;
         link.target = "_blank"; link.rel = "noopener noreferrer";
-        row.append(link);
+        progress.append(link);
       }
-      section.append(row);
+      row.append(progress);
+      const details = node("details");
+      details.dataset.batchId = batch.id;
+      details.open = expanded.has(batch.id);
+      details.append(node("summary", batch.issues?.length ? "Batch details · " + batch.issues.length + " need attention" : "Batch details"));
+      details.append(node("p", batch.repository), node("code", batch.id));
+      if (batch.created) details.append(node("p", "Created " + new Date(batch.created * 1000).toLocaleString()));
       if (batch.issues?.length) {
-        const details = node("details");
-        details.append(node("summary", batch.issues.length + " need attention"));
         const issues = node("ul");
         for (const issue of batch.issues) issues.append(node("li", issue.path + " · " + issue.code));
         details.append(issues);
-        section.append(details);
       }
+      row.append(details);
+      rows.append(row);
     }
     section.hidden = false;
+    sync();
   }
   async function publishSelected() {
     const ids = selected.ids();
@@ -967,14 +1001,14 @@
     if (await confirmPublication({ person_ids: ids.map(Number) }, "Publish selected artwork")) {
       selected.clear();
       updateSelection();
-      await showPublicationBatches();
+      await showPublicationBatches("active", 1);
     }
   }
   async function publishAllEligible() {
     if (await confirmPublication({ all: true }, "Publish all eligible artwork")) {
       selected.clear();
       updateSelection();
-      await showPublicationBatches();
+      await showPublicationBatches("active", 1);
     }
   }
   async function reviewSelectedResults() {
@@ -1136,7 +1170,22 @@
   element("review").addEventListener("click", () => runWithProgress(reviewSelected, "review-progress", "Reviewing selected requests…"));
   element("publish-selected").addEventListener("click", () => run(publishSelected, "Planning publication…"));
   element("publish-all").addEventListener("click", () => run(publishAllEligible, "Planning publication…"));
-  element("publication-batches").addEventListener("click", () => run(showPublicationBatches, "Loading publication batches…"));
+  function openBatchPage(view, page) {
+    return run(() => showPublicationBatches(view, page), "Loading publication batches…");
+  }
+  element("publication-batches").addEventListener("click", () => {
+    if (!element("batch-progress").hidden) {
+      ++batchRequest;
+      element("batch-progress").hidden = true;
+      sync();
+      return;
+    }
+    return openBatchPage(appliedStatus === "Published" ? "history" : "active", 1);
+  });
+  element("batch-active").addEventListener("click", () => openBatchPage("active", 1));
+  element("batch-history").addEventListener("click", () => openBatchPage("history", 1));
+  element("batch-prev").addEventListener("click", () => openBatchPage(batchView, batchPage - 1));
+  element("batch-next").addEventListener("click", () => openBatchPage(batchView, batchPage + 1));
   element("review-results").addEventListener("click", () => runWithProgress(reviewSelectedResults, "results-progress", "Loading selected results…"));
   element("results-back").addEventListener("click", () => {
     element("request-list").open = true;

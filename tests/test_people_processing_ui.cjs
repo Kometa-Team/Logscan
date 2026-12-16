@@ -39,6 +39,7 @@ function harness(reply = () => ({})) {
   }
   const elements = new Map();
   const get = (id) => { if (!elements.has(id)) elements.set(id, new Element("div")); return elements.get(id); };
+  get("batch-progress").hidden = true;
   get("results-panel").hidden = true;
   get("review-panel").hidden = true;
   get("request-list").open = true;
@@ -1285,7 +1286,7 @@ test("Publish all previews automatic repository batches and confirms the same pl
   let batchStatus = "queued";
   const h = harness((path) => path === "/api/people/publications/plan" ? preview
     : path === "/api/people/publications/confirm" ? { authorized: 267, pr_count: 6 }
-    : path === "/api/people/publications/batches" ? { batches: [
+    : path.startsWith("/api/people/publications/batches?") ? { page: 1, total_pages: 1, total: 1, batches: [
       { id: "batch-one", repository: "example/original", status: batchStatus, verified: 0, people: 100 },
     ] } : { ...listed, counts: { Publishing: 267, Published: 2 } });
   h.ui.authorization(verified); await h.click("open");
@@ -1298,10 +1299,10 @@ test("Publish all previews automatic repository batches and confirms the same pl
   assert.match(h.get("message").textContent, /267 queued for publication/);
   assert.equal(h.get("count-publishing").textContent, "267");
   assert.equal(h.get("count-published").textContent, "2");
-  assert.match(h.get("batch-progress").children[1].textContent, /Queued/);
+  assert.match(h.get("batch-rows").children[0].children[0].textContent, /Queued/);
   batchStatus = "publishing";
   await h.refreshCounts();
-  assert.match(h.get("batch-progress").children[1].textContent, /Publishing/);
+  assert.match(h.get("batch-rows").children[0].children[0].textContent, /Publishing/);
   await h.click("publishing");
   assert.match(h.calls.at(-1).path, /status=Publishing/);
 });
@@ -1311,7 +1312,7 @@ test("267 filtered approved People can be selected and previewed together", asyn
   const h = harness((path) => path.includes("select_all=1") ? { ids, total: ids.length }
     : path === "/api/people/publications/plan" ? { eligible: ids.length, pr_count: 6, repositories: {}, exclusions: [], fingerprint: "selected-preview" }
     : path === "/api/people/publications/confirm" ? { authorized: ids.length, pr_count: 6 }
-    : path === "/api/people/publications/batches" ? { batches: [] } : listed);
+    : path.startsWith("/api/people/publications/batches?") ? { page: 1, total_pages: 1, total: 0, batches: [] } : listed);
   h.ui.authorization(verified); await h.click("open"); await h.click("approved"); await h.click("select-all");
   assert.match(h.get("count").textContent, /267 selected/);
   assert.equal(h.get("claim-selected").disabled, true);
@@ -1319,4 +1320,38 @@ test("267 filtered approved People can be selected and previewed together", asyn
   await h.click("publish-selected");
   const sent = JSON.parse(h.calls.find((call) => call.path.endsWith("/publications/confirm")).options.body);
   assert.deepEqual(sent, { selection: { person_ids: ids }, fingerprint: "selected-preview" });
+});
+
+
+test("batch history stays paged with GitHub links and details while active batches refresh", async () => {
+  const pollingRequests = (calls) => calls.filter(({path}) => path.startsWith("/api/people/publications/batches?"));
+  const h = harness((path) => {
+    if (!path.startsWith("/api/people/publications/batches?")) return listed;
+    const query = new URLSearchParams(path.split("?")[1]);
+    const page = Number(query.get("page"));
+    const active = query.get("view") === "active";
+    return { page, total_pages: active ? 1 : 2, total: active ? 1 : 11, batches: [{
+      id: "batch-" + page, kind: "transparent", repository: "example/transparent",
+      status: active ? "closed" : "done", verified: active ? 0 : 5, people: 5,
+      pr: page + 10, issues: active ? [{ path: "A/a.png", code: "pull_request_closed" }] : [],
+    }] };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("publication-batches");
+  assert.equal(h.get("batch-active")["aria-pressed"], "true");
+  assert.ok(all(h.get("batch-rows")).some((item) => item.textContent.includes("pull_request_closed")));
+  await h.click("batch-history");
+  await h.click("batch-next");
+  assert.equal(h.get("batch-history")["aria-pressed"], "true");
+  assert.equal(h.get("batch-next").disabled, true);
+  assert.match(h.get("batch-page").textContent, /Page 2 of 2/);
+  const link = all(h.get("batch-rows")).find((item) => item.tag === "a");
+  assert.equal(link.href, "https://github.com/example/transparent/pull/12");
+  const before = pollingRequests(h.calls).length;
+  await h.refreshCounts();
+  assert.equal(pollingRequests(h.calls).length, before);
+  assert.match(h.get("batch-page").textContent, /Page 2 of 2/);
+  await h.click("batch-prev");
+  assert.match(h.get("batch-page").textContent, /Page 1 of 2/);
+  await h.click("publication-batches");
+  assert.equal(h.get("batch-progress").hidden, true);
 });

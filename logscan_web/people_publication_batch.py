@@ -316,9 +316,33 @@ def register_batch_routes(blueprint, store, human, maintainer, publisher, checke
     @blueprint.get("/api/people/publications/batches")
     def batch_status():
         maintainer()
+        view = request.args.get("view")
         with store.transaction(read=True) as db:
-            rows = db.execute("SELECT * FROM people_publication_batches ORDER BY created DESC,rowid DESC LIMIT 100").fetchall()
-            return jsonify(batches=[batch_projection(db, row) for row in rows])
+            if view is None:
+                rows = db.execute("SELECT * FROM people_publication_batches ORDER BY created DESC,rowid DESC LIMIT 100").fetchall()
+                return jsonify(batches=[batch_projection(db, row) for row in rows])
+
+            if view == "active":
+                condition = "status NOT IN ('done','split')"
+            elif view == "history":
+                condition = "status IN ('done','split')"
+            else:
+                abort(400, description="Unknown publication batch view.")
+
+            per_page = 10
+            total = db.execute(f"SELECT COUNT(*) FROM people_publication_batches WHERE {condition}").fetchone()[0]
+            total_pages = max(1, (total + per_page - 1) // per_page)
+            page = max(1, min(request.args.get("page", 1, type=int), total_pages))
+            rows = db.execute(
+                f"SELECT * FROM people_publication_batches WHERE {condition} ORDER BY created DESC,rowid DESC LIMIT ? OFFSET ?",
+                (per_page, (page - 1) * per_page),
+            ).fetchall()
+            return jsonify(
+                batches=[{**batch_projection(db, row), "created": row["created"]} for row in rows],
+                page=page,
+                total_pages=total_pages,
+                total=total,
+            )
 
     def publication(db, pub):
         return db.execute("SELECT * FROM people_publications WHERE id=?", (pub,)).fetchone()
