@@ -18,11 +18,14 @@ test("dashboard keeps overlapping filters available without crowding primary wor
   }
   assert.match(rest, /Counts can overlap/);
   assert.match(primary, /data-tone="approved"[^>]*>Approved \/ Ready to publish/);
+  assert.match(primary, /Awaiting Maintainer Review/);
+  assert.match(template, /value="Awaiting review">Awaiting Maintainer Review</);
+  assert.ok(template.indexOf('id="processing-results-rows"') < template.indexOf('id="processing-approve-reviewed"'));
 });
 
 function harness(reply = () => ({})) {
   class Element {
-    constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.hidden = false; this.value = ""; this.textContent = ""; this.dataset = { csrf: "csrf-fixture" }; }
+    constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.hidden = false; this.value = ""; this.textContent = ""; this.dataset = { csrf: "csrf-fixture" }; this.classList = new Set(); this.classList.toggle = (name, enabled) => enabled ? this.classList.add(name) : this.classList.delete(name); }
     append(...items) { this.children.push(...items); }
     prepend(...items) { this.children.unshift(...items); }
     replaceChildren(...items) { this.children = items; }
@@ -32,10 +35,13 @@ function harness(reply = () => ({})) {
     showModal() { this.open = true; }
     close() { this.open = false; }
     focus() { this.focused = true; }
-    scrollIntoView() {}
+    scrollIntoView() { this.scrolled = true; }
   }
   const elements = new Map();
   const get = (id) => { if (!elements.has(id)) elements.set(id, new Element("div")); return elements.get(id); };
+  get("results-panel").hidden = true;
+  get("review-panel").hidden = true;
+  get("request-list").open = true;
   ["claim", "status", "source"].forEach((id) => { get(id).value = "all"; });
   const calls = [];
   let countsCallback;
@@ -156,6 +162,8 @@ test("select-all uses the full server-filtered result, not just the visible page
   const h = harness((path) => path.includes("select_all=1") ? { ids: [777, 778, 779], total: 3 } : listed);
   h.ui.authorization(verified); await h.click("open");
   h.get("query").value = "Contributor"; h.get("claim").value = "claimed";
+  h.get("filters").events.submit({ preventDefault() {} });
+  await new Promise(setImmediate);
   await h.click("select-all");
   assert.equal(h.get("count").textContent, "3 selected");
   assert.match(h.calls.at(-1).path, /q=Contributor&claim=claimed/);
@@ -653,6 +661,7 @@ test("selected processed results require evidence and explicit marking before ba
   assert.equal(h.get("results-panel").hidden, false);
   const [card, unavailable] = h.get("results-rows").children;
   assert.ok(all(unavailable).some((item) => item.textContent.includes("no unapproved completed result")));
+  assert.ok(!all(card).some((item) => item.textContent === "Approve exact result"));
   const checkbox = all(card).find((item) => item.type === "checkbox");
   assert.equal(checkbox.disabled, false); assert.equal(h.get("approve-reviewed").disabled, true);
   assert.equal(h.calls.filter((item) => item.path.endsWith("job777/review")).length, 1);
@@ -662,8 +671,127 @@ test("selected processed results require evidence and explicit marking before ba
   h.context.window.ConfirmDialog.show = async () => true; await h.click("approve-reviewed");
   const call = h.calls.find((item) => item.path.endsWith("/approve"));
   assert.deepEqual(JSON.parse(call.options.body), { revision: "revision", approval_binding: binding });
-  assert.equal(checkbox.disabled, true); assert.match(h.get("message").textContent, /First Person · TMDb 777: Approved/);
+  assert.equal(checkbox.disabled, true); assert.match(h.get("approval-message").textContent, /First Person · TMDb 777: Approved/);
   assert.equal(h.calls.some((entry) => entry.path.includes("publish")), false);
+});
+
+test("Maintainer review uses compact multi-selection and moves focus to the loaded review", async () => {
+  let resolveResult;
+  const h = harness((path) => {
+    if (path.endsWith("tmdb-777/processing")) return new Promise((resolve) => { resolveResult = resolve; });
+    if (path.endsWith("tmdb-778/processing")) return { jobs: [] };
+    return { ...listed, people: [person, { ...person, tmdb_id: 778, name: "Second Person" }] };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("awaiting-review");
+  const unavailableActions = ["claim-selected", "unclaim-selected", "publish-selected", "publish-all", "publication-batches", "review"];
+  for (const id of unavailableActions) {
+    assert.equal(h.get(id).hidden, false, id);
+    assert.equal(h.get(id).disabled, true, id);
+  }
+  assert.equal(h.get("options").hidden, true);
+  for (const id of ["select-page", "select-all", "clear", "review-results"]) assert.equal(h.get(id).hidden, false, id);
+  assert.equal(h.get("review-results").disabled, true);
+  for (const row of h.get("rows").children) {
+    assert.deepEqual(all(row).map((item) => item.tag), ["article", "label", "input", "strong"]);
+    assert.equal(all(row)[2].type, "checkbox");
+  }
+
+  await h.click("select-page");
+  assert.equal(h.get("count").textContent, "2 selected");
+  const pending = h.click("review-results");
+  while (!resolveResult) await Promise.resolve();
+  assert.equal(h.get("results-panel").hidden, false);
+  assert.equal(h.get("review-results")["aria-expanded"], "true");
+  assert.equal(h.get("results-title").focused, true);
+  assert.equal(h.get("results-title").scrolled, true);
+  assert.equal(h.get("request-list").open, false);
+  resolveResult({ jobs: [] }); await pending;
+  assert.deepEqual(h.get("results-rows").children.map((card) => [card.tag, card.open]), [["details", true], ["details", false]]);
+  await h.click("results-back");
+  assert.equal(h.get("review-results").focused, true);
+  assert.equal(h.get("review-results").scrolled, true);
+  assert.equal(h.get("count").textContent, "2 selected");
+  assert.equal(h.get("request-list").open, true);
+
+  await h.click("approved");
+  assert.equal(h.get("results-panel").hidden, true);
+  assert.equal(h.get("review-results")["aria-expanded"], "false");
+  assert.equal(h.get("publish-selected").hidden, false);
+  assert.equal(h.get("publication-batches").hidden, false);
+});
+
+test("each workflow filter enables only its relevant bulk actions and selection", async () => {
+  const h = harness(() => ({ ...listed, people: [{ ...person, job: { id: "result", status: "Completed" } }] }));
+  const ownership = ["claim-selected", "unclaim-selected"];
+  const publication = ["publish-selected", "publish-all", "publication-batches"];
+  const allActions = [...ownership, "review", "review-results", ...publication];
+  const filters = {
+    unclaimed: ["claim-selected"],
+    ready: ["review"],
+    queued: [],
+    processing: [],
+    completed: ["review-results"],
+    "requires-review": ["review"],
+    failed: ["review"],
+    cancelled: ["review"],
+    "action-required": [],
+    "qa-intervention": ["review"],
+    "awaiting-review": ["review-results"],
+    approved: publication,
+    publishing: ["publication-batches"],
+    "awaiting-merge": ["publication-batches"],
+    published: ["publication-batches"],
+    "publication-attention": ["publication-batches"],
+    "needs-attention": ["review"],
+    all: allActions,
+  };
+  h.ui.authorization(verified); await h.click("open");
+  async function check(enabled) {
+    const selectable = enabled.some((id) => !["publication-batches", "publish-all"].includes(id));
+    assert.equal(h.get("select-page").disabled, !selectable);
+    assert.equal(h.get("select-all").disabled, !selectable);
+    if (selectable) await h.click("select-page");
+    assert.deepEqual(allActions.filter((id) => !h.get(id).disabled), allActions.filter((id) => enabled.includes(id)));
+  }
+  for (const [filter, enabled] of Object.entries(filters)) {
+    await h.click(filter);
+    await check(enabled);
+  }
+  for (const [status, enabled] of [["Not queued", [...ownership, "review"]], ["Partially merged", ["publication-batches"]]]) {
+    h.get("status").value = status;
+    h.get("filters").events.submit({ preventDefault() {} });
+    await new Promise(setImmediate);
+    await check(enabled);
+  }
+});
+
+test("Processed only selects artwork that still needs review and keeps request details collapsed", async () => {
+  const h = harness((path) => path.includes("select_all=1") ? { ids: [777] } : { ...listed, people: [
+    { ...person, job: { id: "waiting", status: "Completed" } },
+    { ...person, tmdb_id: 778, job: { id: "approved", status: "Completed", approved: true } },
+  ] });
+  h.ui.authorization(verified); await h.click("open"); await h.click("completed");
+  const [waiting, approved] = h.get("rows").children;
+  const details = all(waiting).find((item) => item.tag === "details");
+  assert.equal(details.open, false);
+  assert.equal(all(approved).find((item) => item.type === "checkbox").disabled, true);
+  await h.click("select-page");
+  assert.equal(h.get("count").textContent, "1 selected");
+  await h.click("select-all");
+  assert.equal(new URLSearchParams(h.calls.at(-1).path.split("?")[1]).get("status"), "Awaiting review");
+  assert.equal(h.get("count").textContent, "1 selected");
+});
+
+test("dashboard steps follow the applied status when the advanced filter has an unsaved change", async () => {
+  const h = harness(() => listed);
+  h.ui.authorization(verified); await h.click("open");
+  h.get("status").value = "Queued";
+  await h.click("queued");
+  assert.match(h.calls.at(-1).path, /status=Queued/);
+  assert.equal(h.get("queued")["aria-pressed"], "true");
+  assert.equal(h.get("review").disabled, true);
+  await h.click("queued");
+  assert.match(h.calls.at(-1).path, /status=all/);
 });
 
 test("batch approval reports partial failure and retries only the failed reviewed result", async () => {
@@ -683,10 +811,34 @@ test("batch approval reports partial failure and retries only the failed reviewe
     const mark = all(card).find((item) => item.type === "checkbox"); mark.checked = true; mark.events.change();
   }
   await h.click("approve-reviewed");
-  assert.match(h.get("message").textContent, /First · TMDb 777: Approved.*Second · TMDb 778: Revision changed/);
+  assert.match(h.get("approval-message").textContent, /First · TMDb 777: Approved.*Second · TMDb 778: Revision changed/);
   await h.click("approve-reviewed");
   assert.equal(h.calls.filter((item) => item.path.endsWith("one/approve")).length, 1);
   assert.equal(h.calls.filter((item) => item.path.endsWith("two/approve")).length, 2);
+});
+
+test("rejecting one result keeps the other result marked in the bulk review", async () => {
+  const evidence = { outcome: "succeeded", sources: [], candidate_evaluations: [], outputs: {}, revision: "revision", approval_binding: { original: "exact" } };
+  const h = harness((path) => {
+    if (path.includes("select_all=1")) return { ids: [777, 778] };
+    if (path.endsWith("tmdb-777/processing")) return { jobs: [{ id: "one", name: "First", status: "Completed" }] };
+    if (path.endsWith("tmdb-778/processing")) return { jobs: [{ id: "two", name: "Second", status: "Completed" }] };
+    if (path.endsWith("/review")) return evidence;
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all"); await h.click("review-results");
+  const [first, second] = h.get("results-rows").children;
+  for (const card of [first, second]) {
+    const mark = all(card).find((item) => item.type === "checkbox");
+    mark.checked = true;
+    mark.events.change();
+  }
+  await all(first).find((item) => item.textContent === "Reject result and choose another photo").events.click();
+  assert.equal(h.get("results-panel").hidden, false);
+  assert.equal(h.get("approve-reviewed").disabled, false);
+  assert.ok(all(first).some((item) => item.textContent.startsWith("Rejected.")));
+  await h.click("approve-reviewed");
+  assert.deepEqual(h.calls.filter((call) => call.path.endsWith("/approve")).map((call) => call.path), ["/api/people/jobs/two/approve"]);
 });
 
 test("revoked authorization clears selected result reviews before they can be approved", async () => {
@@ -754,7 +906,7 @@ test("Maintainer cards distinguish review, waiting for the publisher, and PR rev
   ] }));
   h.ui.authorization(verified); await h.click("open");
   const statuses = h.get("rows").children.map((card) => card.children[1].textContent);
-  assert.deepEqual(statuses, ["Awaiting your review", "Queued for publisher", "PRs awaiting merge"]);
+  assert.deepEqual(statuses, ["Awaiting Maintainer Review", "Queued for publisher", "PRs awaiting merge"]);
   assert.equal(h.get("count-awaiting-merge").textContent, "1");
   await h.click("awaiting-merge");
   assert.match(h.calls.at(-1).path, /status=PRs\+awaiting\+merge/);

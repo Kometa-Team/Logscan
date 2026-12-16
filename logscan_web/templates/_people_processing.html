@@ -8,7 +8,7 @@
       <button id="processing-ready" data-tone="neutral" type="button" aria-pressed="false">Awaiting verification <span id="processing-count-ready">—</span></button>
       <button id="processing-queued" data-tone="waiting" type="button" aria-pressed="false">Queued <span id="processing-count-queued">—</span></button>
       <button id="processing-processing" data-tone="active" type="button" aria-pressed="false">Processing <span id="processing-count-processing">—</span></button>
-      <button id="processing-awaiting-review" data-tone="review" type="button" aria-pressed="false">Awaiting your review <span id="processing-count-awaiting-review">&#8212;</span></button>
+      <button id="processing-awaiting-review" data-tone="review" type="button" aria-pressed="false">Awaiting Maintainer Review <span id="processing-count-awaiting-review">&#8212;</span></button>
       <button id="processing-qa-intervention" data-tone="warning" type="button" aria-pressed="false">Requires QA intervention <span id="processing-count-qa-intervention">&#8212;</span></button>
       <button id="processing-approved" data-tone="approved" type="button" aria-pressed="false">Approved / Ready to publish <span id="processing-count-approved">&#8212;</span></button>
       <button id="processing-publishing" data-tone="waiting" type="button" aria-pressed="false">Publishing <span id="processing-count-publishing">&#8212;</span></button>
@@ -34,7 +34,7 @@
     <label>Search requests or claimants<input id="processing-query" type="search" maxlength="100"></label>
     <details><summary>Advanced filters</summary>
       <label>Claim<select id="processing-claim"><option value="all">All</option><option value="claimed">Claimed</option><option value="unclaimed">Unclaimed</option></select></label>
-      <label id="processing-status-label">View<select id="processing-status"><option value="Ready to process" selected>Awaiting verification</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option value="Failed">Processing failed</option><option>Cancelled</option><option>Action required</option><option>Requires QA intervention</option><option>Awaiting review</option><option>Approved / Ready to publish</option><option>Publishing</option><option>PRs awaiting merge</option><option>Partially merged</option><option>Published</option><option>Publication needs attention</option><option value="Failed / Needs attention">Workflow needs attention</option></select></label>
+      <label id="processing-status-label">View<select id="processing-status"><option value="Ready to process" selected>Awaiting verification</option><option value="all">All requests</option><option>Not queued</option><option>Queued</option><option>Processing</option><option>Completed</option><option>Requires review</option><option value="Failed">Processing failed</option><option>Cancelled</option><option>Action required</option><option>Requires QA intervention</option><option value="Awaiting review">Awaiting Maintainer Review</option><option>Approved / Ready to publish</option><option>Publishing</option><option>PRs awaiting merge</option><option>Partially merged</option><option>Published</option><option>Publication needs attention</option><option value="Failed / Needs attention">Workflow needs attention</option></select></label>
       <label id="processing-source-label">Recorded source<select id="processing-source"><option value="all">All</option><option value="profile">TMDb profile recorded</option><option value="no_profile">No profile recorded</option></select></label>
     </details>
     <button type="submit" class="secondary-button">Filter</button>
@@ -51,29 +51,40 @@
     <button id="processing-publish-selected" type="button" class="secondary-button">Publish selected</button>
     <button id="processing-publish-all" type="button" class="secondary-button">Publish all eligible</button>
     <button id="processing-publication-batches" type="button" class="secondary-button">Show publication batches</button>
-    <button id="processing-review-results" type="button" class="secondary-button">Review selected results</button>
-    <span id="processing-results-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
+    <button id="processing-review-results" type="button" class="primary-button compact" aria-controls="processing-results-panel" aria-expanded="false">Review selected artwork</button>
     <output id="processing-count" aria-live="polite">0 selected</output>
   </div>
+  <div class="processing-toolbar">
+    <button id="processing-review" type="button" class="primary-button compact" aria-controls="processing-review-panel">Review selected requests</button>
+    <span id="processing-review-progress" class="processing-action-progress" role="status"></span>
+  </div>
   <section id="processing-batch-progress" aria-label="Publication batch progress" aria-live="polite" hidden></section>
-  <div id="processing-rows" class="processing-rows"></div>
+  <details id="processing-request-list" class="processing-disclosure" open>
+    <summary id="processing-request-list-title">Requests</summary>
+    <div id="processing-rows" class="processing-rows"></div>
+    <nav class="processing-toolbar" aria-label="Processing pages"><button id="processing-prev" type="button" class="secondary-button">Previous</button><output id="processing-page"></output><button id="processing-next" type="button" class="secondary-button">Next</button></nav>
+  </details>
   <section id="processing-results-panel" aria-labelledby="processing-results-title" hidden>
-    <h3 id="processing-results-title">Review processed artwork</h3>
-    <p>Inspect each result and its images. Mark only reviewed results for approval. Approval does not publish artwork.</p>
+    <div class="processing-toolbar">
+      <h3 id="processing-results-title" tabindex="-1">Review selected artwork</h3>
+      <button id="processing-results-back" type="button" class="secondary-button">Back to selection</button>
+    </div>
+    <p>Open each result and inspect both images. Mark the results you want to approve, then choose <strong>Approve marked results</strong> at the bottom.</p>
+    <p id="processing-results-progress" class="processing-action-progress" role="status"></p>
     <div id="processing-results-rows" class="processing-rows"></div>
-    <button id="processing-approve-reviewed" type="button" class="secondary-button">Approve marked results</button>
-    <span id="processing-approval-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
+    <div class="processing-toolbar">
+      <button id="processing-approve-reviewed" type="button" class="primary-button compact">Approve marked results</button>
+      <span id="processing-approval-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
+    </div>
+    <p id="processing-approval-message" role="status"></p>
   </section>
-  <nav class="processing-toolbar" aria-label="Processing pages"><button id="processing-prev" type="button" class="secondary-button">Previous</button><output id="processing-page"></output><button id="processing-next" type="button" class="secondary-button">Next</button></nav>
   <details id="processing-options"><summary>Advanced processing options</summary>
     <label>Photograph policy<select id="processing-mode"><option value="automatic_recovery">Automatic recovery (default)</option><option value="strict_source">Strict source — never substitute</option></select></label>
     <p>Automatic recovery may use another verified TMDb photograph if quality checks fail. Strict source never substitutes.</p>
     <p>Selection is limited to 100, submitted in batches of 20. Eligibility is rechecked at review and submission. Results require separate approval and publication.</p>
   </details>
-  <button id="processing-review" type="button" class="secondary-button">Review selected requests</button>
-  <span id="processing-review-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
   <section id="processing-review-panel" aria-labelledby="processing-review-title" hidden>
-    <h3 id="processing-review-title">Review before submitting</h3>
+    <h3 id="processing-review-title" tabindex="-1">Review before submitting</h3>
     <p>Check the sources and any eligibility failures. Claims remain with their current owners.</p>
     <div id="processing-review-rows" class="processing-rows"></div>
     <button id="processing-submit" type="button" class="secondary-button">Submit for processing</button>

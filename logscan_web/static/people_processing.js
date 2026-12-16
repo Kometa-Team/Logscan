@@ -34,7 +34,9 @@
   let busy = false;
   let generation = 0;
   let authorizationEpoch = 0;
-  const selected = selection(() => maintainer && element("status").value === "Approved / Ready to publish" ? 2000 : limit);
+  let appliedStatus = "all";
+  let appliedClaim = "all";
+  const selected = selection(() => maintainer && appliedStatus === "Approved / Ready to publish" ? 2000 : limit);
   let pendingOwnership = null;
   const stages = new Map();
   const sourceModes = new Map();
@@ -43,6 +45,7 @@
   const galleries = new Map();
   const openGalleries = new Set();
   const openWorkflows = new Set();
+  const openRequests = new Set();
   const checkboxes = new Map();
   const networkQueue = [];
   let activePhotoRequests = 0;
@@ -53,7 +56,53 @@
   let countsTimer = null;
   let activeCountQuery = "";
   let manualRefreshPending = false;
+  const awaitingReview = "Awaiting review";
+  const maintainerReviewLabel = "Awaiting Maintainer Review";
   const publicationAttention = "Publication needs attention";
+  const ownershipActions = ["claim-selected", "unclaim-selected"];
+  const publicationActions = ["publish-selected", "publish-all", "publication-batches"];
+  const bulkActions = [...ownershipActions, "review", "review-results", ...publicationActions];
+  const workflowActions = {
+    all: bulkActions,
+    "Not queued": [...ownershipActions, "review"],
+    "Ready to process": ["review"],
+    Queued: [],
+    Processing: [],
+    Completed: ["review-results"],
+    "Requires review": ["review"],
+    "Requires QA intervention": ["review"],
+    "Awaiting review": ["review-results"],
+    "Approved / Ready to publish": publicationActions,
+    Publishing: ["publication-batches"],
+    "PRs awaiting merge": ["publication-batches"],
+    "Partially merged": ["publication-batches"],
+    Published: ["publication-batches"],
+    [publicationAttention]: ["publication-batches"],
+    Failed: ["review"],
+    Cancelled: ["review"],
+    "Failed / Needs attention": ["review"],
+    "Action required": [],
+  };
+  const workflowGuidance = {
+    "Not queued": "Claim work or open a request to check its artwork and choose a source.",
+    "Ready to process": "Open a request to check its source, then choose Review selected requests before submitting.",
+    Queued: "Open a request for dispatch details or to cancel it.",
+    Processing: "Open a request to check progress or cancel its active job.",
+    Completed: "Select artwork still awaiting approval, or open a request for its result and publication status.",
+    "Requires review": "Open a request to review its quality evidence and choose the next action.",
+    "Requires QA intervention": "Open a request to review its quality evidence and choose the next action.",
+    "Awaiting review": "Select people, then choose Review selected artwork to jump to their results below.",
+    "Approved / Ready to publish": "Select approved artwork to plan publication, or choose Publish all eligible.",
+    Publishing: "Open a request or show publication batches to check publisher progress.",
+    "PRs awaiting merge": "Open a request or show publication batches to find the GitHub pull requests.",
+    "Partially merged": "Open a request or show publication batches to find the remaining pull requests.",
+    Published: "Open a request or show publication batches to see what was published.",
+    [publicationAttention]: "Open a request to see the affected repository target and available retry.",
+    Failed: "Open a request to inspect the failure, retry when available or review a new source.",
+    Cancelled: "Open a request to resume an eligible job or review a new source.",
+    "Failed / Needs attention": "Open a request to see why it needs attention and which actions are available.",
+    "Action required": "Open each request to see the next action for its current status.",
+  };
   const statusViews = [["ready", "Ready to process"], ["queued", "Queued"], ["processing", "Processing"], ["completed", "Completed"], ["requires-review", "Requires review"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["action-required", "Action required"], ["qa-intervention", "Requires QA intervention"], ["awaiting-review", "Awaiting review"], ["approved", "Approved / Ready to publish"], ["publishing", "Publishing"], ["awaiting-merge", "PRs awaiting merge"], ["published", "Published"], ["needs-attention", "Failed / Needs attention"], ["publication-attention", publicationAttention], ["all", "all"]];
   const publicationLabels = { queued: "Queued for publisher", publishing: "Publishing", awaiting_merge: "PRs awaiting merge", partially_merged: "Partially merged", published: "Published to both repositories", needs_attention: "Needs attention" };
   const batchLabels = { queued: "Queued", publishing: "Publishing", watching: "Awaiting merge", closed: "PR closed", done: "Verified", split: "Replanned", attention: "Needs attention" };
@@ -121,7 +170,7 @@
     if (!output) { figure.append(node("p", "No output image.")); return figure; }
     const preview = node("button", undefined, `processing-output-button${kind === "transparent" ? " processing-checkerboard" : ""}`);
     preview.type = "button"; preview.setAttribute("aria-label", `Enlarge ${label}`); preview.setAttribute("aria-haspopup", "dialog");
-    const image = node("img"); image.alt = label;
+    const image = node("img"); image.alt = label; image.loading = "lazy";
     const error = node("p", "Image unavailable. Retry preview.", "processing-image-error"); error.hidden = true;
     const retry = node("button", "Retry preview", "secondary-button"); retry.type = "button"; retry.hidden = true;
     const loadPreview = () => { error.hidden = true; retry.hidden = true; preview.hidden = false; image.removeAttribute("src"); image.src = outputUrl(job, kind); };
@@ -159,12 +208,49 @@
     }, 30000);
     countsTimer?.unref?.();
   }
-  function invalidate() { reviews = []; element("review-panel").hidden = true; }
+  function clearResultReview() {
+    reviewedResults.clear();
+    markedResults.clear();
+    element("results-panel").hidden = true;
+    element("results-rows").replaceChildren();
+    element("approval-message").textContent = "";
+  }
+  function invalidate({ keepResultReview = false } = {}) {
+    reviews = [];
+    element("review-panel").hidden = true;
+    if (!keepResultReview) clearResultReview();
+    if (element("results-panel").hidden) element("request-list").open = true;
+  }
+  function inMaintainerReview() {
+    return maintainer && !individual && appliedStatus === awaitingReview;
+  }
+  function availableActions() {
+    if (individual) return ["review"];
+    if (appliedClaim === "unclaimed" && appliedStatus === "all") return ["claim-selected"];
+    const actions = maintainer ? workflowActions[appliedStatus] || [] : ownershipActions;
+    return actions.filter((id) => {
+      if (appliedClaim === "unclaimed") return !["unclaim-selected", "review"].includes(id);
+      return appliedClaim !== "claimed" || id !== "claim-selected";
+    });
+  }
+  function isSelectable(person) {
+    if (appliedStatus !== "Completed") return true;
+    const job = person.job;
+    return Boolean(job && !job.approved && !job.rejected && !job.publication_status && !job.approval_integrity_failed);
+  }
+  function focusSection(target) {
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "start" });
+  }
   function filters() {
     return new URLSearchParams({ q: element("query").value, claim: element("claim").value, ...(maintainer ? { status: element("status").value, source: element("source").value } : {}) });
   }
   function inventoryPath() { return maintainer ? "/api/people/processing" : "/api/people/ownership/inventory"; }
   function sync() {
+    const actions = availableActions();
+    const unavailable = busy || !member;
+    const hasSelection = selected.ids().length > 0;
+    const selectionOptions = actions.some((id) => !["publish-all", "publication-batches"].includes(id));
     element("open").hidden = !member && !opened;
     element("open").disabled = !member;
     element("open").textContent = maintainer ? "Processing Console" : "Manage claims";
@@ -176,7 +262,9 @@
     if (individual) {
       element("instructions").textContent = "Check the existing artwork, choose a photo, and submit this request for processing. Return here to check its progress.";
     } else if (maintainer) {
-      element("instructions").textContent = "Review and submit eligible requests for processing. Use Awaiting your review to check results, then Approved / Ready to publish to plan publication.";
+      element("instructions").textContent = appliedClaim === "unclaimed" && appliedStatus === "all"
+        ? "Select the requests you want to claim."
+        : workflowGuidance[appliedStatus] || `Use ${maintainerReviewLabel} to check generated artwork and Approved / Ready to publish to plan publication.`;
     } else {
       element("instructions").textContent = "Filter and select requests, then use Claim selected or Unclaim selected to update your claims.";
     }
@@ -185,27 +273,30 @@
     element("views").hidden = Boolean(individual) || !maintainer;
     element("status-label").hidden = !maintainer;
     element("source-label").hidden = !maintainer;
-    element("options").hidden = !maintainer && !individual;
+    element("options").hidden = !actions.includes("review");
     element("review").hidden = !maintainer && !individual;
-    element("review-results").hidden = !maintainer || Boolean(individual);
-    element("publish-selected").hidden = !maintainer || Boolean(individual);
-    element("publish-selected").disabled = busy || !member || !selected.ids().length;
-    for (const id of ["publish-all", "publication-batches"]) {
-      element(id).hidden = !maintainer || Boolean(individual);
-      element(id).disabled = busy || !member;
+    for (const id of [...publicationActions, "review-results"]) element(id).hidden = !maintainer || Boolean(individual);
+    element("review-results").setAttribute("aria-expanded", String(!element("results-panel").hidden));
+    for (const id of bulkActions) {
+      const needsSelection = !["publish-all", "publication-batches"].includes(id);
+      const overLimit = id !== "publish-selected" && selected.ids().length > limit;
+      element(id).disabled = unavailable || !actions.includes(id) || (needsSelection && (!hasSelection || overLimit));
     }
-    if (!maintainer || individual) element("batch-progress").hidden = true;
-    element("review-results").disabled = busy || !member || !selected.ids().length || selected.ids().length > limit;
+    element("clear").disabled = unavailable || !hasSelection;
+    element("select-page").disabled = unavailable || !selectionOptions || !rows.some(isSelectable);
+    element("select-all").disabled = unavailable || !selectionOptions || !rows.length;
+    for (const person of rows) {
+      const checkbox = checkboxes.get(person.tmdb_id);
+      if (checkbox) checkbox.disabled = unavailable || !selectionOptions || !isSelectable(person);
+    }
+    if (!actions.includes("publication-batches")) element("batch-progress").hidden = true;
     element("approve-reviewed").hidden = !maintainer;
     element("approve-reviewed").disabled = busy || !member || !markedResults.size;
     element("controls").disabled = busy || !member;
     element("selection").hidden = Boolean(individual);
     element("prev").disabled = busy || !member || Boolean(individual) || page <= 1;
     element("next").disabled = busy || !member || Boolean(individual) || page >= totalPages;
-    ["review", "select-page", "select-all", "clear", "refresh", "claim-selected", "unclaim-selected"].forEach((id) => { element(id).disabled = busy || !member; });
-    if (selected.ids().length > limit) for (const id of ["review", "claim-selected", "unclaim-selected"]) element(id).disabled = true;
-    element("refresh").disabled ||= manualRefreshPending;
-    ["claim-selected", "unclaim-selected"].forEach((id) => { element(id).hidden = Boolean(individual); element(id).disabled ||= !selected.ids().length; });
+    element("refresh").disabled = unavailable || manualRefreshPending;
     const pendingSelection = selected.ids().some((id) => galleries.get(id)?.staging);
     element("review").disabled ||= pendingSelection;
     element("submit").disabled = busy || !member || pendingSelection || !reviews.some((review) => review.people.some((person) => person.eligible));
@@ -368,7 +459,7 @@
     section.append(reloadPhotos, reloadProgress, grid, notice, policyLabel); drawProfiles(); update();
     return { section, open: () => person.claimant ? loadProfiles() : undefined };
   }
-  function jobActions(area, job, onEvidence) {
+  function jobActions(area, job, onEvidence, onReject) {
     if (!job) return;
     if (job.head_chop_override) area.append(node("p", "A Maintainer allowed head-chop for this photo. Review the output carefully; it is not approved or published."));
     const history = node("details"); history.append(node("summary", "Processing history"));
@@ -463,14 +554,17 @@
             element("message").textContent = "Publication retry requested.";
           }));
         };
-        if (maintainer && !job.publication_status) area.append(button("Publish", async () => {
+        if (maintainer && !job.publication_status && (individual || availableActions().includes("publish-selected"))) area.append(button("Publish", async () => {
           if (await confirmPublication({ jobs: [{ job_id: job.id, revision: job.result_revision }] }, "Publish artwork")) await showPublication();
         }));
         area.append(button("Show publication status", showPublication), publication);
       }
       if (!job.rejected && !job.publication_status) area.append(button("Reject result and choose another photo", async () => {
         if (!await window.ConfirmDialog.show({ title: "Reject result", message: "Reject this exact result so you can select another TMDb photograph? The result and its evidence will be kept; no new job is submitted yet.", confirmText: "Reject result" })) return;
-        await post(`/api/people/jobs/${job.id}/reject`, { revision: job.result_revision }); invalidate(); await load();
+        await post(`/api/people/jobs/${job.id}/reject`, { revision: job.result_revision });
+        onReject?.();
+        invalidate({ keepResultReview: Boolean(onReject) });
+        await load();
       }));
       for (const kind of ["original", "transparent"]) {
         const view = node("button", `View ${kind}`, "secondary-button"); view.type = "button"; view.setAttribute("aria-haspopup", "dialog");
@@ -552,7 +646,7 @@
         technical.append(node("p", `Immutable revision: ${data.revision}`), node("p", "Any later approval must bind this revision and its exact original source, selected source and output hashes."), node("code", JSON.stringify(data.approval_binding)));
         evidence.append(technical);
         if (onEvidence && job.status === "Completed" && !job.rejected && !data.approved && !data.approval_recorded && data.outcome === "succeeded" && data.revision && data.approval_binding) onEvidence(data);
-        if (maintainer && job.status === "Completed" && !job.rejected && !data.approved && !data.approval_recorded) evidence.append(button("Approve exact result", async () => {
+        if (!onEvidence && maintainer && job.status === "Completed" && !job.rejected && !data.approved && !data.approval_recorded) evidence.append(button("Approve exact result", async () => {
           if (!await window.ConfirmDialog.show({ title: "Approve artwork", message: "Approve these exact source and output images for future publication? This does not publish them.", confirmText: "Approve artwork" })) return;
           await post(`/api/people/jobs/${job.id}/approve`, { revision: data.revision, approval_binding: data.approval_binding });
           invalidate(); await load();
@@ -596,7 +690,7 @@
     if (publication) return [publicationLabels[publication] || "Publication status unavailable", publicationGuidance[publication]];
 
     const status = {
-      "Awaiting review": ["Awaiting your review", "Review the generated artwork and approve or reject it."],
+      [awaitingReview]: [maintainerReviewLabel, "Review the generated artwork and approve or reject it."],
       "Approved / Ready to publish": ["Ready to publish", "Preview and confirm publication."],
       "Requires QA intervention": ["Needs attention", "Review the quality failure and choose the next action."],
       "Failed / Needs attention": ["Needs attention", "Inspect the processing failure and decide whether to retry."],
@@ -606,7 +700,11 @@
   function render() {
     for (const state of galleries.values()) { state.update = null; state.draw = null; }
     checkboxes.clear();
+    const reviewQueue = inMaintainerReview();
+    const actions = availableActions();
+    const canPrepareSource = actions.includes("review");
     const container = element("rows"); container.replaceChildren();
+    container.classList.toggle("processing-review-choices", reviewQueue);
     rows.forEach((person) => {
       const card = node("article", undefined, "processing-row");
       const title = node("label");
@@ -617,29 +715,46 @@
         title.append(checkbox);
       }
       title.append(node("strong", `${person.name} · TMDb ${person.tmdb_id}`));
+      if (reviewQueue) {
+        card.append(title);
+        container.append(card);
+        return;
+      }
       const current = person.job;
+      const canReviewQuality = appliedStatus === "Action required" && current?.status === "Requires review";
+      const canChooseSource = (canPrepareSource || canReviewQuality) && !current?.publication_status
+        && (!current || current.rejected || ["Failed", "Cancelled", "Requires review"].includes(current.status));
+      const requestDetails = individual ? card : node("details", undefined, "processing-disclosure");
+      if (!individual) {
+        requestDetails.append(node("summary", "Request details"));
+        requestDetails.open = openRequests.has(person.tmdb_id);
+        requestDetails.addEventListener("toggle", () => {
+          if (requestDetails.open) openRequests.add(person.tmdb_id);
+          else openRequests.delete(person.tmdb_id);
+        });
+      }
       const status = current?.publication_status ? `GitHub Publishing · ${publicationLabels[current.publication_status] || "Status unavailable"}`
         : { "Requires review": maintainer ? "Needs photo review" : "Awaiting Maintainer decision", Queued: "Processing", Failed: "Processing failed" }[current?.status] || current?.status || "Not queued";
       if (maintainer && !individual) {
         const [headline, guidance] = maintainerStatus(person);
         card.append(title, node("h4", headline), node("p", `Claimant: ${person.claimant || "Unclaimed"}`));
-        if (guidance) card.append(node("p", guidance));
-        card.append(workflowStepper(person));
+        if (guidance) requestDetails.append(node("p", guidance));
+        requestDetails.append(workflowStepper(person));
       } else card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${status}` : ""}`));
-      if (!current?.publication_status) card.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "You can select a photo now. Both repositories must be checked before processing; a claim does not authorize replacement."));
-      if (!person.claimant) card.append(button("Claim work", async () => {
+      if (canChooseSource) requestDetails.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "Both repositories must be checked before processing."));
+      if (!person.claimant && (individual || actions.includes("claim-selected"))) requestDetails.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
         const result = await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {});
         window.PeopleOwnership?.claimed?.(person.tmdb_id, result);
         invalidate(); await load();
       }));
-      if (person.claimant && (person.is_owner || maintainer)) card.append(button(person.is_owner ? "Unclaim work" : "Release another user's claim", async () => {
+      if (person.claimant && (person.is_owner || maintainer) && (individual || actions.includes("unclaim-selected"))) requestDetails.append(button(person.is_owner ? "Unclaim work" : "Release another user's claim", async () => {
         const action = person.is_owner ? "unclaim" : "maintainer_unclaim";
         const actionTitle = person.is_owner ? "Unclaim work" : "Release another user's claim";
         if (!await window.ConfirmDialog.show({ title: actionTitle, message: `${actionTitle}: ${person.name}? Active processing jobs will not be cancelled.`, confirmText: actionTitle })) return;
         await changeOwnership(action, [person.tmdb_id], person.is_owner ? undefined : person.claim_version);
       }));
-      if (member) {
+      if (member && (canChooseSource || appliedStatus === "all")) {
         const existing = node("section");
         const progress = node("span", "", "processing-action-progress");
         progress.setAttribute("role", "status"); progress.setAttribute("aria-live", "polite");
@@ -654,7 +769,7 @@
             existing.append(node("p", `${label}: ${source.status}`));
             if (source.image_url) { const link = node("a", `View existing ${label}`); link.href = source.image_url; link.target = "_blank"; link.rel = "noopener noreferrer"; existing.append(link); }
           }
-          if (data.can_replace && !current?.publication_status) existing.append(button("Prepare replacement", async () => {
+          if (data.can_replace && canPrepareSource && canChooseSource) existing.append(button("Prepare replacement", async () => {
             if (!await window.ConfirmDialog.show({ title: "Prepare replacement", message: `Prepare replacement JPEG and PNG for ${data.name}? Existing repository images will stay unchanged. Processing does not approve or publish.`, confirmText: "Prepare replacement" })) return;
             replacements.add(person.tmdb_id); selected.add([person.tmdb_id]); invalidate(); count(); sync();
             existing.append(node("p", "Replacement selected. Review sources before submitting; publication is separate."));
@@ -665,10 +780,10 @@
             throw error;
           } finally { progress.dataset.loading = "false"; progress.textContent = ""; }
         });
-        card.append(artworkButton, progress, existing);
+        requestDetails.append(artworkButton, progress, existing);
       }
-      if ((maintainer || individual) && !current?.publication_status) {
-        card.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
+      if (canChooseSource) {
+        requestDetails.append(node("p", person.source_readiness || "The current TMDb photograph is checked before submission. Add missing photographs on TMDb."));
         const advanced = node("details"); const picker = photoPicker(person);
         advanced.append(node("summary", "Choose a TMDb photograph"), picker.section);
         advanced.open = openGalleries.has(person.tmdb_id);
@@ -676,15 +791,16 @@
           if (advanced.open) { openGalleries.add(person.tmdb_id); return picker.open(); }
           openGalleries.delete(person.tmdb_id);
         });
-        card.append(advanced);
+        requestDetails.append(advanced);
       }
       if (person.job) {
         const details = node("details");
-        details.open = person.job.status === "Requires review" || person.job.publication_status === "needs_attention";
+        details.open = !canChooseSource || person.job.status === "Requires review";
         details.append(node("summary", person.job.publication_status ? "Review publication and approved artwork" : "Review processing and next actions"));
         details.append(node("p", `Submitted by: ${person.job.submitted_by || "Earlier submission"} · Worker attempts: ${person.job.attempts}${person.job.error ? ` · ${person.job.error}` : ""}`));
-        jobActions(details, person.job); card.append(details);
+        jobActions(details, person.job); requestDetails.append(details);
       }
+      if (!individual && requestDetails.children.length > 1) card.append(requestDetails);
       container.append(card);
     });
     element("page").textContent = individual ? "Your claimed request" : `Page ${page} of ${totalPages}`;
@@ -702,15 +818,23 @@
       const data = await api(`${inventoryPath()}?${query}`);
       if (current !== generation || !member) return;
       rows = data.people; totalPages = data.total_pages;
+      appliedStatus = query.get("status") || "all";
+      appliedClaim = query.get("claim") || "all";
+      if (page > totalPages) {
+        page = totalPages;
+        return load();
+      }
       activeCountQuery = query.toString();
       showCounts(data.counts);
-      const showingUnclaimed = element("claim").value === "unclaimed";
+      const showingUnclaimed = appliedClaim === "unclaimed" && appliedStatus === "all";
       for (const [id, status] of statusViews) {
-        element(id).setAttribute("aria-pressed", String(!showingUnclaimed && element("status").value === status));
+        element(id).setAttribute("aria-pressed", String(!showingUnclaimed && appliedStatus === status));
       }
       element("unclaimed").setAttribute("aria-pressed", String(showingUnclaimed));
       scheduleCounts();
-      element("message").textContent = maintainer ? `${data.total} requests${data.paused ? " · Queue paused" : ""}. Eligibility is checked at review and submission.` : `${data.total} requests. Select requests to manage claims.`;
+      element("message").textContent = inMaintainerReview()
+        ? `${data.total} awaiting review`
+        : maintainer ? `${data.total} requests${data.paused ? " · Queue paused" : ""}. Eligibility is checked at review and submission.` : `${data.total} requests. Select requests to manage claims.`;
     }
     render();
   }
@@ -748,6 +872,8 @@
     }
     element("review-panel").hidden = false;
     element("message").textContent = "Review complete. Nothing has been queued. Submit only after checking the eligible sources below.";
+    element("request-list").open = false;
+    focusSection(element("review-title"));
   }
   async function submitReviewed() {
     element("message").textContent = "Submitting reviewed requests…";
@@ -855,33 +981,59 @@
     if (!maintainer) throw new Error("Maintainer access is required.");
     const ids = selected.ids();
     if (!ids.length) throw new Error("Select at least one request.");
-    reviewedResults.clear(); markedResults.clear();
-    const container = element("results-rows"); container.replaceChildren();
+    clearResultReview();
+    const container = element("results-rows");
     element("results-panel").hidden = false;
+    element("request-list").open = false;
+    sync();
+    focusSection(element("results-title"));
     const epoch = generation;
+    const reviewAuthority = authorizationEpoch;
     for (const [index, id] of ids.entries()) {
       if (!member || !maintainer || epoch !== generation) throw new Error("Verification changed. Review the selection again.");
       element("results-progress").textContent = `Loading result ${index + 1} of ${ids.length}…`;
-      const card = node("article", undefined, "processing-row");
+      const card = node("details", undefined, "processing-row processing-disclosure");
+      const summary = node("summary", `TMDb ${id}`);
+      card.append(summary);
+      card.open = index === 0;
       container.append(card);
       try {
         const response = await api(`/api/people/tmdb-${id}/processing`);
         if (!member || !maintainer || epoch !== generation) throw new Error("Verification changed. Review the selection again.");
         const job = response.jobs?.[0];
-        card.append(node("strong", `${job?.name || "Person"} · TMDb ${id}`));
+        const labelText = `${job?.name || "Person"} · TMDb ${id}`;
+        summary.textContent = labelText;
         if (!job || job.status !== "Completed" || job.rejected || job.approved) {
-          card.append(node("p", "This request has no unapproved completed result to review.")); continue;
+          summary.textContent = `${labelText} · No artwork awaiting review`;
+          card.append(node("p", "This request has no unapproved completed result to review."));
+          continue;
         }
         const label = node("label"); const mark = node("input"); mark.type = "checkbox"; mark.disabled = true;
         label.append(mark, node("span", " I inspected this result and want to approve it."));
-        mark.addEventListener("change", () => { if (mark.checked) markedResults.add(job.id); else markedResults.delete(job.id); sync(); });
+        mark.addEventListener("change", () => {
+          if (mark.checked) markedResults.add(job.id);
+          else markedResults.delete(job.id);
+          summary.textContent = mark.checked ? `${labelText} · Marked for approval` : labelText;
+          sync();
+        });
         const loadEvidence = jobActions(card, job, (data) => {
-          if (!member || !maintainer || epoch !== generation) return;
-          reviewedResults.set(job.id, { revision: data.revision, approval_binding: data.approval_binding, name: job.name, tmdb_id: id, mark }); mark.disabled = false;
+          if (!member || !maintainer || reviewAuthority !== authorizationEpoch || !Array.from(container.children).includes(card)) return;
+          reviewedResults.set(job.id, { revision: data.revision, approval_binding: data.approval_binding, name: job.name, tmdb_id: id, mark, summary }); mark.disabled = false;
+        }, () => {
+          reviewedResults.delete(job.id);
+          markedResults.delete(job.id);
+          selected.toggle(id, false);
+          const feedback = node("p", "Rejected. Choose a new photograph in the Processing Console.");
+          feedback.setAttribute("role", "status");
+          summary.textContent = `${labelText} · Rejected`;
+          card.replaceChildren(summary, feedback);
         });
         card.append(label);
         await loadEvidence();
-      } catch (error) { card.append(node("p", `TMDb ${id}: ${error.message}`)); }
+      } catch (error) {
+        summary.textContent += " · Could not load";
+        card.append(node("p", `TMDb ${id}: ${error.message}`));
+      }
     }
     sync();
   }
@@ -890,6 +1042,7 @@
     const ids = [...markedResults];
     if (!await window.ConfirmDialog.show({ title: "Approve reviewed artwork", message: `Approve ${ids.length} marked result${ids.length === 1 ? "" : "s"}? Each exact revision will be checked again. Nothing will be published.`, confirmText: "Approve marked results" })) return;
     const messages = [];
+    let approved = false;
     for (const [index, job] of ids.entries()) {
       if (!member || !maintainer) throw new Error("Verification changed. Reverify before continuing.");
       element("approval-progress").textContent = `Approving result ${index + 1} of ${ids.length}…`;
@@ -899,12 +1052,18 @@
         await post(`/api/people/jobs/${job}/approve`, { revision: item.revision, approval_binding: item.approval_binding });
         markedResults.delete(job); reviewedResults.delete(job);
         item.mark.checked = false; item.mark.disabled = true;
+        item.summary.textContent = `${item.name || "Person"} · TMDb ${item.tmdb_id} · Approved`;
+        selected.toggle(item.tmdb_id, false);
+        approved = true;
         messages.push(`${item.name || "Person"} · TMDb ${item.tmdb_id}: Approved`);
       } catch (error) { messages.push(`${item.name || "Person"} · TMDb ${item.tmdb_id}: ${error.message}`); }
-      element("message").textContent = messages.join(" · ");
+      element("approval-message").textContent = messages.join(" · ");
     }
-    try { await refreshCounts(); } catch { /* Preserve per-person approval results if counts are unavailable. */ }
-    sync();
+    try {
+      if (approved && inMaintainerReview() && !markedResults.size) await load();
+      else await refreshCounts();
+    } catch { /* Preserve per-person approval results if inventory is unavailable. */ }
+    updateSelection();
   }
   async function changeOwnership(action, ids, expected) {
     const operation = { ids, action, ...(expected ? { expected_claimed_at: expected } : {}) };
@@ -926,18 +1085,18 @@
     await changeOwnership(action, ids);
   }
   element("open").addEventListener("click", () => run(async () => { if (!member) return; individual = null; opened = true; sync(); await load(); panel.scrollIntoView({ block: "start", behavior: "smooth" }); }));
-  element("close").addEventListener("click", () => { opened = false; ++generation; scheduleCounts(); sync(); });
+  element("close").addEventListener("click", () => { opened = false; ++generation; clearResultReview(); scheduleCounts(); sync(); });
   element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); replacements.clear(); invalidate(); await load(); }); });
   for (const [id, status] of statusViews) {
     element(id).addEventListener("click", () => run(async () => {
-      const alreadySelected = element("claim").value !== "unclaimed" && element("status").value === status;
+      const alreadySelected = !(appliedClaim === "unclaimed" && appliedStatus === "all") && appliedStatus === status;
       element("status").value = alreadySelected ? "all" : status;
       if (id === "all" || element("claim").value === "unclaimed") element("claim").value = "all";
       page = 1; selected.clear(); replacements.clear(); invalidate(); await load();
     }));
   }
   element("unclaimed").addEventListener("click", () => run(async () => {
-    const alreadySelected = element("claim").value === "unclaimed";
+    const alreadySelected = appliedClaim === "unclaimed" && appliedStatus === "all";
     element("status").value = "all"; element("claim").value = alreadySelected ? "all" : "unclaimed";
     page = 1; selected.clear(); replacements.clear(); invalidate(); await load();
   }));
@@ -953,8 +1112,18 @@
     finally { manualRefreshPending = false; progress.dataset.loading = "false"; progress.textContent = ""; sync(); }
   });
   function updateSelection() { for (const [id, checkbox] of checkboxes) checkbox.checked = selected.has(id); count(); sync(); }
-  element("select-page").addEventListener("click", () => run(async () => { selected.add(rows.map((person) => person.tmdb_id)); invalidate(); updateSelection(); }));
-  element("select-all").addEventListener("click", () => run(async () => { const query = filters(); query.set("select_all", "1"); const data = await api(`${inventoryPath()}?${query}`); selected.add(data.ids); invalidate(); updateSelection(); }));
+  element("select-page").addEventListener("click", () => run(async () => {
+    selected.add(rows.filter(isSelectable).map((person) => person.tmdb_id));
+    invalidate(); updateSelection();
+  }));
+  element("select-all").addEventListener("click", () => run(async () => {
+    const query = new URLSearchParams(activeCountQuery);
+    query.set("select_all", "1");
+    if (maintainer && appliedStatus === "Completed") query.set("status", awaitingReview);
+    const data = await api(`${inventoryPath()}?${query}`);
+    selected.add(data.ids);
+    invalidate(); updateSelection();
+  }));
   element("clear").addEventListener("click", () => { selected.clear(); replacements.clear(); invalidate(); updateSelection(); });
   element("claim-selected").addEventListener("click", () => run(() => changeSelected("claim")));
   element("unclaim-selected").addEventListener("click", () => run(() => changeSelected("unclaim")));
@@ -969,10 +1138,18 @@
   element("publish-all").addEventListener("click", () => run(publishAllEligible, "Planning publication…"));
   element("publication-batches").addEventListener("click", () => run(showPublicationBatches, "Loading publication batches…"));
   element("review-results").addEventListener("click", () => runWithProgress(reviewSelectedResults, "results-progress", "Loading selected results…"));
+  element("results-back").addEventListener("click", () => {
+    element("request-list").open = true;
+    const control = ["review-results", "select-page", "request-list-title"].map(element).find((item) => !item.disabled);
+    focusSection(control);
+  });
   element("approve-reviewed").addEventListener("click", () => runWithProgress(approveMarkedResults, "approval-progress", "Approving marked results…"));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });
   element("submit").addEventListener("click", () => runWithProgress(submitReviewed, "submit-progress", "Submitting for processing…"));
-  element("back").addEventListener("click", () => { invalidate(); sync(); });
+  element("back").addEventListener("click", () => {
+    invalidate(); sync();
+    focusSection(element("review").disabled ? element("request-list-title") : element("review"));
+  });
   window.PeopleProcessing = {
     authorization(value) {
       const verified = value.state === "verified";
@@ -983,8 +1160,7 @@
       if (!nextMember) { ++generation; ++authorizationEpoch; }
       if (revoked) {
         opened = false; individual = null; rows = []; pendingOwnership = null; selected.clear(); replacements.clear();
-        stages.clear(); sourceModes.clear(); selectedPaths.clear(); galleries.clear(); openGalleries.clear(); openWorkflows.clear(); invalidate();
-        reviewedResults.clear(); markedResults.clear(); element("results-panel").hidden = true; element("results-rows").replaceChildren();
+        stages.clear(); sourceModes.clear(); selectedPaths.clear(); galleries.clear(); openGalleries.clear(); openWorkflows.clear(); openRequests.clear(); invalidate();
         element("rows").replaceChildren(); element("review-rows").replaceChildren(); count();
         if (element("image-viewer").open) element("image-viewer").close();
         element("image-full").removeAttribute("src");

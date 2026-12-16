@@ -1100,6 +1100,12 @@ footer { width: min(1040px, calc(100% - 40px)); margin: 100px auto 0; padding: 2
 .processing-row p, .processing-row code, #processing-message { overflow-wrap: anywhere; }
 .processing-row input[type="file"] { width: 100%; }
 .processing-row input[type="checkbox"] { width: 1.25rem; height: 1.25rem; }
+.processing-review-choices .processing-row { padding: .35rem .65rem; }
+.processing-review-choices label { display: grid; grid-template-columns: auto minmax(0, 1fr); min-height: 2.75rem; cursor: pointer; }
+.processing-review-choices strong { overflow-wrap: anywhere; }
+.processing-console .processing-toolbar button:disabled { opacity: .45; cursor: not-allowed; }
+.processing-disclosure > summary { cursor: pointer; overflow-wrap: anywhere; }
+.processing-disclosure[open] > summary { margin-block-end: .5rem; }
 .processing-row img { display: block; width: auto; max-width: 100%; max-height: 240px; margin-block: .5rem; }
 .processing-row img[hidden] { display: none; }
 .processing-row button, .processing-row a { margin: .35rem .5rem .15rem 0; }
