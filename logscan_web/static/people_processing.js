@@ -959,12 +959,12 @@
     element("batch-page").textContent = data.total
       ? "Page " + batchPage + " of " + batchPages + " · " + data.total + (data.total === 1 ? " batch" : " batches")
       : "0 batches";
-    const rows = element("batch-rows");
-    const expanded = new Set(Array.from(rows.children).flatMap((row) =>
+    const batchRows = element("batch-rows");
+    const expanded = new Set(Array.from(batchRows.children).flatMap((row) =>
       Array.from(row.children).filter((item) => item.open && item.dataset.batchId).map((item) => item.dataset.batchId)
     ));
-    rows.replaceChildren();
-    if (!data.batches.length) rows.append(node("p", view === "active" ? "No active publication batches." : "No publication history yet."));
+    batchRows.replaceChildren();
+    if (!data.batches.length) batchRows.append(node("p", view === "active" ? "No active publication batches." : "No publication history yet."));
     for (const batch of data.batches) {
       const row = node("article");
       row.className = "processing-row";
@@ -990,7 +990,7 @@
         details.append(issues);
       }
       row.append(details);
-      rows.append(row);
+      batchRows.append(row);
     }
     section.hidden = false;
     sync();
@@ -1170,8 +1170,8 @@
   element("review").addEventListener("click", () => runWithProgress(reviewSelected, "review-progress", "Reviewing selected requests…"));
   element("publish-selected").addEventListener("click", () => run(publishSelected, "Planning publication…"));
   element("publish-all").addEventListener("click", () => run(publishAllEligible, "Planning publication…"));
-  function openBatchPage(view, page) {
-    return run(() => showPublicationBatches(view, page), "Loading publication batches…");
+  function openBatchPage(view, requestedPage) {
+    return run(() => showPublicationBatches(view, requestedPage), "Loading publication batches…");
   }
   element("publication-batches").addEventListener("click", () => {
     if (!element("batch-progress").hidden) {
