@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import tarfile
@@ -213,6 +214,8 @@ sys.exit(1)
         after = self.run_cli("status")
         self.assertEqual(after.returncode, 0, after.stderr)
         self.assertIn("Backup directories: 2", after.stdout)
+        self.assertIn("Automatic backup directories: 1", after.stdout)
+        self.assertIn("Other backup directories: 1", after.stdout)
         expected = subprocess.check_output(["du", "-sh", str(self.backups)], text=True).split()[0]
         self.assertIn(f"Total backup storage used: {expected}", after.stdout)
         self.assertEqual(self.calls(), [])
@@ -255,7 +258,7 @@ sys.exit(1)
         result = self.run_cli("backup")
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(any("start" in call for call in self.calls()))
-        self.assertFalse(any(self.backups.glob("auto-*/manifest.txt")))
+        self.assertEqual(list(self.backups.iterdir()), [])
 
     def test_symlink_in_data_is_rejected_without_reading_outside_target(self):
         outside = self.root / "private-outside.txt"
@@ -390,31 +393,59 @@ exec /usr/bin/cmp "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.cli.read_bytes(), previous)
 
-    def test_manual_and_incomplete_backups_are_not_pruned(self):
-        self.backups.mkdir()
-        (self.backups / "manual-backup").mkdir()
-        (self.backups / "auto-not-a-timestamp").mkdir()
-        (self.backups / "auto-20000101T000000Z").mkdir()
-        legacy = self.backups / "auto-20000102T000000Z"
-        legacy.mkdir()
-        (legacy / "logscan.tar").write_bytes(b"legacy")
-        (legacy / "logscan.tar.sha256").write_text(f"{hashlib.sha256(b'legacy').hexdigest()}  logscan.tar\n")
-        (legacy / "manifest.txt").write_text("SQLite backup verification: PASS\nArchive SHA256 verification: PASS\n")
-        for index in range(11):
-            path = self.backups / f"auto-200101{index + 1:02d}T000000Z"
-            path.mkdir()
-            (path / "logscan.tar").write_bytes(b"fixture")
-            (path / "logscan.tar.sha256").write_text(f"{hashlib.sha256(b'fixture').hexdigest()}  logscan.tar\n")
-            (path / "manifest.txt").write_text("SQLite backup verification: PASS\nArchive SHA256 verification: PASS\n")
-            (path / ".logscan-auto-managed").write_text("logscan-managed-v1\n")
+    def test_cleanup_caps_all_backup_directories_and_prefers_verified_copies(self):
         result = self.run_cli("backup")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.backups / "manual-backup").is_dir())
-        self.assertTrue((self.backups / "auto-not-a-timestamp").is_dir())
-        self.assertTrue((self.backups / "auto-20000101T000000Z").is_dir())
-        self.assertTrue(legacy.is_dir())
-        self.assertEqual(len(list(self.backups.glob("auto-200101*"))), 9)
-        self.assertIn("Automatic backup retention: 10", result.stdout)
+        [verified] = self.backups.glob("auto-*")
+        older = []
+        for index in range(9):
+            path = self.backups / f"auto-200101{index + 1:02d}T000000Z"
+            shutil.copytree(verified, path)
+            os.utime(path, (1000000000 + index, 1000000000 + index))
+            older.append(path)
+        manual = self.backups / "manual backup"
+        shutil.copytree(verified, manual)
+        (manual / ".logscan-auto-managed").unlink()
+        os.utime(manual, (1100000000, 1100000000))
+        old_manual = self.backups / "older manual backup"
+        shutil.copytree(verified, old_manual)
+        os.utime(old_manual, (900000000, 900000000))
+        incomplete = self.backups / "auto-20000101T000000Z"
+        incomplete.mkdir()
+        corrupt = self.backups / "auto-20000102T000000Z"
+        shutil.copytree(verified, corrupt)
+        (corrupt / "logscan.tar").write_bytes(b"corrupt")
+        calls = self.calls()
+        before = self.run_cli("status")
+        self.assertIn("Backup directories: 14", before.stdout)
+        self.assertIn("Cleanup available for 4 excess backup directories", before.stdout)
+        self.assertEqual(self.calls(), calls)
+
+        result = self.run_cli("cleanup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), calls)
+        self.assertIn("Backup directories: 10", result.stdout)
+        self.assertIn("Automatic backup retention: 10 total directories", result.stdout)
+        self.assertEqual(set(self.backups.iterdir()), {verified, manual, *older[-8:]})
+
+        # A subsequent backup reserves its slot first, even if free space is low.
+        self.install_mock("df", "#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted\\nmock 10 9 1 90%% /\\n'\n")
+        result = self.run_cli("backup")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Insufficient free space", result.stderr)
+        self.assertEqual(len(list(self.backups.iterdir())), 9)
+        self.assertFalse(older[-8].exists())
+
+    def test_cleanup_retains_newest_unverified_copies_when_no_verified_backup_exists(self):
+        self.backups.mkdir()
+        for index in range(14):
+            directory = self.backups / f"manual-{index:02d}"
+            directory.mkdir()
+            os.utime(directory, (1000000000 + index, 1000000000 + index))
+        result = self.run_cli("cleanup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual({directory.name for directory in self.backups.iterdir()}, {f"manual-{index:02d}" for index in range(4, 14)})
 
 
 if __name__ == "__main__":

@@ -34,7 +34,8 @@ from `/opt/logscan/.env` (or their defaults). Edit the deployment's `.env`
 to change those settings and recreate the service to apply them. The command
 reports configured values without displaying credentials.
 
-Backup and update also print the storage summary after retention runs.
+Backup and update also print the storage summary after retention runs. Run
+`sudo logscan cleanup` to apply retention immediately without restarting services.
 
 ## Back up and update
 
@@ -122,11 +123,13 @@ the current one. The checksum detects accidental changes; a checksum stored next
 to an archive is not proof of authenticity. Protect both from unauthorized
 modification and do not restore untrusted archives.
 
-After a successful backup and application health check, the CLI retains the ten
-newest checksum-verified, explicitly CLI-managed automatic backups. It never
-prunes manual backups, incomplete or unverified backups, or older automatic
-backups without the new management marker. Those older backups remain for an
-operator to assess; they do not count toward this retention limit.
+The CLI retains at most ten directories in the backup root, including manual,
+legacy and incomplete backups. It prefers the newest checksum-verified backups
+and fills any remaining slots with the newest unverified copies. Backup and
+update reserve a slot before creating an archive, and failed backup attempts
+are cleaned up. Status reports the total, automatic and other directory counts.
+Run `sudo logscan cleanup` to apply the limit without restarting services.
+Keep archives that require longer retention outside the CLI backup root.
 
 **The separately mounted Discord OAuth keyring is not included in the archive.**
 Back it up and protect it separately as described in
