@@ -189,11 +189,40 @@ sys.exit(1)
         self.assertFalse(any("up" in call for call in self.calls()))
         self.assertFalse(any("stop" in call and call[-1] == "people-publisher" for call in self.calls()))
 
+    def test_status_reports_backup_storage_and_safe_settings(self):
+        with (self.app / ".env").open("a") as document:
+            document.write('LOGSCAN_POSTER_STUDIO_ENABLED="1" # enabled\nLOGSCAN_SECURE_COOKIES=false\n')
+            document.write("DISCORD_SUPPORT_ROLE_IDS=123,456\nDISCORD_CLIENT_SECRET=private-secret\n")
+        before = self.run_cli("status")
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertIn("Backup directories: 0", before.stdout)
+        self.assertIn("Backup filesystem available:", before.stdout)
+        self.assertIn("Automatic backup retention: 10", before.stdout)
+        self.assertIn("LOGSCAN_POSTER_STUDIO_ENABLED=1 [.env]", before.stdout)
+        self.assertIn("LOGSCAN_SECURE_COOKIES=false [.env]", before.stdout)
+        self.assertIn("DISCORD_SUPPORT_ROLE_IDS=123,456 [.env]", before.stdout)
+        self.assertNotIn("private-secret", before.stdout)
+        self.assertFalse(self.backups.exists())
+        self.assertEqual(self.calls(), [])
+
+        self.backups.mkdir()
+        for name in ("auto-20010101T000000Z", "manual-backup"):
+            directory = self.backups / name
+            directory.mkdir()
+            (directory / "logscan.tar").write_bytes(b"x" * 8192)
+        after = self.run_cli("status")
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertIn("Backup directories: 2", after.stdout)
+        expected = subprocess.check_output(["du", "-sh", str(self.backups)], text=True).split()[0]
+        self.assertIn(f"Total backup storage used: {expected}", after.stdout)
+        self.assertEqual(self.calls(), [])
+
     def test_backup_verifies_both_databases_and_http(self):
         result = self.run_cli("backup")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PASS (2 databases)", result.stdout)
         self.assertIn("application HTTP: healthy", result.stdout)
+        self.assertIn("Backup directories: 1", result.stdout)
         backup = next(self.backups.glob("auto-*"))
         digest = hashlib.sha256((backup / "logscan.tar").read_bytes()).hexdigest()
         self.assertEqual((backup / "logscan.tar.sha256").read_text(), f"{digest}  logscan.tar\n")
@@ -385,6 +414,7 @@ exec /usr/bin/cmp "$@"
         self.assertTrue((self.backups / "auto-20000101T000000Z").is_dir())
         self.assertTrue(legacy.is_dir())
         self.assertEqual(len(list(self.backups.glob("auto-200101*"))), 9)
+        self.assertIn("Automatic backup retention: 10", result.stdout)
 
 
 if __name__ == "__main__":
