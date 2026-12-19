@@ -14,6 +14,14 @@ PUBLISHER=/opt/people-publisher
 PUBLISHER_COMPOSE=create_people_posters/publisher/compose.yml
 PUBLISHER_DOCKER=(docker compose -p publisher --env-file "$PUBLISHER/.env" -f "$PUBLISHER/$PUBLISHER_COMPOSE")
 
+usage() {
+  echo "Usage: logscan {status|backup|update|install|verify BACKUP_DIRECTORY}"
+}
+
+case "${1:-}" in
+  help|-h|--help) usage; exit 0 ;;
+esac
+
 stopped=0
 publisher_managed=0
 publisher_starting=0
@@ -371,17 +379,95 @@ install_cli() {
   echo "Management CLI installed: $CLI"
 }
 
+
+storage_summary() {
+  local count=0 used=0 filesystem="$BACKUPS" available
+  if [[ -L "$BACKUPS" || ( -e "$BACKUPS" && ! -d "$BACKUPS" ) ]]; then
+    echo "Unsafe backup directory: $BACKUPS" >&2
+    return 1
+  fi
+  if [[ -d "$BACKUPS" ]]; then
+    count=$(find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -printf '.' | wc -c) || return 1
+    used=$(du -sh -- "$BACKUPS" | cut -f1) || return 1
+  else
+    while [[ ! -e "$filesystem" ]]; do
+      filesystem=$(dirname -- "$filesystem")
+    done
+  fi
+  available=$(df -hP -- "$filesystem" | awk 'NR==2 {print $4 " of " $2 " (" $5 " used)"}') || return 1
+  [[ -n "$available" ]] || { echo "Unable to determine available backup space." >&2; return 1; }
+  printf '\nBackup directory: %s\n' "$BACKUPS"
+  printf 'Backup directories: %s\n' "$count"
+  printf 'Total backup storage used: %s\n' "$used"
+  printf 'Backup filesystem available: %s\n' "$available"
+  printf 'Automatic backup retention: %s verified backups\n' "$KEEP"
+}
+
+configuration_summary() {
+  printf '\nDeployment configuration: %s/.env\n' "$APP"
+  printf 'CLI installation: %s\n' "$CLI"
+  python3 - "$APP/.env" 'LOGSCAN_POSTER_STUDIO_ENABLED|0|[01]' \
+    'LOGSCAN_SECURE_COOKIES|true|1|0|true|false|yes|no' \
+    'DISCORD_GUILD_ID||[0-9]*' \
+    'DISCORD_SUPPORT_ROLE_IDS||[0-9, ]*' <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+settings = {}
+for specification in sys.argv[2:]:
+    key, default, pattern = specification.split("|", 2)
+    settings[key] = default, pattern
+values = {}
+path = Path(sys.argv[1])
+if path.is_file() and not path.is_symlink():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        match = re.match(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$", line)
+        if not match or match[1] not in settings:
+            continue
+        key, raw = match.groups()
+        if raw.startswith(("'", '"')):
+            quoted = re.fullmatch(r"""(['"])(.*?)\1(?:\s+#.*)?""", raw)
+            values[key] = quoted[2] if quoted else None
+        else:
+            values[key] = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+
+for key, (default, pattern) in settings.items():
+    value, source = default, "default"
+    if key in os.environ:
+        value, source = os.environ[key], "environment"
+    elif key in values:
+        value, source = values[key], ".env"
+    if pattern == "MASK":
+        value = "configured" if value else "unset"
+    elif value is None or not re.fullmatch(pattern, value, flags=re.IGNORECASE):
+        value = "<check configuration>"
+    elif not value:
+        value = "(unset)"
+    print(f"  {key}={value} [{source}]")
+PY
+}
+
+if [[ "${1:-}" == status ]]; then
+  [[ $# == 1 ]] || { echo "Usage: logscan status" >&2; exit 2; }
+  storage_summary
+  configuration_summary
+  exit 0
+fi
+
 command -v flock >/dev/null || { echo "Missing required command: flock" >&2; exit 1; }
 [[ ! -L "$LOCK" && ( ! -e "$LOCK" || -f "$LOCK" ) ]] || { echo "Unsafe operation lock." >&2; exit 1; }
 exec 9>>"$LOCK"
 flock -n 9 || { echo "Another Logscan operation is running." >&2; exit 1; }
 case "${1:-}" in
   backup)
-    [[ $# == 1 ]] || { echo "Usage: logscan {backup|update|install}" >&2; exit 2; }
+    [[ $# == 1 ]] || { usage >&2; exit 2; }
     make_backup
+    storage_summary || echo "Unable to report backup storage." >&2
     ;;
   update)
-    [[ $# == 1 ]] || { echo "Usage: logscan {backup|update|install}" >&2; exit 2; }
+    [[ $# == 1 ]] || { usage >&2; exit 2; }
     make_backup
     if (( publisher_managed )); then
       echo "Staging the pinned People publisher image..."
@@ -404,9 +490,10 @@ case "${1:-}" in
     fi
     install_cli || { echo "Update completed but CLI upgrade failed; check the service and previous CLI." >&2; exit 1; }
     echo "Logscan update completed."
+    storage_summary || echo "Unable to report backup storage." >&2
     ;;
   install)
-    [[ $# == 1 ]] || { echo "Usage: logscan {backup|update|install}" >&2; exit 2; }
+    [[ $# == 1 ]] || { usage >&2; exit 2; }
     command -v mktemp >/dev/null && command -v cmp >/dev/null || { echo "Missing CLI installation dependencies." >&2; exit 1; }
     install_cli
     ;;
@@ -415,5 +502,5 @@ case "${1:-}" in
     command -v python3 >/dev/null && command -v tar >/dev/null && command -v sha256sum >/dev/null && command -v df >/dev/null && command -v du >/dev/null || { echo "Missing backup verification dependencies." >&2; exit 1; }
     verify_backup "$2"
     ;;
-  *) echo "Usage: logscan {backup|update|install|verify BACKUP_DIRECTORY}" >&2; exit 2 ;;
+  *) usage >&2; exit 2 ;;
 esac
