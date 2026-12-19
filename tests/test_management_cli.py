@@ -436,7 +436,6 @@ exec /usr/bin/cmp "$@"
         self.assertEqual(len(list(self.backups.iterdir())), 9)
         self.assertFalse(older[-8].exists())
 
-
     def test_cleanup_retains_newest_unverified_copies_when_no_verified_backup_exists(self):
         self.backups.mkdir()
         for index in range(14):
@@ -446,8 +445,7 @@ exec /usr/bin/cmp "$@"
         result = self.run_cli("cleanup")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [])
-        self.assertEqual({directory.name for directory in self.backups.iterdir()},
-                         {f"manual-{index:02d}" for index in range(4, 14)})
+        self.assertEqual({directory.name for directory in self.backups.iterdir()}, {f"manual-{index:02d}" for index in range(4, 14)})
 
 
 if __name__ == "__main__":
