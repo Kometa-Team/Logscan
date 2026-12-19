@@ -24,6 +24,18 @@ persistent data directory. A failed rollback reports the saved previous-copy pat
 The host needs Bash, `flock`, GNU core utilities and permission to write the target
 directory. Install only from a checkout that has been reviewed.
 
+## Check storage and configuration
+
+Use `sudo logscan status` to see the number of backup directories, actual
+backup storage usage, and free space on the backup filesystem. The status
+includes the ten-backup automatic retention policy and the configured
+Poster Studio availability, secure cookie and Discord support role settings
+from `/opt/logscan/.env` (or their defaults). Edit the deployment's `.env`
+to change those settings and recreate the service to apply them. The command
+reports configured values without displaying credentials.
+
+Backup and update also print the storage summary after retention runs.
+
 ## Back up and update
 
 ```bash
