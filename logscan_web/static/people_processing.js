@@ -89,7 +89,7 @@
   };
   const workflowGuidance = {
     "Not queued": "Claim work or open a request to check its artwork and choose a source.",
-    "Ready to process": "Open a request to check its source, then choose Review selected requests before submitting.",
+    "Ready to process": "Select the requests you want to process. Choose a different TMDb photo if needed, then tap Review selected requests. The review checks both artwork repositories and shows which requests can be submitted.",
     Queued: "Open a request for dispatch details or to cancel it.",
     Processing: "Open a request to check progress or cancel its active job.",
     Completed: "Select artwork still awaiting approval, or open a request for its result and publication status.",
@@ -264,7 +264,7 @@
     element("help-maintainer").hidden = !member || !maintainer;
     element("title").textContent = individual ? "Poster processing" : element("open").textContent;
     if (individual) {
-      element("instructions").textContent = "Check the existing artwork, choose a photo, and submit this request for processing. Return here to check its progress.";
+      element("instructions").textContent = "Choose a TMDb photo if needed, then tap Review selected requests to verify the artwork and submit for processing.";
     } else if (maintainer) {
       element("instructions").textContent = appliedClaim === "unclaimed" && appliedStatus === "all"
         ? "Select the requests you want to claim."
@@ -284,6 +284,8 @@
     for (const id of bulkActions) {
       const needsSelection = !["publish-all", "publication-batches"].includes(id);
       const overLimit = id !== "publish-selected" && selected.ids().length > limit;
+      if (maintainer && !individual && appliedStatus === "Ready to process" && id !== "review") element(id).hidden = true;
+      else if (ownershipActions.includes(id)) element(id).hidden = false;
       element(id).disabled = unavailable || !actions.includes(id) || (needsSelection && (!hasSelection || overLimit));
     }
     element("clear").disabled = unavailable || !hasSelection;
@@ -309,7 +311,11 @@
     element("refresh").disabled = unavailable || manualRefreshPending;
     const pendingSelection = selected.ids().some((id) => galleries.get(id)?.staging);
     element("review").disabled ||= pendingSelection;
-    element("submit").disabled = busy || !member || pendingSelection || !reviews.some((review) => review.people.some((person) => person.eligible));
+    const eligibleCount = reviews.flatMap((review) => review.people).filter((person) => person.eligible).length;
+    element("submit").disabled = busy || !member || pendingSelection || !eligibleCount;
+    element("submit").textContent = eligibleCount ? `Submit for processing (${eligibleCount})` : "Submit for processing";
+    element("submit-end").disabled = element("submit").disabled;
+    element("submit-end").textContent = element("submit").textContent;
     panel.setAttribute("aria-busy", String(busy));
   }
   async function api(path, options = {}) {
@@ -371,8 +377,15 @@
     }
     policy.addEventListener("change", () => { sourceModes.set(person.tmdb_id, policy.value); invalidate(); sync(); });
     policyLabel.append(policy);
+    const reviewLink = node("a", "Go to request review");
+    reviewLink.href = "#processing-review";
+    reviewLink.addEventListener("click", (event) => {
+      event.preventDefault();
+      focusSection(element("review"));
+    });
     const choices = [];
     function update() {
+      reviewLink.hidden = !stages.has(person.tmdb_id) || state.staging;
       section.setAttribute("aria-busy", String(state.loading || state.staging));
       notice.dataset.loading = String(state.staging);
       notice.textContent = state.error || (state.pending ? `Selecting photo ${state.pending.index + 1}…` : state.loading ? "" : state.message || (stages.has(person.tmdb_id) ? "Selected photo ready for review." : "No photo staged; the current TMDb profile is used by default."));
@@ -401,7 +414,7 @@
           if (target.serial === state.serial) {
             stages.set(person.tmdb_id, result.stage_id); state.confirmedSha = result.sha256; sourceModes.set(person.tmdb_id, "automatic_recovery"); selectedPaths.set(person.tmdb_id, target.photo.path);
             const hint = result.colour_hint === "low_saturation" ? " This photo may be monochrome." : result.colour_hint === "colour_detected" ? " Colour detected in the source." : "";
-            state.message = `${target.photo.savedSha ? "Saved evaluated photo" : `Photo ${target.index + 1}`} selected and ready.${hint} The worker will check quality.`;
+            state.message = `${target.photo.savedSha ? "Saved evaluated photo" : `Photo ${target.index + 1}`} selected and ready for request review.${hint} The worker will check quality. Select this request and tap Review selected requests to continue.`;
             state.error = "";
           }
         } catch (error) {
@@ -466,7 +479,7 @@
     const reloadPhotos = node("button", "Reload TMDb photographs", "secondary-button"); reloadPhotos.type = "button"; reloadPhotos.disabled = !person.claimant;
     reloadPhotos.addEventListener("click", () => loadProfiles(true));
     state.update = update; state.draw = () => { drawProfiles(); update(); };
-    section.append(reloadPhotos, reloadProgress, grid, notice, policyLabel); drawProfiles(); update();
+    section.append(reloadPhotos, reloadProgress, grid, notice, policyLabel, reviewLink); drawProfiles(); update();
     return { section, open: () => person.claimant ? loadProfiles() : undefined };
   }
   function jobActions(area, job, onEvidence, onReject) {
@@ -751,7 +764,7 @@
         if (guidance) requestDetails.append(node("p", guidance));
         requestDetails.append(workflowStepper(person));
       } else card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${status}` : ""}`));
-      if (canChooseSource) requestDetails.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "Both repositories must be checked before processing."));
+      if (canChooseSource) requestDetails.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "Both repositories are checked automatically during request review. Use Review existing artwork to inspect the current images or prepare a replacement."));
       if (!person.claimant && (individual || actions.includes("claim-selected"))) requestDetails.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
         const result = await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {});
@@ -855,12 +868,31 @@
     if (!ids.length) throw new Error("Select at least one request.");
     const container = element("review-rows"); container.replaceChildren();
     const current = generation;
+    const status = element("review-status");
+    element("review-panel").hidden = false;
+    element("request-list").open = false;
+    focusSection(element("review-title"));
+    let checked = 0;
+    let failure = "";
     for (const group of chunks(ids)) {
+      status.textContent = `Checking requests ${checked + 1}–${checked + group.length} of ${ids.length}…`;
       const staged = Object.fromEntries(group.filter((id) => stages.has(id)).map((id) => [id, stages.get(id)]));
       const modes = Object.fromEntries(group.filter((id) => stages.has(id) && sourceModes.has(id)).map((id) => [id, sourceModes.get(id)]));
       const replacementIds = group.filter((id) => replacements.has(id));
-      const result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery", ...(Object.keys(modes).length ? { source_modes: modes } : {}), ...(replacementIds.length ? { replacement_ids: replacementIds } : {}) });
-      if (!member || current !== generation) throw new Error("Verification changed. Review again after verifying Discord membership.");
+      let result;
+      try {
+        result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery", ...(Object.keys(modes).length ? { source_modes: modes } : {}), ...(replacementIds.length ? { replacement_ids: replacementIds } : {}) });
+        if (!member || current !== generation) throw new Error("Verification changed. Review again after verifying Discord membership.");
+      } catch (error) {
+        if (!member || current !== generation) {
+          reviews = [];
+          container.replaceChildren();
+          status.textContent = "Verification changed. Verify Discord membership and review again.";
+          throw error;
+        }
+        failure = error.name === "AbortError" ? "Verification timed out." : error.message;
+        break;
+      }
       reviews.push({ ...result, key: crypto.randomUUID() });
       result.people.forEach((person) => {
         const card = node("article", undefined, "processing-row");
@@ -879,11 +911,16 @@
         }
         container.append(card);
       });
+      checked += group.length;
     }
-    element("review-panel").hidden = false;
-    element("message").textContent = "Review complete. Nothing has been queued. Submit only after checking the eligible sources below.";
-    element("request-list").open = false;
-    focusSection(element("review-title"));
+    const people = reviews.flatMap((review) => review.people);
+    const eligible = people.filter((person) => person.eligible).length;
+    const summary = `${checked} of ${ids.length} checked · ${eligible} eligible · ${people.length - eligible} need attention.`;
+    const next = eligible ? "Check the reviewed sources, then choose Submit for processing." : "Return to selection to address any issues and review again.";
+    status.textContent = failure
+      ? `${summary} ${failure} ${ids.length - checked} requests could not be checked. ${next} Unchecked requests remain selected for another review.`
+      : `${summary} ${next}`;
+    element("message").textContent = status.textContent;
   }
   async function submitReviewed() {
     element("message").textContent = "Submitting reviewed requests…";
@@ -898,11 +935,14 @@
     }
     const report = element("message").textContent;
     const failed = [...results.filter((person) => person.error), ...reviews.flatMap((review) => review.people.filter((person) => !person.eligible))];
-    invalidate(); selected.clear(); selected.add(failed.map((person) => person.tmdb_id));
+    const reviewedIds = new Set(reviews.flatMap((review) => review.people.map((person) => person.tmdb_id)));
+    const unchecked = selected.ids().filter((id) => !reviewedIds.has(id));
+    invalidate(); selected.clear(); selected.add([...unchecked, ...failed.map((person) => person.tmdb_id)]);
     for (const person of results) if (!person.error) replacements.delete(person.tmdb_id);
     await load();
-    element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
+    element("message").textContent = `${report} · Processing does not approve or publish artwork.${unchecked.length ? ` ${unchecked.length} unchecked requests remain selected for review.` : ""}`;
     if (failed.some((person) => person.retry_artwork_verification)) element("message").append(button("Retry artwork verification", reviewSelected));
+    focusSection(element("message"));
   }
   async function confirmPublication(requestSelection, title) {
     if (!member || !maintainer) throw new Error("Maintainer access is required.");
@@ -1194,7 +1234,22 @@
   });
   element("approve-reviewed").addEventListener("click", () => runWithProgress(approveMarkedResults, "approval-progress", "Approving marked results…"));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });
-  element("submit").addEventListener("click", () => runWithProgress(submitReviewed, "submit-progress", "Submitting for processing…"));
+  function submitForProcessing(progressId) {
+    return runWithProgress(async () => {
+      try { await submitReviewed(); }
+      catch (error) {
+        if (!element("review-panel").hidden) {
+          element("review-status").textContent = error.name === "AbortError"
+            ? "Submission timed out. Tap Submit for processing again to recover the recorded results."
+            : `Submission could not complete: ${error.message}. Tap Submit for processing to retry this review.`;
+          focusSection(element("review-title"));
+        }
+        throw error;
+      }
+    }, progressId, "Submitting for processing…");
+  }
+  element("submit").addEventListener("click", () => submitForProcessing("submit-progress"));
+  element("submit-end").addEventListener("click", () => submitForProcessing("submit-end-progress"));
   element("back").addEventListener("click", () => {
     invalidate(); sync();
     focusSection(element("review").disabled ? element("request-list-title") : element("review"));

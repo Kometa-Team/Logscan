@@ -581,6 +581,11 @@ test("review and submit show local accessible progress while requests are pendin
   const reviewing = h.click("review");
   assert.equal(h.get("review-progress").dataset.loading, "true");
   assert.match(h.get("review-progress").textContent, /Reviewing/);
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.equal(h.get("request-list").open, false);
+  assert.equal(h.get("review-title").scrolled, true);
+  assert.match(h.get("review-status").textContent, /Checking requests 1–1 of 1/);
+  assert.equal(h.get("submit").disabled, true);
   resolveReview(reviewed); await reviewing;
   assert.equal(h.get("review-progress").dataset.loading, "false");
   const submitting = h.click("submit");
@@ -589,6 +594,39 @@ test("review and submit show local accessible progress while requests are pendin
   resolveSubmit({ people: [{ tmdb_id: 777, status: "Queued" }] }); await submitting;
   assert.equal(h.get("submit-progress").dataset.loading, "false");
   assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Queued/);
+});
+
+test("a failed second verification batch keeps the first batch available and preserves unchecked requests", async () => {
+  const ids = Array.from({ length: 24 }, (_, index) => 777 + index);
+  let secondBatch;
+  const h = harness((path, options) => {
+    if (path.includes("select_all=1")) return { ids };
+    if (path.endsWith("/review")) {
+      const group = JSON.parse(options.body).ids;
+      if (group.length === 4) return new Promise((resolve) => { secondBatch = resolve; });
+      return { ...reviewed, people: group.map((tmdb_id) => ({ ...reviewed.people[0], tmdb_id })) };
+    }
+    if (path.endsWith("/submit")) return { people: ids.slice(0, 20).map((tmdb_id) => ({ tmdb_id, status: "Queued" })) };
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("ready"); await h.click("select-all");
+  assert.equal(h.get("claim-selected").hidden, true);
+  assert.equal(h.get("review-results").hidden, true);
+  assert.equal(h.get("review").hidden, false);
+  const pending = h.click("review");
+  while (!secondBatch) await Promise.resolve();
+  assert.match(h.get("review-status").textContent, /Checking requests 21–24 of 24/);
+  assert.equal(h.get("review-rows").children.length, 20);
+  assert.equal(h.get("submit").disabled, true);
+  secondBatch({ error: "Verification unavailable" }); await pending;
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.match(h.get("review-status").textContent, /20 of 24 checked · 20 eligible.*Verification unavailable/);
+  assert.equal(h.get("submit").disabled, false);
+  assert.equal(h.get("submit-end").textContent, "Submit for processing (20)");
+  await h.click("submit-end");
+  assert.equal(h.get("count").textContent, "4 selected");
+  assert.match(h.get("message").textContent, /4 unchecked requests remain selected/);
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/submit")).length, 1);
 });
 
 test("inventory failure during submission retains the selected photo for a fresh review", async () => {
