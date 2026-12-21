@@ -34,6 +34,8 @@
   let busy = false;
   let generation = 0;
   let authorizationEpoch = 0;
+  let membershipState = "anonymous";
+  const membershipWaiters = new Set();
   let batchView = "active";
   let batchPage = 1;
   let batchPages = 1;
@@ -55,6 +57,7 @@
   let activePhotoRequests = 0;
   const MAX_PHOTO_REQUESTS = 4;
   let reviews = [];
+  let qaReviews = [];
   const reviewedResults = new Map();
   const markedResults = new Set();
   let countsTimer = null;
@@ -89,12 +92,12 @@
   };
   const workflowGuidance = {
     "Not queued": "Claim work or open a request to check its artwork and choose a source.",
-    "Ready to process": "Open a request to check its source, then choose Review selected requests before submitting.",
+    "Ready to process": "Select the requests you want to process. Choose a different TMDb photo if needed, then tap Review selected requests. The review checks both artwork repositories and shows which requests can be submitted.",
     Queued: "Open a request for dispatch details or to cancel it.",
     Processing: "Open a request to check progress or cancel its active job.",
     Completed: "Select artwork still awaiting approval, or open a request for its result and publication status.",
-    "Requires review": "Open a request to review its quality evidence and choose the next action.",
-    "Requires QA intervention": "Open a request to review its quality evidence and choose the next action.",
+    "Requires review": "Choose a photograph for each request, then review selected QA choices and proceed together.",
+    "Requires QA intervention": "Choose a photograph for each request, then Review selected QA choices. Head-chop exceptions apply to evaluated photos that passed colour and transparency. Other quality failures require a different verified photo.",
     "Awaiting review": "Select people, then choose Review selected artwork to jump to their results below.",
     "Approved / Ready to publish": "Select approved artwork to plan publication, or choose Publish all eligible.",
     Publishing: "Open a request or show publication batches to check publisher progress.",
@@ -221,9 +224,13 @@
   }
   function invalidate({ keepResultReview = false } = {}) {
     reviews = [];
+    qaReviews = [];
     element("review-panel").hidden = true;
     if (!keepResultReview) clearResultReview();
     if (element("results-panel").hidden) element("request-list").open = true;
+  }
+  function inQAReview() {
+    return maintainer && !individual && ["Requires QA intervention", "Requires review"].includes(appliedStatus);
   }
   function inMaintainerReview() {
     return maintainer && !individual && appliedStatus === awaitingReview;
@@ -264,7 +271,7 @@
     element("help-maintainer").hidden = !member || !maintainer;
     element("title").textContent = individual ? "Poster processing" : element("open").textContent;
     if (individual) {
-      element("instructions").textContent = "Check the existing artwork, choose a photo, and submit this request for processing. Return here to check its progress.";
+      element("instructions").textContent = "Choose a TMDb photo if needed, then tap Review selected requests to verify the artwork and submit for processing.";
     } else if (maintainer) {
       element("instructions").textContent = appliedClaim === "unclaimed" && appliedStatus === "all"
         ? "Select the requests you want to claim."
@@ -279,11 +286,15 @@
     element("source-label").hidden = !maintainer;
     element("options").hidden = !actions.includes("review");
     element("review").hidden = !maintainer && !individual;
+    element("review").textContent = inQAReview() ? "Review selected QA choices" : "Review selected requests";
+    element("review-title").textContent = inQAReview() ? "Review selected QA choices" : "Review before submitting";
     for (const id of [...publicationActions, "review-results"]) element(id).hidden = !maintainer || Boolean(individual);
     element("review-results").setAttribute("aria-expanded", String(!element("results-panel").hidden));
     for (const id of bulkActions) {
       const needsSelection = !["publish-all", "publication-batches"].includes(id);
       const overLimit = id !== "publish-selected" && selected.ids().length > limit;
+      if ((inQAReview() || (maintainer && !individual && appliedStatus === "Ready to process")) && id !== "review") element(id).hidden = true;
+      else if (ownershipActions.includes(id)) element(id).hidden = false;
       element(id).disabled = unavailable || !actions.includes(id) || (needsSelection && (!hasSelection || overLimit));
     }
     element("clear").disabled = unavailable || !hasSelection;
@@ -309,7 +320,12 @@
     element("refresh").disabled = unavailable || manualRefreshPending;
     const pendingSelection = selected.ids().some((id) => galleries.get(id)?.staging);
     element("review").disabled ||= pendingSelection;
-    element("submit").disabled = busy || !member || pendingSelection || !reviews.some((review) => review.people.some((person) => person.eligible));
+    const eligibleCount = qaReviews.length + reviews.flatMap((review) => review.people).filter((person) => person.eligible).length;
+    const submitLabel = inQAReview() ? "Proceed with reviewed QA choices" : "Submit for processing";
+    element("submit").disabled = busy || !member || pendingSelection || !eligibleCount;
+    element("submit").textContent = eligibleCount ? `${submitLabel} (${eligibleCount})` : submitLabel;
+    element("submit-end").disabled = element("submit").disabled;
+    element("submit-end").textContent = element("submit").textContent;
     panel.setAttribute("aria-busy", String(busy));
   }
   async function api(path, options = {}) {
@@ -321,7 +337,9 @@
       const data = await response.json();
       if (!response.ok) {
         if (data.authorization) window.PeopleOwnership?.failure(data.authorization);
-        throw new Error(data.error || "Processing request could not complete. Refresh verification and try again.");
+        const error = new Error(data.error || "Processing request could not complete. Refresh verification and try again.");
+        error.processingResponse = true;
+        throw error;
       }
       return data;
     } finally { clearTimeout(timer); }
@@ -351,6 +369,24 @@
       Promise.resolve().then(item.action).then(item.resolve, item.reject).finally(() => { activePhotoRequests--; drainPhotoQueue(); });
     }
   }
+  function resumeMembershipWaiters() {
+    for (const finish of membershipWaiters) finish();
+  }
+  function waitForMembershipRefresh() {
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        membershipWaiters.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 36000);
+      membershipWaiters.add(finish);
+    });
+  }
+  async function waitForPhotoMembership(epoch) {
+    if (epoch === authorizationEpoch && !member && membershipState === "verifying") await waitForMembershipRefresh();
+    if (!member || epoch !== authorizationEpoch) throw new Error("Verification changed. Select or load the photograph again.");
+  }
   function galleryFor(id) {
     if (!galleries.has(id)) galleries.set(id, { profiles: null, loading: false, loadPromise: null, staging: false, pending: null, next: null, serial: 0, message: "", error: "", update: null });
     return galleries.get(id);
@@ -371,16 +407,24 @@
     }
     policy.addEventListener("change", () => { sourceModes.set(person.tmdb_id, policy.value); invalidate(); sync(); });
     policyLabel.append(policy);
+    const reviewLink = node("a", "Go to request review");
+    reviewLink.href = "#processing-review";
+    reviewLink.addEventListener("click", (event) => {
+      event.preventDefault();
+      focusSection(element("review"));
+    });
     const choices = [];
     function update() {
+      reviewLink.hidden = !stages.has(person.tmdb_id) || state.staging;
       section.setAttribute("aria-busy", String(state.loading || state.staging));
       notice.dataset.loading = String(state.staging);
-      notice.textContent = state.error || (state.pending ? `Selecting photo ${state.pending.index + 1}…` : state.loading ? "" : state.message || (stages.has(person.tmdb_id) ? "Selected photo ready for review." : "No photo staged; the current TMDb profile is used by default."));
+      notice.textContent = state.error || (state.pending ? `Selecting photo ${state.pending.index + 1}…` : state.loading ? "" : state.message || (stages.has(person.tmdb_id) ? "Selected photo ready for review." : inQAReview() ? "Choose a photograph to include in the QA review." : "No photo staged; the current TMDb profile is used by default."));
       reloadProgress.dataset.loading = String(state.loading);
       reloadProgress.textContent = state.loading ? "Loading TMDb photographs…" : !person.claimant ? "Claim this request to load TMDb photographs." : "";
       reloadPhotos.disabled = !person.claimant || state.loading;
-      policy.value = sourceModes.get(person.tmdb_id) || "automatic_recovery";
-      policy.disabled = !sourceModes.has(person.tmdb_id) || state.staging;
+      const exception = inQAReview() && Boolean(state.qaCandidate) && !state.stageFailed;
+      policy.value = exception ? "strict_source" : sourceModes.get(person.tmdb_id) || "automatic_recovery";
+      policy.disabled = exception || !sourceModes.has(person.tmdb_id) || state.staging;
       choices.forEach(([item, photo]) => {
         item.setAttribute("aria-pressed", String(selectedPaths.get(person.tmdb_id) === photo.path));
         item.dataset.pending = String(state.pending?.photo.path === photo.path);
@@ -391,21 +435,29 @@
       while (state.next) {
         const target = state.next; state.next = null;
         try {
-          const result = await photoRequest(() => {
-            if (!member || target.epoch !== authorizationEpoch) throw new Error("Verification changed. Select the photograph again.");
+          const result = await photoRequest(async () => {
+            if (!member || target.epoch !== authorizationEpoch) await waitForPhotoMembership(target.epoch);
             return target.photo.savedSha
               ? post(`/api/people/jobs/${person.job.id}/stage-evaluated-source`, { revision: person.job.result_revision, sha256: target.photo.savedSha })
               : post(`/api/people/tmdb-${person.tmdb_id}/processing/source`, { source: "tmdb", path: target.photo.path });
           });
-          if (!member || target.epoch !== authorizationEpoch) throw new Error("Verification changed. Select the photograph again.");
+          if (!member || target.epoch !== authorizationEpoch) await waitForPhotoMembership(target.epoch);
           if (target.serial === state.serial) {
             stages.set(person.tmdb_id, result.stage_id); state.confirmedSha = result.sha256; sourceModes.set(person.tmdb_id, "automatic_recovery"); selectedPaths.set(person.tmdb_id, target.photo.path);
+            const job = person.job;
+            state.qaCandidate = job?.status === "Requires review" && job.result_revision && job.head_chop_candidates?.includes(result.sha256)
+              ? { tmdb_id: person.tmdb_id, name: person.name, claimant: person.claimant, job: job.id, revision: job.result_revision, stage_id: result.stage_id, sha256: result.sha256 }
+              : null;
             const hint = result.colour_hint === "low_saturation" ? " This photo may be monochrome." : result.colour_hint === "colour_detected" ? " Colour detected in the source." : "";
-            state.message = `${target.photo.savedSha ? "Saved evaluated photo" : `Photo ${target.index + 1}`} selected and ready.${hint} The worker will check quality.`;
+            state.message = `${target.photo.savedSha ? "Saved evaluated photo" : `Photo ${target.index + 1}`} selected and ready for request review.${hint} The worker will check quality. Continue with ${inQAReview() ? "Review selected QA choices" : "Review selected requests"} when you are ready.`;
             state.error = "";
+            state.stageFailed = false;
           }
         } catch (error) {
-          if (target.serial === state.serial) state.error = `${target.photo.savedSha ? "Saved evaluated photo" : `Photo ${target.index + 1}`} could not be selected: ${error.message || "Please retry."}`;
+          if (target.serial === state.serial) {
+            state.stageFailed = true;
+            state.error = `${target.photo.savedSha ? "Saved evaluated photo" : `Photo ${target.index + 1}`} could not be selected: ${error.message || "Please retry."}`;
+          }
         }
         if (state.update) state.update();
       }
@@ -415,7 +467,13 @@
     function choose(photo, index) {
       if (!member || busy) { state.error = "Verify membership and wait for the current action before selecting a photo."; update(); return; }
       const target = { photo, index, serial: ++state.serial, epoch: authorizationEpoch };
-      state.next = target; state.pending = target; state.error = ""; state.staging = true;
+      state.next = target; state.pending = target; state.error = ""; state.stageFailed = false; state.staging = true;
+      if (inQAReview() && selected.ids().length < limit) {
+        selected.add([person.tmdb_id]);
+        const checkbox = checkboxes.get(person.tmdb_id);
+        if (checkbox) checkbox.checked = true;
+        count();
+      }
       invalidate(); update(); sync();
       if (!state.work) state.work = stageLoop();
       return state.work;
@@ -451,11 +509,11 @@
       const epoch = authorizationEpoch; state.loading = true; state.error = ""; update();
       state.loadPromise = (async () => {
         try {
-          const data = await photoRequest(() => {
-            if (!member || epoch !== authorizationEpoch) throw new Error("Verification changed. Load the photos again.");
+          const data = await photoRequest(async () => {
+            if (!member || epoch !== authorizationEpoch) await waitForPhotoMembership(epoch);
             return api(`/api/people/tmdb-${person.tmdb_id}/processing/photos`);
           });
-          if (!member || epoch !== authorizationEpoch) throw new Error("Verification changed. Load the photos again.");
+          if (!member || epoch !== authorizationEpoch) await waitForPhotoMembership(epoch);
           state.profiles = data.profiles;
           if (state.draw) state.draw();
         } catch (error) { state.error = `Photos could not be loaded: ${error.message || "Please retry."}`; }
@@ -466,7 +524,7 @@
     const reloadPhotos = node("button", "Reload TMDb photographs", "secondary-button"); reloadPhotos.type = "button"; reloadPhotos.disabled = !person.claimant;
     reloadPhotos.addEventListener("click", () => loadProfiles(true));
     state.update = update; state.draw = () => { drawProfiles(); update(); };
-    section.append(reloadPhotos, reloadProgress, grid, notice, policyLabel); drawProfiles(); update();
+    section.append(reloadPhotos, reloadProgress, grid, notice, policyLabel, reviewLink); drawProfiles(); update();
     return { section, open: () => person.claimant ? loadProfiles() : undefined };
   }
   function jobActions(area, job, onEvidence, onReject) {
@@ -596,8 +654,8 @@
         const gallery = galleryFor(job.tmdb_id);
         gallery.qaUpdate = () => {
           const hasStage = stages.has(job.tmdb_id), eligible = hasStage && job.head_chop_candidates.includes(gallery.confirmedSha);
-          exception.disabled = !eligible || gallery.staging;
-          eligibility.textContent = gallery.staging ? "Selecting photograph…" : eligible ? "This exact photo is eligible for a Maintainer head-chop exception." : hasStage ? "The selected photo does not match an eligible evaluated photo's saved bytes. Select a saved evaluated photo in the photograph picker, or choose a different photo for normal processing." : "Select a saved evaluated photo in the photograph picker to check eligibility, or choose a different photo for normal processing.";
+          exception.disabled = !eligible || gallery.staging || gallery.stageFailed;
+          eligibility.textContent = gallery.staging ? "Selecting photograph…" : gallery.stageFailed ? "Choose and verify the photograph again before proceeding." : eligible ? (inQAReview() ? "This exact photo is eligible for a Maintainer head-chop exception. Review selected QA choices to proceed with the batch." : "This exact photo is eligible for a Maintainer head-chop exception.") : hasStage ? "The selected photo does not match an eligible evaluated photo's saved bytes. Select a saved evaluated photo in the photograph picker, or choose a different photo for normal processing." : "Select a saved evaluated photo in the photograph picker to check eligibility, or choose a different photo for normal processing.";
         };
         gallery.qaUpdate(); area.append(eligibility, exception);
       } else if (maintainer && job.status === "Requires review") {
@@ -731,6 +789,8 @@
         return;
       }
       const current = person.job;
+      const gallery = galleries.get(person.tmdb_id);
+      if (gallery?.qaCandidate && (current?.id !== gallery.qaCandidate.job || current?.result_revision !== gallery.qaCandidate.revision)) gallery.qaCandidate = null;
       const canReviewQuality = appliedStatus === "Action required" && current?.status === "Requires review";
       const canChooseSource = (canPrepareSource || canReviewQuality) && !current?.publication_status
         && (!current || current.rejected || ["Failed", "Cancelled", "Requires review"].includes(current.status));
@@ -751,7 +811,7 @@
         if (guidance) requestDetails.append(node("p", guidance));
         requestDetails.append(workflowStepper(person));
       } else card.append(title, node("p", `Claimant: ${person.claimant || "Unclaimed"}${maintainer || individual ? ` · ${status}` : ""}`));
-      if (canChooseSource) requestDetails.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "Both repositories must be checked before processing."));
+      if (canChooseSource) requestDetails.append(node("p", person.artwork_classification === "existing_cached" ? "Existing artwork recorded; review it before requesting replacement." : person.artwork_classification === "partial_cached" ? "One output is recorded as missing. Check current artwork; missing-output-only processing is not available yet." : "Both repositories are checked automatically during request review. Use Review existing artwork to inspect the current images or prepare a replacement."));
       if (!person.claimant && (individual || actions.includes("claim-selected"))) requestDetails.append(button("Claim work", async () => {
         if (!await window.ConfirmDialog.show({ title: "Claim work", message: `Claim ${person.name} for yourself?`, confirmText: "Claim work" })) return;
         const result = await post(`/api/people/tmdb-${person.tmdb_id}/claim`, {});
@@ -848,25 +908,91 @@
     }
     render();
   }
+  async function waitForReviewMembership(current) {
+    if (current !== generation || !opened) throw new Error("Review selection changed. Review again.");
+    if (!member && membershipState === "verifying") {
+      const status = element("review-status");
+      const previous = status.textContent;
+      status.textContent = "Waiting for the automatic Discord membership refresh to finish…";
+      await waitForMembershipRefresh();
+      if (member && current === generation && opened) status.textContent = previous;
+    }
+    if (!member || current !== generation || !opened) throw new Error("Verification changed. Review again after verifying Discord membership.");
+  }
   async function reviewSelected() {
+    if (!member) throw new Error("Verify current Discord membership before reviewing requests.");
     if (selected.ids().some((id) => galleries.get(id)?.staging)) throw new Error("Wait for selected photographs to finish staging before review.");
     invalidate();
     const ids = selected.ids();
     if (!ids.length) throw new Error("Select at least one request.");
     const container = element("review-rows"); container.replaceChildren();
     const current = generation;
-    for (const group of chunks(ids)) {
+    const status = element("review-status");
+    element("review-panel").hidden = false;
+    element("request-list").open = false;
+    focusSection(element("review-title"));
+    let checked = 0;
+    let blocked = 0;
+    let failure = "";
+    const ordinary = [];
+    for (const id of ids) {
+      if (!inQAReview()) {
+        ordinary.push(id);
+        continue;
+      }
+      const gallery = galleries.get(id);
+      const stage = gallery?.stageFailed ? null : stages.get(id);
+      const choice = gallery?.qaCandidate;
+      if (stage && choice?.stage_id === stage) {
+        const card = node("article", undefined, "processing-row");
+        card.append(node("strong", `${choice.name} · TMDb ${id}`));
+        const image = node("img"); image.src = `/api/people/processing/sources/${choice.stage_id}`; image.alt = `Selected photo for ${choice.name}`; image.loading = "lazy";
+        card.append(node("p", "Eligible for head-chop exception"), node("p", `Claimant: ${choice.claimant || "Claimed"}`), image,
+          node("p", "The worker recorded a head-chop failure for this exact photograph. Colour and transparency passed. Only this photograph will be processed."));
+        container.append(card);
+        qaReviews.push(choice);
+        checked++;
+      } else if (stage) {
+        ordinary.push(id);
+      } else {
+        const person = rows.find((row) => row.tmdb_id === id);
+        const card = node("article", undefined, "processing-row");
+        card.append(node("strong", `${person?.name || "Person"} · TMDb ${id}`),
+          node("p", "Choose and verify a TMDb photograph before proceeding."));
+        container.append(card);
+        checked++;
+        blocked++;
+      }
+    }
+    for (const group of chunks(ordinary)) {
+      const checking = `Checking requests ${checked + 1}–${checked + group.length} of ${ids.length}…`;
       const staged = Object.fromEntries(group.filter((id) => stages.has(id)).map((id) => [id, stages.get(id)]));
       const modes = Object.fromEntries(group.filter((id) => stages.has(id) && sourceModes.has(id)).map((id) => [id, sourceModes.get(id)]));
       const replacementIds = group.filter((id) => replacements.has(id));
-      const result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery", ...(Object.keys(modes).length ? { source_modes: modes } : {}), ...(replacementIds.length ? { replacement_ids: replacementIds } : {}) });
-      if (!member || current !== generation) throw new Error("Verification changed. Review again after verifying Discord membership.");
+      let result;
+      try {
+        if (!member || current !== generation || !opened) await waitForReviewMembership(current);
+        status.textContent = checking;
+        result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery", ...(Object.keys(modes).length ? { source_modes: modes } : {}), ...(replacementIds.length ? { replacement_ids: replacementIds } : {}) });
+        if (!member || current !== generation || !opened) await waitForReviewMembership(current);
+      } catch (error) {
+        if (!member || current !== generation) {
+          reviews = [];
+          qaReviews = [];
+          container.replaceChildren();
+          status.textContent = "Verification changed. Verify Discord membership and review again.";
+          throw error;
+        }
+        failure = error.name === "AbortError" ? "Verification timed out." : error.message;
+        break;
+      }
       reviews.push({ ...result, key: crypto.randomUUID() });
       result.people.forEach((person) => {
         const card = node("article", undefined, "processing-row");
         card.append(node("strong", `${person.name || "Person"} · TMDb ${person.tmdb_id}`));
         if (person.eligible) {
           const image = node("img"); image.src = `/api/people/processing/sources/${person.stage_id}`; image.alt = `Selected source for ${person.name}`; image.loading = "lazy";
+          if (inQAReview()) card.append(node("p", "Eligible for ordinary processing with the selected source"));
           card.append(node("p", `Claimant: ${person.claimant} · Source: ${person.origin === "tmdb" ? "TMDb profile" : "replacement"}`), image);
           if (person.replacement) card.append(node("p", "Replacement: both existing repository images remain unchanged until a later authorized publication."));
           if (person.colour_hint === "low_saturation") card.append(node("p", "This source may be monochrome; the worker will check it."));
@@ -879,30 +1005,72 @@
         }
         container.append(card);
       });
+      checked += group.length;
     }
-    element("review-panel").hidden = false;
-    element("message").textContent = "Review complete. Nothing has been queued. Submit only after checking the eligible sources below.";
-    element("request-list").open = false;
-    focusSection(element("review-title"));
+    const people = reviews.flatMap((review) => review.people);
+    const ordinaryEligible = people.filter((person) => person.eligible).length;
+    const eligible = ordinaryEligible + qaReviews.length;
+    const summary = `${checked} of ${ids.length} checked · ${eligible} eligible · ${people.length - ordinaryEligible + blocked} need attention.`;
+    const next = eligible ? inQAReview()
+      ? `${qaReviews.length} head-chop exception${qaReviews.length === 1 ? "" : "s"} · ${ordinaryEligible} ordinary ${ordinaryEligible === 1 ? "retry" : "retries"}. Check the reviewed choices, then choose Proceed with reviewed QA choices.`
+      : "Check the reviewed sources, then choose Submit for processing." : "Return to selection to address any issues and review again.";
+    status.textContent = failure
+      ? `${summary} ${failure} ${ids.length - checked} requests could not be checked. ${next} Unchecked requests remain selected for another review.`
+      : `${summary} ${next}`;
+    element("message").textContent = status.textContent;
   }
   async function submitReviewed() {
+    const current = generation;
+    if (qaReviews.length) {
+      if (!member || !maintainer) throw new Error("Maintainer access is required for QA exceptions.");
+      const list = node("ul");
+      for (const choice of qaReviews) list.append(node("li", `${choice.name} · TMDb ${choice.tmdb_id}`));
+      const confirmed = await window.ConfirmDialog.show({
+        title: "Proceed with reviewed QA choices",
+        message: `Allow head-chop for ${qaReviews.length} exact selected photograph${qaReviews.length === 1 ? "" : "s"}? Colour and transparency must still pass. Any ordinary retries will use their reviewed source policy. Processed artwork requires its own review and publication decision.`,
+        detail: list, confirmText: "Proceed with QA choices",
+      });
+      if (!confirmed) return;
+      if (!member || current !== generation || !opened) await waitForReviewMembership(current);
+      if (!maintainer) throw new Error("Maintainer access is required for QA exceptions.");
+    }
     element("message").textContent = "Submitting reviewed requests…";
     const results = [];
     const names = new Map(reviews.flatMap((review) => review.people.map((person) => [person.tmdb_id, person.name])));
     for (const reviewed of reviews) {
-      if (!member) throw new Error("Verification changed. Verify Discord membership before resuming this exact review.");
+      if (!member || current !== generation || !opened) await waitForReviewMembership(current);
       const result = await post("/api/people/processing/submit", { review_id: reviewed.review_id, idempotency_key: reviewed.key });
+      if (!member || current !== generation || !opened) await waitForReviewMembership(current);
       results.push(...result.people);
       // Keep the same key after network failure or a partial multi-batch submit.
       element("message").textContent = results.map((person) => `${person.name || names.get(person.tmdb_id) || "Person"} · TMDb ${person.tmdb_id}: ${person.error || person.status}`).join(" · ");
     }
+    for (const [index, choice] of qaReviews.entries()) {
+      if (!member || current !== generation || !opened) await waitForReviewMembership(current);
+      if (!maintainer) throw new Error("Maintainer access is required for QA exceptions.");
+      element("review-status").textContent = `Authorizing head-chop exception ${index + 1} of ${qaReviews.length}…`;
+      try {
+        const outcome = await post(`/api/people/jobs/${choice.job}/head-chop-override`, { revision: choice.revision, stage_id: choice.stage_id, confirmation: "head_chop_exception" });
+        if (!member || current !== generation || !opened) await waitForReviewMembership(current);
+        results.push({ tmdb_id: choice.tmdb_id, name: choice.name, status: outcome.status || "Queued" });
+      } catch (error) {
+        // Unknown outcomes must retry the same immutable job/revision/source binding.
+        if (!error.processingResponse || !member || current !== generation || !opened) throw error;
+        results.push({ tmdb_id: choice.tmdb_id, name: choice.name, error: error.message });
+      }
+      element("message").textContent = results.map((person) => `${person.name || names.get(person.tmdb_id) || "Person"} · TMDb ${person.tmdb_id}: ${person.error || person.status}`).join(" · ");
+    }
     const report = element("message").textContent;
     const failed = [...results.filter((person) => person.error), ...reviews.flatMap((review) => review.people.filter((person) => !person.eligible))];
-    invalidate(); selected.clear(); selected.add(failed.map((person) => person.tmdb_id));
+    const reviewedIds = new Set([...qaReviews.map((choice) => choice.tmdb_id),
+      ...reviews.flatMap((review) => review.people.map((person) => person.tmdb_id))]);
+    const unchecked = selected.ids().filter((id) => !reviewedIds.has(id));
+    invalidate(); selected.clear(); selected.add([...unchecked, ...failed.map((person) => person.tmdb_id)]);
     for (const person of results) if (!person.error) replacements.delete(person.tmdb_id);
     await load();
-    element("message").textContent = `${report} · Processing does not approve or publish artwork.`;
+    element("message").textContent = `${report} · Processing does not approve or publish artwork.${unchecked.length ? ` ${unchecked.length} unchecked request${unchecked.length === 1 ? " remains" : "s remain"} selected for review.` : ""}`;
     if (failed.some((person) => person.retry_artwork_verification)) element("message").append(button("Retry artwork verification", reviewSelected));
+    focusSection(element("message"));
   }
   async function confirmPublication(requestSelection, title) {
     if (!member || !maintainer) throw new Error("Maintainer access is required.");
@@ -1119,7 +1287,7 @@
     await changeOwnership(action, ids);
   }
   element("open").addEventListener("click", () => run(async () => { if (!member) return; individual = null; opened = true; sync(); await load(); panel.scrollIntoView({ block: "start", behavior: "smooth" }); }));
-  element("close").addEventListener("click", () => { opened = false; ++generation; clearResultReview(); scheduleCounts(); sync(); });
+  element("close").addEventListener("click", () => { opened = false; ++generation; resumeMembershipWaiters(); clearResultReview(); scheduleCounts(); sync(); });
   element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); replacements.clear(); invalidate(); await load(); }); });
   for (const [id, status] of statusViews) {
     element(id).addEventListener("click", () => run(async () => {
@@ -1194,7 +1362,22 @@
   });
   element("approve-reviewed").addEventListener("click", () => runWithProgress(approveMarkedResults, "approval-progress", "Approving marked results…"));
   element("mode").addEventListener("change", () => { invalidate(); sync(); });
-  element("submit").addEventListener("click", () => runWithProgress(submitReviewed, "submit-progress", "Submitting for processing…"));
+  function submitForProcessing(progressId) {
+    return runWithProgress(async () => {
+      try { await submitReviewed(); }
+      catch (error) {
+        if (!element("review-panel").hidden) {
+          element("review-status").textContent = error.name === "AbortError"
+            ? "Submission timed out. Retry the reviewed choices to recover the recorded results."
+            : `Submission could not complete: ${error.message}. Retry the reviewed choices.`;
+          focusSection(element("review-title"));
+        }
+        throw error;
+      }
+    }, progressId, "Submitting for processing…");
+  }
+  element("submit").addEventListener("click", () => submitForProcessing("submit-progress"));
+  element("submit-end").addEventListener("click", () => submitForProcessing("submit-end-progress"));
   element("back").addEventListener("click", () => {
     invalidate(); sync();
     focusSection(element("review").disabled ? element("request-list-title") : element("review"));
@@ -1206,7 +1389,13 @@
       const nextMaintainer = nextMember && Boolean(value.maintainer);
       const revoked = (verified && (!nextMember || (maintainer && !nextMaintainer))) ||
         ["anonymous", "membership_denied"].includes(value.state);
-      if (!nextMember) { ++generation; ++authorizationEpoch; }
+      membershipState = value.state;
+      // An ordinary display-verification refresh suspends controls, but an
+      // already authorized server review can finish once membership returns.
+      if (revoked || (!nextMember && value.state !== "verifying")) {
+        ++generation;
+        ++authorizationEpoch;
+      }
       if (revoked) {
         opened = false; individual = null; rows = []; pendingOwnership = null; selected.clear(); replacements.clear();
         stages.clear(); sourceModes.clear(); selectedPaths.clear(); galleries.clear(); openGalleries.clear(); openWorkflows.clear(); openRequests.clear(); invalidate();
@@ -1216,6 +1405,7 @@
       }
       member = nextMember;
       if (verified || revoked) maintainer = nextMaintainer;
+      if (value.state !== "verifying") resumeMembershipWaiters();
       scheduleCounts();
       sync();
     },
