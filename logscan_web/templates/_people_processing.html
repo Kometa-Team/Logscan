@@ -41,7 +41,7 @@
     <button id="processing-refresh" type="button" class="secondary-button" title="Refresh counts; change filters to reload requests">Refresh status counts</button>
     <span id="processing-refresh-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
   </form>
-  <p id="processing-message" role="status" aria-live="polite"></p>
+  <p id="processing-message" role="status" aria-live="polite" tabindex="-1"></p>
   <div id="processing-selection" class="processing-toolbar">
     <button id="processing-select-page" type="button" class="secondary-button">Select page</button>
     <button id="processing-select-all" type="button" class="secondary-button">Select all filtered results</button>
@@ -71,6 +71,20 @@
       <button id="processing-batch-next" type="button" class="secondary-button">Next</button>
     </nav>
   </section>
+  <section id="processing-review-panel" aria-labelledby="processing-review-title" hidden>
+    <h3 id="processing-review-title" tabindex="-1">Review before submitting</h3>
+    <p id="processing-review-status" role="status" aria-live="polite"></p>
+    <div class="processing-toolbar">
+      <button id="processing-submit" type="button" class="primary-button compact">Submit for processing</button>
+      <span id="processing-submit-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
+      <button id="processing-back" type="button" class="secondary-button">Back to selection</button>
+    </div>
+    <div id="processing-review-rows" class="processing-rows"></div>
+    <div class="processing-toolbar">
+      <button id="processing-submit-end" type="button" class="primary-button compact">Submit for processing</button>
+      <span id="processing-submit-end-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
+    </div>
+  </section>
   <details id="processing-request-list" class="processing-disclosure" open>
     <summary id="processing-request-list-title">Requests</summary>
     <div id="processing-rows" class="processing-rows"></div>
@@ -95,14 +109,6 @@
     <p>Automatic recovery may use another verified TMDb photograph if quality checks fail. Strict source never substitutes.</p>
     <p>Selection is limited to 100, submitted in batches of 20. Eligibility is rechecked at review and submission. Results require separate approval and publication.</p>
   </details>
-  <section id="processing-review-panel" aria-labelledby="processing-review-title" hidden>
-    <h3 id="processing-review-title" tabindex="-1">Review before submitting</h3>
-    <p>Check the sources and any eligibility failures. Claims remain with their current owners.</p>
-    <div id="processing-review-rows" class="processing-rows"></div>
-    <button id="processing-submit" type="button" class="secondary-button">Submit for processing</button>
-    <span id="processing-submit-progress" class="processing-action-progress" role="status" aria-live="polite"></span>
-    <button id="processing-back" type="button" class="secondary-button">Back to selection</button>
-  </section>
   </fieldset>
 </section>
 <dialog id="processing-image-viewer" class="processing-image-viewer" aria-labelledby="processing-image-title">

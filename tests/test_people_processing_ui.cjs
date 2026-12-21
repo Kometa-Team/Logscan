@@ -581,6 +581,11 @@ test("review and submit show local accessible progress while requests are pendin
   const reviewing = h.click("review");
   assert.equal(h.get("review-progress").dataset.loading, "true");
   assert.match(h.get("review-progress").textContent, /Reviewing/);
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.equal(h.get("request-list").open, false);
+  assert.equal(h.get("review-title").scrolled, true);
+  assert.match(h.get("review-status").textContent, /Checking requests 1–1 of 1/);
+  assert.equal(h.get("submit").disabled, true);
   resolveReview(reviewed); await reviewing;
   assert.equal(h.get("review-progress").dataset.loading, "false");
   const submitting = h.click("submit");
@@ -589,6 +594,117 @@ test("review and submit show local accessible progress while requests are pendin
   resolveSubmit({ people: [{ tmdb_id: 777, status: "Queued" }] }); await submitting;
   assert.equal(h.get("submit-progress").dataset.loading, "false");
   assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Queued/);
+});
+
+test("automatic Discord verification renewal cannot discard an in-flight bulk request review", async () => {
+  const ids = Array.from({ length: 24 }, (_, index) => 777 + index);
+  const pending = [];
+  const h = harness((path, options) => {
+    if (path.includes("select_all=1")) return { ids };
+    if (path.endsWith("/review")) {
+      const group = JSON.parse(options.body).ids;
+      return new Promise((resolve) => pending.push(() => resolve({ ...reviewed, people: group.map((tmdb_id) => ({ ...reviewed.people[0], tmdb_id })) })));
+    }
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all");
+  const review = h.click("review");
+  h.ui.authorization({ state: "verifying" });
+  pending.shift()();
+  await new Promise(setImmediate);
+  assert.match(h.get("review-status").textContent, /Waiting for the automatic Discord membership refresh/);
+  assert.equal(h.get("submit").disabled, true);
+  assert.equal(h.get("review-rows").children.length, 0);
+  h.ui.authorization(verified);
+  while (!pending.length) await Promise.resolve();
+  assert.equal(h.get("review-rows").children.length, 20);
+  h.ui.authorization({ state: "verifying" });
+  h.ui.authorization(verified);
+  pending.shift()();
+  await review;
+  assert.equal(h.get("review-rows").children.length, 24);
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.equal(h.get("submit").disabled, false);
+  assert.equal(h.get("submit").textContent, "Submit for processing (24)");
+});
+
+test("automatic Discord verification renewal also preserves an in-flight bulk submission", async () => {
+  const ids = Array.from({ length: 24 }, (_, index) => 777 + index);
+  const h = harness((path, options) => {
+    if (path.includes("select_all=1")) return { ids };
+    if (path.endsWith("/review")) {
+      const group = JSON.parse(options.body).ids;
+      return { ...reviewed, review_id: String(group[0]), people: group.map((tmdb_id) => ({ ...reviewed.people[0], tmdb_id })) };
+    }
+    if (path.endsWith("/submit")) {
+      const first = JSON.parse(options.body).review_id === "777";
+      const people = (first ? ids.slice(0, 20) : ids.slice(20)).map((tmdb_id) => ({ tmdb_id, status: "Queued" }));
+      if (first) return new Promise((resolve) => { finish = () => resolve({ people }); });
+      return { people };
+    }
+    return listed;
+  });
+  let finish;
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all"); await h.click("review");
+  const submission = h.click("submit");
+  h.ui.authorization({ state: "verifying" });
+  finish();
+  await new Promise(setImmediate);
+  assert.match(h.get("review-status").textContent, /Waiting for the automatic Discord membership refresh/);
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/submit")).length, 1);
+  h.ui.authorization(verified); await submission;
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/submit")).length, 2);
+  assert.equal(h.get("count").textContent, "0 selected");
+  assert.equal(h.get("review-panel").hidden, true);
+});
+
+test("membership denial during a review refresh cannot expose the returned review", async () => {
+  let finish;
+  const h = harness((path) => path.endsWith("/review") ? new Promise((resolve) => { finish = resolve; }) : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const review = h.click("review");
+  h.ui.authorization({ state: "verifying" });
+  finish(reviewed);
+  await new Promise(setImmediate);
+  h.ui.authorization({ state: "membership_denied" });
+  await review;
+  assert.equal(h.get("console").hidden, true);
+  assert.equal(h.get("review-panel").hidden, true);
+  assert.equal(h.get("review-rows").children.length, 0);
+  assert.equal(h.get("submit").disabled, true);
+});
+
+test("a failed second verification batch keeps the first batch available and preserves unchecked requests", async () => {
+  const ids = Array.from({ length: 24 }, (_, index) => 777 + index);
+  let secondBatch;
+  const h = harness((path, options) => {
+    if (path.includes("select_all=1")) return { ids };
+    if (path.endsWith("/review")) {
+      const group = JSON.parse(options.body).ids;
+      if (group.length === 4) return new Promise((resolve) => { secondBatch = resolve; });
+      return { ...reviewed, people: group.map((tmdb_id) => ({ ...reviewed.people[0], tmdb_id })) };
+    }
+    if (path.endsWith("/submit")) return { people: ids.slice(0, 20).map((tmdb_id) => ({ tmdb_id, status: "Queued" })) };
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("ready"); await h.click("select-all");
+  assert.equal(h.get("claim-selected").hidden, true);
+  assert.equal(h.get("review-results").hidden, true);
+  assert.equal(h.get("review").hidden, false);
+  const pending = h.click("review");
+  while (!secondBatch) await Promise.resolve();
+  assert.match(h.get("review-status").textContent, /Checking requests 21–24 of 24/);
+  assert.equal(h.get("review-rows").children.length, 20);
+  assert.equal(h.get("submit").disabled, true);
+  secondBatch({ error: "Verification unavailable" }); await pending;
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.match(h.get("review-status").textContent, /20 of 24 checked · 20 eligible.*Verification unavailable/);
+  assert.equal(h.get("submit").disabled, false);
+  assert.equal(h.get("submit-end").textContent, "Submit for processing (20)");
+  await h.click("submit-end");
+  assert.equal(h.get("count").textContent, "4 selected");
+  assert.match(h.get("message").textContent, /4 unchecked requests remain selected/);
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/submit")).length, 1);
 });
 
 test("inventory failure during submission retains the selected photo for a fresh review", async () => {
