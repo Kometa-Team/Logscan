@@ -34,6 +34,8 @@
   let busy = false;
   let generation = 0;
   let authorizationEpoch = 0;
+  let membershipState = "anonymous";
+  let finishMembershipWait = null;
   let batchView = "active";
   let batchPage = 1;
   let batchPages = 1;
@@ -861,6 +863,25 @@
     }
     render();
   }
+  async function waitForReviewMembership(current) {
+    if (current !== generation || !opened) throw new Error("Review selection changed. Review again.");
+    if (!member && membershipState === "verifying") {
+      const status = element("review-status");
+      const previous = status.textContent;
+      status.textContent = "Waiting for the automatic Discord membership refresh to finish…";
+      await new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          finishMembershipWait = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, 36000);
+        finishMembershipWait = finish;
+      });
+      if (member && current === generation && opened) status.textContent = previous;
+    }
+    if (!member || current !== generation || !opened) throw new Error("Verification changed. Review again after verifying Discord membership.");
+  }
   async function reviewSelected() {
     if (selected.ids().some((id) => galleries.get(id)?.staging)) throw new Error("Wait for selected photographs to finish staging before review.");
     invalidate();
@@ -875,14 +896,16 @@
     let checked = 0;
     let failure = "";
     for (const group of chunks(ids)) {
-      status.textContent = `Checking requests ${checked + 1}–${checked + group.length} of ${ids.length}…`;
+      const checking = `Checking requests ${checked + 1}–${checked + group.length} of ${ids.length}…`;
       const staged = Object.fromEntries(group.filter((id) => stages.has(id)).map((id) => [id, stages.get(id)]));
       const modes = Object.fromEntries(group.filter((id) => stages.has(id) && sourceModes.has(id)).map((id) => [id, sourceModes.get(id)]));
       const replacementIds = group.filter((id) => replacements.has(id));
       let result;
       try {
+        if (!member || current !== generation || !opened) await waitForReviewMembership(current);
+        status.textContent = checking;
         result = await post("/api/people/processing/review", { ids: group, stages: staged, processing_mode: element("mode").value || "automatic_recovery", ...(Object.keys(modes).length ? { source_modes: modes } : {}), ...(replacementIds.length ? { replacement_ids: replacementIds } : {}) });
-        if (!member || current !== generation) throw new Error("Verification changed. Review again after verifying Discord membership.");
+        if (!member || current !== generation || !opened) await waitForReviewMembership(current);
       } catch (error) {
         if (!member || current !== generation) {
           reviews = [];
@@ -925,10 +948,12 @@
   async function submitReviewed() {
     element("message").textContent = "Submitting reviewed requests…";
     const results = [];
+    const current = generation;
     const names = new Map(reviews.flatMap((review) => review.people.map((person) => [person.tmdb_id, person.name])));
     for (const reviewed of reviews) {
-      if (!member) throw new Error("Verification changed. Verify Discord membership before resuming this exact review.");
+      if (!member || current !== generation || !opened) await waitForReviewMembership(current);
       const result = await post("/api/people/processing/submit", { review_id: reviewed.review_id, idempotency_key: reviewed.key });
+      if (!member || current !== generation || !opened) await waitForReviewMembership(current);
       results.push(...result.people);
       // Keep the same key after network failure or a partial multi-batch submit.
       element("message").textContent = results.map((person) => `${person.name || names.get(person.tmdb_id) || "Person"} · TMDb ${person.tmdb_id}: ${person.error || person.status}`).join(" · ");
@@ -1159,7 +1184,7 @@
     await changeOwnership(action, ids);
   }
   element("open").addEventListener("click", () => run(async () => { if (!member) return; individual = null; opened = true; sync(); await load(); panel.scrollIntoView({ block: "start", behavior: "smooth" }); }));
-  element("close").addEventListener("click", () => { opened = false; ++generation; clearResultReview(); scheduleCounts(); sync(); });
+  element("close").addEventListener("click", () => { opened = false; ++generation; finishMembershipWait?.(); clearResultReview(); scheduleCounts(); sync(); });
   element("filters").addEventListener("submit", (event) => { event.preventDefault(); run(async () => { page = 1; selected.clear(); replacements.clear(); invalidate(); await load(); }); });
   for (const [id, status] of statusViews) {
     element(id).addEventListener("click", () => run(async () => {
@@ -1261,7 +1286,11 @@
       const nextMaintainer = nextMember && Boolean(value.maintainer);
       const revoked = (verified && (!nextMember || (maintainer && !nextMaintainer))) ||
         ["anonymous", "membership_denied"].includes(value.state);
-      if (!nextMember) { ++generation; ++authorizationEpoch; }
+      membershipState = value.state;
+      // An ordinary display-verification refresh suspends controls, but an
+      // already authorized server review can finish once membership returns.
+      if (revoked || (!nextMember && value.state !== "verifying")) ++generation;
+      if (!nextMember) ++authorizationEpoch;
       if (revoked) {
         opened = false; individual = null; rows = []; pendingOwnership = null; selected.clear(); replacements.clear();
         stages.clear(); sourceModes.clear(); selectedPaths.clear(); galleries.clear(); openGalleries.clear(); openWorkflows.clear(); openRequests.clear(); invalidate();
@@ -1271,6 +1300,7 @@
       }
       member = nextMember;
       if (verified || revoked) maintainer = nextMaintainer;
+      if (value.state !== "verifying") finishMembershipWait?.();
       scheduleCounts();
       sync();
     },

@@ -596,6 +596,84 @@ test("review and submit show local accessible progress while requests are pendin
   assert.match(h.get("message").textContent, /Verified Person · TMDb 777: Queued/);
 });
 
+test("automatic Discord verification renewal cannot discard an in-flight bulk request review", async () => {
+  const ids = Array.from({ length: 24 }, (_, index) => 777 + index);
+  const pending = [];
+  const h = harness((path, options) => {
+    if (path.includes("select_all=1")) return { ids };
+    if (path.endsWith("/review")) {
+      const group = JSON.parse(options.body).ids;
+      return new Promise((resolve) => pending.push(() => resolve({ ...reviewed, people: group.map((tmdb_id) => ({ ...reviewed.people[0], tmdb_id })) })));
+    }
+    return listed;
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all");
+  const review = h.click("review");
+  h.ui.authorization({ state: "verifying" });
+  pending.shift()();
+  await new Promise(setImmediate);
+  assert.match(h.get("review-status").textContent, /Waiting for the automatic Discord membership refresh/);
+  assert.equal(h.get("submit").disabled, true);
+  assert.equal(h.get("review-rows").children.length, 0);
+  h.ui.authorization(verified);
+  while (!pending.length) await Promise.resolve();
+  assert.equal(h.get("review-rows").children.length, 20);
+  h.ui.authorization({ state: "verifying" });
+  h.ui.authorization(verified);
+  pending.shift()();
+  await review;
+  assert.equal(h.get("review-rows").children.length, 24);
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.equal(h.get("submit").disabled, false);
+  assert.equal(h.get("submit").textContent, "Submit for processing (24)");
+});
+
+test("automatic Discord verification renewal also preserves an in-flight bulk submission", async () => {
+  const ids = Array.from({ length: 24 }, (_, index) => 777 + index);
+  const h = harness((path, options) => {
+    if (path.includes("select_all=1")) return { ids };
+    if (path.endsWith("/review")) {
+      const group = JSON.parse(options.body).ids;
+      return { ...reviewed, review_id: String(group[0]), people: group.map((tmdb_id) => ({ ...reviewed.people[0], tmdb_id })) };
+    }
+    if (path.endsWith("/submit")) {
+      const first = JSON.parse(options.body).review_id === "777";
+      const people = (first ? ids.slice(0, 20) : ids.slice(20)).map((tmdb_id) => ({ tmdb_id, status: "Queued" }));
+      if (first) return new Promise((resolve) => { finish = () => resolve({ people }); });
+      return { people };
+    }
+    return listed;
+  });
+  let finish;
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-all"); await h.click("review");
+  const submission = h.click("submit");
+  h.ui.authorization({ state: "verifying" });
+  finish();
+  await new Promise(setImmediate);
+  assert.match(h.get("review-status").textContent, /Waiting for the automatic Discord membership refresh/);
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/submit")).length, 1);
+  h.ui.authorization(verified); await submission;
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/submit")).length, 2);
+  assert.equal(h.get("count").textContent, "0 selected");
+  assert.equal(h.get("review-panel").hidden, true);
+});
+
+test("membership denial during a review refresh cannot expose the returned review", async () => {
+  let finish;
+  const h = harness((path) => path.endsWith("/review") ? new Promise((resolve) => { finish = resolve; }) : listed);
+  h.ui.authorization(verified); await h.click("open"); await h.click("select-page");
+  const review = h.click("review");
+  h.ui.authorization({ state: "verifying" });
+  finish(reviewed);
+  await new Promise(setImmediate);
+  h.ui.authorization({ state: "membership_denied" });
+  await review;
+  assert.equal(h.get("console").hidden, true);
+  assert.equal(h.get("review-panel").hidden, true);
+  assert.equal(h.get("review-rows").children.length, 0);
+  assert.equal(h.get("submit").disabled, true);
+});
+
 test("a failed second verification batch keeps the first batch available and preserves unchecked requests", async () => {
   const ids = Array.from({ length: 24 }, (_, index) => 777 + index);
   let secondBatch;
