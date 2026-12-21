@@ -541,6 +541,146 @@ test("a mismatched current photo offers the exact saved evaluated photo and exce
   assert.deepEqual(JSON.parse(override.options.body), { revision, stage_id: "f".repeat(32), confirmation: "head_chop_exception" });
 });
 
+function qaPerson(index, eligible = true) {
+  const tmdb_id = 777 + index, sha = String(index + 1).repeat(64);
+  return { ...person, tmdb_id, name: "QA Person " + index, workflow: "Requires QA intervention",
+    job: { id: String(index + 1).repeat(32), tmdb_id, status: "Requires review", result_revision: "d".repeat(64),
+      head_chop_candidates: eligible ? [sha] : [],
+      evaluated_sources: [{ sha256: sha, path: `/person-${index}.jpg`, exception_eligible: eligible }] } };
+}
+
+test("bulk QA review combines exact head-chop exceptions and ordinary retries with one confirmation", async () => {
+  const people = [qaPerson(0), qaPerson(1), qaPerson(2, false), qaPerson(3, false)];
+  const h = harness((path, options) => {
+    if (path.endsWith("/stage-evaluated-source")) {
+      const job = people.find((candidate) => path.includes(candidate.job.id)).job;
+      return { stage_id: job.id, sha256: job.evaluated_sources[0].sha256 };
+    }
+    if (path.endsWith("/processing/photos")) return { profiles: [{ path: "/new.jpg", preview_url: "/preview" }] };
+    if (path.endsWith("/processing/source")) return { stage_id: "f".repeat(32), sha256: "e".repeat(64) };
+    if (path.endsWith("/processing/review")) return { ...reviewed, people: [{ ...reviewed.people[0], tmdb_id: 779, name: "QA Person 2" }] };
+    if (path.endsWith("/processing/submit")) return { people: [{ tmdb_id: 779, status: "Queued" }] };
+    if (path.endsWith("/head-chop-override")) return path.includes(people[1].job.id) ? { error: "The exact result changed" } : { status: "Queued" };
+    return { ...listed, people, total: people.length };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("qa-intervention");
+  assert.equal(h.get("review").textContent, "Review selected QA choices");
+  const cards = h.get("rows").children;
+  for (const card of cards.slice(0, 2)) await all(card).find((item) => item.textContent === "Select saved evaluated photo 1").events.click();
+  await all(cards[2]).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  await all(cards[2]).find((item) => item.textContent === "Choose photo 1").events.click();
+  assert.equal(h.get("count").textContent, "3 selected");
+  await h.click("select-page");
+  await h.click("review");
+  assert.equal(h.get("submit").textContent, "Proceed with reviewed QA choices (3)");
+  assert.match(h.get("review-status").textContent, /4 of 4 checked · 3 eligible · 1 need attention/);
+  assert.match(h.get("review-status").textContent, /2 head-chop exceptions · 1 ordinary retry/);
+  assert.equal(all(h.get("review-rows")).filter((item) => item.textContent === "Eligible for head-chop exception").length, 2);
+  const request = h.calls.find((call) => call.path.endsWith("/processing/review"));
+  assert.deepEqual(JSON.parse(request.options.body).ids, [779]);
+  let confirmation;
+  h.context.window.ConfirmDialog.show = async (value) => { confirmation = value; return false; };
+  await h.click("submit");
+  assert.match(confirmation.message, /Allow head-chop for 2 exact selected photographs/);
+  assert.equal(h.calls.some((call) => call.path.endsWith("/head-chop-override") || call.path.endsWith("/submit")), false);
+  h.context.window.ConfirmDialog.show = async () => true;
+  await h.click("submit");
+  const overrides = h.calls.filter((call) => call.path.endsWith("/head-chop-override"));
+  assert.equal(overrides.length, 2);
+  for (const [index, call] of overrides.entries()) {
+    const job = people[index].job;
+    assert.equal(call.path, `/api/people/jobs/${job.id}/head-chop-override`);
+    assert.deepEqual(JSON.parse(call.options.body), { revision: job.result_revision, stage_id: job.id, confirmation: "head_chop_exception" });
+  }
+  assert.equal(h.get("count").textContent, "2 selected");
+  assert.match(h.get("message").textContent, /QA Person 1 · TMDb 778: The exact result changed/);
+  assert.match(h.get("message").textContent, /1 unchecked request remains selected/);
+});
+
+test("multiple QA photo selections and exception submissions survive a routine membership refresh", async () => {
+  const people = [qaPerson(0), qaPerson(1)];
+  const staged = [];
+  let finishFirstOverride;
+  const h = harness((path) => {
+    if (path.endsWith("/stage-evaluated-source")) {
+      const job = people.find((candidate) => path.includes(candidate.job.id)).job;
+      return new Promise((resolve) => staged.push(() => resolve({ stage_id: job.id, sha256: job.evaluated_sources[0].sha256 })));
+    }
+    if (path.endsWith("/head-chop-override")) {
+      if (path.includes(people[0].job.id)) return new Promise((resolve) => { finishFirstOverride = resolve; });
+      return { status: "Queued" };
+    }
+    return { ...listed, people, total: people.length };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("qa-intervention");
+  const pending = h.get("rows").children.map((card) => all(card).find((item) => item.textContent === "Select saved evaluated photo 1").events.click());
+  while (staged.length < 2) await new Promise(setImmediate);
+  h.ui.authorization({ state: "verifying" });
+  staged.forEach((finish) => finish());
+  await new Promise(setImmediate);
+  assert.equal(h.get("review").disabled, true);
+  h.ui.authorization(verified);
+  await Promise.all(pending);
+  assert.equal(h.get("count").textContent, "2 selected");
+  await h.click("review");
+  assert.equal(h.get("submit").textContent, "Proceed with reviewed QA choices (2)");
+  const approving = h.click("submit");
+  while (!finishFirstOverride) await new Promise(setImmediate);
+  h.ui.authorization({ state: "verifying" });
+  finishFirstOverride({ status: "Queued" });
+  await new Promise(setImmediate);
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/head-chop-override")).length, 1);
+  h.ui.authorization(verified);
+  await approving;
+  assert.equal(h.calls.filter((call) => call.path.endsWith("/head-chop-override")).length, 2);
+  assert.equal(h.get("count").textContent, "0 selected");
+});
+
+test("a failed replacement selection cannot silently authorize the previous QA photograph", async () => {
+  const candidate = qaPerson(0);
+  const h = harness((path) => path.endsWith("/stage-evaluated-source")
+    ? { stage_id: candidate.job.id, sha256: candidate.job.evaluated_sources[0].sha256 }
+    : path.endsWith("/processing/photos") ? { profiles: [{ path: "/another.jpg" }] }
+    : path.endsWith("/processing/source") ? { error: "Photo could not be verified" }
+    : { ...listed, people: [candidate] });
+  h.ui.authorization(verified); await h.click("open"); await h.click("qa-intervention");
+  const card = h.get("rows").children[0];
+  await all(card).find((item) => item.textContent === "Select saved evaluated photo 1").events.click();
+  await all(card).find((item) => item.textContent === "Reload TMDb photographs").events.click();
+  await all(card).find((item) => item.textContent === "Choose photo 1").events.click();
+  await h.click("review");
+  assert.equal(h.get("submit").disabled, true);
+  assert.match(h.get("review-status").textContent, /0 eligible · 1 need attention/);
+  assert.equal(h.calls.some((call) => call.path.endsWith("/head-chop-override") || call.path.endsWith("/processing/review")), false);
+});
+
+test("ambiguous bulk QA submission can retry the same immutable exception choices", async () => {
+  const people = [qaPerson(0), qaPerson(1)];
+  let attempts = 0;
+  const h = harness((path) => {
+    if (path.endsWith("/stage-evaluated-source")) {
+      const job = people.find((candidate) => path.includes(candidate.job.id)).job;
+      return { stage_id: job.id, sha256: job.evaluated_sources[0].sha256 };
+    }
+    if (path.endsWith("/head-chop-override")) {
+      if (++attempts === 2) throw new Error("network lost");
+      return { status: "Queued" };
+    }
+    return { ...listed, people, total: people.length };
+  });
+  h.ui.authorization(verified); await h.click("open"); await h.click("qa-intervention");
+  for (const card of h.get("rows").children) await all(card).find((item) => item.textContent === "Select saved evaluated photo 1").events.click();
+  await h.click("review"); await h.click("submit");
+  assert.equal(h.get("review-panel").hidden, false);
+  assert.match(h.get("review-status").textContent, /network lost/);
+  await h.click("submit");
+  const calls = h.calls.filter((call) => call.path.endsWith("/head-chop-override"));
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0].options.body, calls[2].options.body);
+  assert.equal(calls[1].options.body, calls[3].options.body);
+  assert.equal(h.get("count").textContent, "0 selected");
+});
+
 test("reviewer can explicitly prevent recovery from a selected TMDb photo", async () => {
   const h = harness((path) => path.endsWith("/processing/photos") ? { profiles: [{ path: "/chosen.jpg", preview_url: "https://image.tmdb.org/t/p/w185/chosen.jpg" }] } : path.endsWith("/processing/source") ? { stage_id: "b".repeat(32) } : path.endsWith("/processing/review") ? reviewed : listed);
   h.ui.authorization(verified); await h.click("open");
