@@ -36,14 +36,18 @@ secret. No key is generated at application startup. Do not put key material into
 Compose YAML, Docker build arguments, SQLite, source control or database backups.
 `LOGSCAN_SECRET_KEY` still signs cookies and remains a separate stable secret.
 
-Missing or malformed configuration, unknown keys, invalid tags and unsupported
-envelopes deny protected access with HTTP 503. They do **not** revoke consent,
+Missing or malformed keyring configuration denies protected access with HTTP 503.
+Unknown keys, invalid tags and unsupported envelopes deny access for the affected
+session with HTTP 503. They do **not** revoke consent,
 delete the stored grant, clear the cookie, request replacement credentials or
 fall back to plaintext. Restore the correct keyring and restart to recover the
 same sessions. Anonymous scanning and anonymous People requests remain available
 when no grant is involved. Explicit logout still invalidates the local session.
-Startup validates retained records before authenticating and removing legitimately
-expired sessions; a record that cannot be decrypted rolls that maintenance transaction back.
+Startup authenticates each retained record independently before removing legitimately
+expired sessions. Unreadable records are preserved, and a count is logged without
+session references or secret material. Other sessions and new sign-ins remain
+available with a valid keyring. Offline key rotation still requires every record
+to authenticate and rolls back on failure.
 
 This protects OAuth credentials when someone obtains a database or data-volume
 backup **without the encryption key**. Other People and scan metadata is not
@@ -153,8 +157,8 @@ The owner confirms production has no persisted OAuth grants from the plaintext
 PR #133 candidate. The additive table can therefore be created empty and all new
 grants are encrypted from the first write. People ownership/history is untouched.
 There is **no plaintext migration path**. If an unexpected old plaintext grant
-or a record that cannot be decrypted exists, protected operations remain disabled. Stop and
-investigate that dataset; do not silently delete, convert or copy it to production.
+or a record that cannot be decrypted exists, the affected session is denied access.
+Investigate the affected record; do not silently delete or convert it.
 Encrypting a later row would not erase old plaintext from free pages or old backups.
 
 Before upgrading, back up the existing data volume separately from the new key.

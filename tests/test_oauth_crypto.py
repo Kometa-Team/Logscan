@@ -126,6 +126,47 @@ def test_key_failure_preserves_cookie_grant_and_recovery(oauth, monkeypatch, cap
     assert rows(original) == before
 
 
+def test_unreadable_grant_does_not_disable_other_sessions(oauth, caplog):
+    app, client, original, _, _, _ = oauth
+    # Reproduce the production shape: 70 healthy grants and one unreadable.
+    for _ in range(69):
+        original.create({"id": "999", "username": "Other"}, app.config)
+    damaged = original.create({"id": "888", "username": "Damaged"}, app.config)
+    reference = original.reference(damaged)
+    with original.store._transaction() as connection:
+        # Even an apparent expiry must be authenticated before deletion.
+        connection.execute("UPDATE discord_oauth SET expires = 0 WHERE reference = ?", (reference,))
+    before = rows(original)
+    restarted = DiscordOAuthStore(original.store)
+    app.extensions["discord_oauth"] = restarted
+    assert rows(restarted) == before
+    assert client.get("/member").status_code == 200
+    with pytest.raises(CredentialStorageError):
+        restarted.get(damaged, app.config)
+    affected_client = app.test_client()
+    with affected_client.session_transaction() as cookie:
+        cookie["discord_oauth"] = damaged
+    assert affected_client.get("/member").status_code == 503
+    assert "1 stored grant(s) could not be decrypted" in caplog.text
+    assert reference not in caplog.text
+    assert "private-access" not in caplog.text
+
+    # Fresh, authenticated sessions can still be established and used.
+    new_client = app.test_client()
+    assert new_client.get("/support/authorize?next=/").status_code == 302
+    with new_client.session_transaction() as cookie:
+        state = cookie["oauth_state"]
+    assert new_client.get(f"/support/callback?state={state}&code=authorization").location == "/"
+    assert new_client.get("/member").status_code == 200
+    assert set(before) <= set(rows(restarted))
+
+    # Explicit key rotation remains atomic when any grant is unreadable.
+    before_rotation = rows(restarted)
+    with pytest.raises(CredentialStorageError):
+        restarted.reencrypt()
+    assert rows(restarted) == before_rotation
+
+
 def test_record_swapping_and_expiry_tampering_cannot_change_identity(oauth):
     app, client, store, sid, _, _ = oauth
     other = store.create({"id": "999", "username": "Other"}, app.config, {"access_token": "other-access", "refresh_token": "other-refresh", "expires_at": 9999999999})
@@ -217,9 +258,10 @@ def test_legacy_plaintext_is_refused_without_migration_or_deletion(oauth):
     broken = DiscordOAuthStore(store.store)
     app.extensions["discord_oauth"] = broken
     assert client.get("/member").status_code == 503
-    with pytest.raises(CredentialStorageError):
-        broken.create({"id": "999"}, app.config)
-    assert rows(store) == before
+    new_sid = broken.create({"id": "999"}, app.config)
+    assert broken.get(new_sid, app.config)["user"]["id"] == "999"
+    assert set(before) <= set(rows(store))
+    assert len(rows(store)) == len(before) + 1
 
 
 def test_missing_key_keeps_anonymous_scanning_available_but_blocks_oauth(oauth, monkeypatch):
