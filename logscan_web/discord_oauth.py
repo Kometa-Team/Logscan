@@ -9,6 +9,7 @@ transaction open during Discord requests.
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 import sqlite3
 import time
@@ -54,16 +55,25 @@ class DiscordOAuthStore:
             )
         try:
             cipher = CredentialCipher.from_environment(scan_store.root)
-            # No plaintext migration. Refuse to mix new encrypted writes with
-            # legacy plaintext or undecryptable records, including expired ones.
-            with self.store._transaction() as connection:
-                for reference, expires, payload in connection.execute("SELECT reference, expires, payload FROM discord_oauth").fetchall():
-                    cipher.decrypt(reference, expires, payload)
-                    if expires <= time.time():
-                        connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (reference,))
-            self._cipher = cipher
         except CredentialStorageError:
-            pass  # Anonymous scanning remains available; protected paths fail closed.
+            logging.getLogger(__name__).error("Discord OAuth keyring unavailable; protected access disabled")
+            return
+
+        # Authenticate each record independently. An unreadable grant must
+        # remain available for recovery without disabling other accounts.
+        unreadable = 0
+        with self.store._transaction() as connection:
+            for reference, expires, payload in connection.execute("SELECT reference, expires, payload FROM discord_oauth").fetchall():
+                try:
+                    cipher.decrypt(reference, expires, payload)
+                except CredentialStorageError:
+                    unreadable += 1
+                    continue
+                if expires <= time.time():
+                    connection.execute("DELETE FROM discord_oauth WHERE reference = ?", (reference,))
+        self._cipher = cipher
+        if unreadable:
+            logging.getLogger(__name__).warning("Discord OAuth: %d stored grant(s) could not be decrypted; affected sessions require recovery", unreadable)
 
     def require_cipher(self):
         if self._cipher is None:
